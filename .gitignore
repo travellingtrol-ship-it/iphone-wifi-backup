@@ -1,0 +1,31 @@
+# Private machine configuration and device data
+backup.env
+**/backup.env
+*.env.local
+*.plist
+*.db
+*.sqlite
+*.sqlite3
+Backup-A/
+Backup-B/
+iPhone-Backups/
+.backup-*
+*.log
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+*~
