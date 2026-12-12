@@ -159,3 +159,7 @@ These are tracked separately so the project does not claim functionality that ha
 Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitized error message, Linux/Python versions, and a minimal reproduction instead.
 
 See `SECURITY.md` and `CONTRIBUTING.md` before opening an issue.
+
+## License
+
+A license has intentionally not been selected for this review candidate. The project owner should choose one before accepting outside code contributions or publishing a stable release.
