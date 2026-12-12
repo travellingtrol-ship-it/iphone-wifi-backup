@@ -1,45 +1,36 @@
-# Independent code review — 0.2.0-rc2
+# Technical review report — 0.2.0-rc3
 
-Reviewed: 12 December 2026
+Updated: 12 December 2026
 
-## Files reviewed
-- `iphone-backup.py`
-- `test_iphone_backup.py`
-- `iphone-backup.service`
-- `iphone-backup.timer`
-- Public configuration and contributor documentation
+## Technical review baseline
 
-## Changes made from the uploaded candidate
-
-1. Replaced the user-specific Python shebang with `/usr/bin/env python3`.
-2. Removed the personal mount path, device UDID, virtual-environment path, and fixed backup history from the public runner. Deployment-specific values now come from a private systemd environment file.
-3. Added optional explicit mobdev2 host configuration; Bonjour discovery remains the default.
-4. Made the 50 GiB threshold unconditional in the monitoring function. Every backup invocation stops below the agreed reserve; there is no bypass flag.
-5. Start the backup CLI in its own process group and terminate the group on timeout, low disk space, unmounted storage, or interruption.
-6. Validate that stored full-backup timestamps do not lie after `last_success`.
-7. Hardened `--initialize`: it checks the mount and storage layout and verifies the existing Backup-B before writing initial state; it refuses to overwrite existing state.
-8. Added `--version` and public documentation/templates.
-
-## Test results
-
+The 0.2.0-rc2 candidate was tested in an isolated environment:
 - 44 automated tests passed.
 - Python syntax compilation passed.
-- Tests run in an isolated environment with simulated CLI and filesystem operations.
+- systemd calendar expression parsed with `systemd-analyze calendar`.
+- systemd unit syntax checked with a placeholder executable.
+- Tests used simulated CLI and filesystem operations; no physical iPhone, keyring or SSD was used.
 
-## Upstream cross-check
+The 0.2.0-rc3 changes in this commit are legal, attribution and documentation changes. The test results above refer to rc2's technical code, not a newly executed rc3 test run.
 
-- The `pymobiledevice3 backup2 backup` documentation confirms that the backup is written under a per-device UDID directory, defaults to incremental when valid metadata exists, and supports `--full`, `--mobdev2`, and `--mobdev2-host`. Its documented behavior also forces a full backup for empty or incomplete backup directories.
-- The `pyiosbackup` package documentation shows the same `Backup.from_path(path, password)` and `iter_files()` API used by this verifier.
-- systemd timer documentation describes `Persistent=true` for catching up missed calendar timer activations.
-
-## Limitations
+## Technical limitations
 
 - The verifier decrypts and enumerates the manifest; it does not independently decrypt every payload.
-- The timer calendar expression was parsed successfully with `systemd-analyze calendar`. Unit syntax was checked with a placeholder executable; actual `%h` paths and user-session behavior have not been validated on the target ThinkPad.
-- Wi-Fi discovery, keyring availability under systemd, retry behavior, and restore remain to be tested on the physical iPhone.
+- The timer calendar expression was parsed successfully. Actual `%h` paths and user-session behaviour have not been validated on the target ThinkPad.
+- Wi-Fi discovery, keyring availability under systemd, retry behaviour, and restore remain to be tested on a physical iPhone.
 - Email/iPhone notifications and the dated settings-change log remain planned features, not implemented functionality.
-- Project license selected: GPL-3.0-or-later; full text included as `LICENSE`.
 
-## Review conclusion
+## Legal review changes in rc3
 
-The A/B backup core is substantially hardened and its simulated test suite passes. It is suitable for public technical review as a release candidate, not yet for an unconditional production-readiness claim.
+1. Removed blanket copyright assertions naming an undefined group of "contributors" from the Python runner and shell launcher.
+2. Clarified that copyright remains with the relevant rights holders and that the repository does not assert ownership of all AI-assisted or contributed material.
+3. Clarified the GPL-3.0-or-later grant and contributor authority without requesting a copyright assignment.
+4. Added legal and regulatory notes covering the EU Cyber Resilience Act, Product Liability Directive, GDPR context, US copyright authorship principles and US encryption export-control issues.
+5. Added primary-source references and corrected dependency attribution for `pymobiledevice3`.
+6. Clarified that the software invokes separately installed cryptographic/backup tools and that no export classification or formal legal opinion has been obtained.
+
+## Legal status and limits
+
+This is a documentation-level risk reduction, not a legal certification. The actual rights in each copyrightable contribution and the complete export-control classification of the software have not been independently established. The legal note must be revisited if the project becomes monetised, is supplied commercially, or is maintained by a legal entity in a sustained commercial context.
+
+See [LEGAL-NOTICE.md](LEGAL-NOTICE.md), [LICENSING.md](LICENSING.md) and [UPSTREAM-REFERENCES.md](UPSTREAM-REFERENCES.md).
