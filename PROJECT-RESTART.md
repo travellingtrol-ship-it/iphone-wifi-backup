@@ -13,6 +13,10 @@ The public `main` branches currently contain 0.2.0-rc3. The rc4 fixes are on Git
 
 `fix/rc4-safe-recovery`
 
+Current branch HEAD: `d4e33620527bd579b2eadd15148cf49b1b584606`
+
+Draft peer-review pull request: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
+
 The latest rc4 work is not yet merged into GitHub main or synchronised to Codeberg. Keep the two hosts aligned after review.
 
 ## 2. Current rc4 changes
