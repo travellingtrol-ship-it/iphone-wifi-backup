@@ -5,13 +5,11 @@ Reviewed: 12 December 2026
 ## Files reviewed
 - `iphone-backup.py`
 - `test_iphone_backup.py`
-- `systemd/iphone-backup.service`
-- `systemd/iphone-backup.timer`
+- `iphone-backup.service`
+- `iphone-backup.timer`
 - Public configuration and contributor documentation
 
 ## Changes made from the uploaded candidate
-
-9. Applied the project-owner licensing decision: GPL-3.0-or-later; added the complete `LICENSE`, SPDX notices and contribution terms.
 
 1. Replaced the user-specific Python shebang with `/usr/bin/env python3`.
 2. Removed the personal mount path, device UDID, virtual-environment path, and fixed backup history from the public runner. Deployment-specific values now come from a private systemd environment file.
