@@ -74,8 +74,8 @@ mkdir -p ~/bin ~/.config/iphone-backup ~/.config/systemd/user
 install -m 700 iphone-backup.py ~/bin/iphone-backup.py
 install -m 700 iphone-backup-launcher.sh ~/bin/iphone-backup-launcher.sh
 install -m 600 backup.env.example ~/.config/iphone-backup/backup.env
-install -m 600 systemd/iphone-backup.service ~/.config/systemd/user/
-install -m 600 systemd/iphone-backup.timer ~/.config/systemd/user/
+install -m 600 iphone-backup.service ~/.config/systemd/user/
+install -m 600 iphone-backup.timer ~/.config/systemd/user/
 ```
 
 Edit `~/.config/iphone-backup/backup.env` with the correct mount point, UDID, virtual-environment Python path and bootstrap dates. Create the A/B folders and confirm the existing Backup-B generation verifies. Store the encrypted backup password in GNOME Keyring under the configured service and `device` attribute.
@@ -133,7 +133,7 @@ A normal invocation performs at most one due backup:
 
 ## systemd user scheduling
 
-Review the templates in `systemd/`. They run a check every 15 minutes; the script itself decides whether a five-day backup is due. A failed or unavailable-device run does not advance the state, so a later timer tick retries the same slot. The keyring must be available to the user service session.
+Review `iphone-backup.service` and `iphone-backup.timer` in the repository root. The timer runs a check every 15 minutes; the script itself decides whether a five-day backup is due. A failed or unavailable-device run does not advance the state, so a later timer tick retries the same slot. The keyring must be available to the user service session.
 
 ## Agreed storage policy
 
@@ -160,6 +160,3 @@ Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, s
 
 See `SECURITY.md` and `CONTRIBUTING.md` before opening an issue.
 
-## License
-
-A license has intentionally not been selected for this review candidate. The project owner should choose one before accepting outside code contributions or publishing a stable release.
