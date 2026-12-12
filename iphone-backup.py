@@ -7,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc3"
+VERSION = "0.2.0-rc4"
 
 import argparse
 import calendar
@@ -57,9 +57,11 @@ PROCESS_POLL_SECONDS = 60
 MIN_FREE_BYTES = 50 * 1024**3
 WARN_FREE_BYTES = 100 * 1024**3
 
-KEYRING_QUERY = [
-    SECRET_TOOL, "lookup", "service", KEYRING_SERVICE, "device", UDID
-]
+def keyring_query() -> list[str]:
+    """Build the Secret Service lookup command from current configuration."""
+    return [
+        str(SECRET_TOOL), "lookup", "service", KEYRING_SERVICE, "device", UDID
+    ]
 
 # New installations start with an intentionally old baseline, making A the first
 # full backup and B the next full backup five days later. Existing installations
@@ -255,7 +257,7 @@ def verify_backup(device_dir: Path) -> int:
     # Status.plist's SnapshotState is not treated as proof of completion:
     # pymobiledevice3 creates/initializes it before the transfer starts.
     secret_result = subprocess.run(
-        KEYRING_QUERY, check=True, text=True, capture_output=True
+        keyring_query(), check=True, text=True, capture_output=True
     )
     password = secret_result.stdout.rstrip("\r\n")
     if not password:
@@ -353,6 +355,8 @@ def run_command_with_monitoring(command: list[str]) -> None:
         raise
 
 def full_transaction_paths(slot: str) -> tuple[Path, Path, Path]:
+    if slot not in {"A", "B"}:
+        raise ValueError(f"Invalid backup slot: {slot!r}")
     target = BACKUP_ROOT / f"Backup-{slot}"
     staging = BACKUP_ROOT / f".Backup-{slot}.full-staging"
     previous = BACKUP_ROOT / f".Backup-{slot}.previous"
@@ -360,23 +364,29 @@ def full_transaction_paths(slot: str) -> tuple[Path, Path, Path]:
 
 
 def recover_full_transaction(slot: str) -> int | None:
-    """Recover a full-backup directory swap interrupted by a power loss."""
+    """Recover a full-backup swap without discarding an unverified generation."""
+    if slot not in {"A", "B"}:
+        raise ValueError(f"Invalid backup slot: {slot!r}")
     target, staging, previous = full_transaction_paths(slot)
 
     if previous.exists():
         if target.exists():
             try:
                 count = verify_backup(target / UDID)
-            except Exception:
-                logging.warning(
-                    "Staged full generation was not verifiable; restoring previous Backup-%s.",
-                    slot,
+            except Exception as exc:
+                # A verification error can mean keyring, dependency, I/O or password
+                # trouble; it is not proof that the candidate backup is corrupt.
+                # Preserve BOTH directories for diagnosis and manual recovery.
+                logging.critical(
+                    "Cannot verify the installed Backup-%s candidate. Preserving "
+                    "%s and %s; no generation has been deleted.",
+                    slot, target, previous,
                 )
-                shutil.rmtree(target)
-                os.replace(previous, target)
-                if staging.exists():
-                    shutil.rmtree(staging)
-                return None
+                raise RuntimeError(
+                    f"Backup-{slot} full-swap recovery is ambiguous. Both the "
+                    "installed candidate and previous generation were preserved; "
+                    "resolve the verification problem before retrying."
+                ) from exc
             else:
                 logging.info(
                     "Recovered a completed full Backup-%s swap (%d manifest files).",
@@ -388,6 +398,7 @@ def recover_full_transaction(slot: str) -> int | None:
                 return count
 
         # Power loss after moving the old target aside but before installing staging.
+        # The target is absent, so this rename restores the old generation safely.
         os.replace(previous, target)
         if staging.exists():
             shutil.rmtree(staging)
@@ -432,9 +443,20 @@ def run_backup(slot: str, full: bool) -> int:
         os.replace(target, previous)
         try:
             os.replace(staging, target)
-        except Exception:
-            os.replace(previous, target)
-            raise
+        except Exception as swap_error:
+            try:
+                os.replace(previous, target)
+            except Exception as rollback_error:
+                logging.critical(
+                    "Full Backup-%s swap failed and rollback also failed. "
+                    "The previous generation remains at %s; staging remains at %s.",
+                    slot, previous, staging,
+                )
+                raise RuntimeError(
+                    f"Backup-{slot} swap failed and automatic rollback failed; "
+                    f"preserve {previous} and {staging} for manual recovery."
+                ) from rollback_error
+            raise swap_error
         # Treat cleanup as part of the commit: if it fails, leave state unchanged.
         # The next run can verify the installed generation and finish this cleanup.
         shutil.rmtree(previous)
