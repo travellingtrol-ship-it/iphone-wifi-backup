@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc2 — peer-review candidate  
+**Version:** 0.2.0-rc3 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -17,19 +17,27 @@ A small Python runner for maintaining two independent encrypted iPhone backup ge
 - Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
 - Uses Bonjour mobdev2 discovery by default; an explicit host can be configured.
 
-## License
+## Licence and authorship
 
-This project is licensed under the GNU General Public License, version 3 or (at your option) any later version. The complete license text is in [`LICENSE`](LICENSE). SPDX identifier: `GPL-3.0-or-later`.
+The project files are offered under the GNU General Public License, version 3 or (at your option) any later version. The complete licence text is in [`LICENSE`](LICENSE). SPDX identifier: `GPL-3.0-or-later`.
+
+Copyright remains with the respective rights holders. The repository does not claim that one person or an undefined group owns every file or contribution. Some development used AI assistance; no copyright is claimed in material that is not copyrightable under applicable law. See [`LICENSING.md`](LICENSING.md) for the authorship and contribution terms.
+
+## Legal and regulatory information
+
+This is a free, non-commercial peer-review project at present. The EU Cyber Resilience Act and Product Liability Directive contain specific provisions for free and open-source software supplied outside commercial activity; their application depends on the actual facts and does not create blanket immunity. The GDPR and other applicable laws remain relevant where their conditions are met.
+
+The runner does not implement its own encryption algorithm. It invokes separately installed backup and verification tools. No US export-control classification or legal opinion has been obtained. See [`LEGAL-NOTICE.md`](LEGAL-NOTICE.md) for the project's legal scope, relevant primary sources and limitations. This notice is informational, not legal advice.
 
 ## Current review status
 
-- 44 automated tests pass in the isolated test environment.
-- Python syntax compilation passes.
+- 44 automated tests passed in the isolated test environment for the 0.2.0-rc2 technical candidate; the legal-documentation revision does not itself constitute a new test run.
+- Python syntax compilation passed for the previous technical candidate.
 - The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
 - A real restore has not been tested.
 - The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file.
 
-This release is a peer-review candidate, not a claim of production readiness.
+This release is a peer-review candidate, not a claim of production readiness or legal certification.
 
 ## Requirements
 
@@ -156,7 +164,6 @@ These are tracked separately so the project does not claim functionality that ha
 
 ## Privacy and support requests
 
-Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitized error message, Linux/Python versions, and a minimal reproduction instead.
+Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitised error message, Linux/Python versions, and a minimal reproduction instead.
 
-See `SECURITY.md` and `CONTRIBUTING.md` before opening an issue.
-
+See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening an issue.
