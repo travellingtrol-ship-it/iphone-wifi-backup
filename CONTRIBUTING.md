@@ -9,5 +9,6 @@ Before opening an issue or proposing a change:
 - Explain whether a change affects full-backup replacement, incremental behavior, state transitions or recovery.
 - Add regression tests for changed behavior.
 - Keep real device identifiers, local mount paths, IP addresses, backup contents, keyring values and personal logs out of public reports.
+- Identify third-party code, copied text, generated material and applicable licences.
 
-Contributions to this project are licensed under GPL-3.0-or-later. By submitting a contribution, you agree that it may be distributed under that license. Please include the SPDX identifier in new source files.
+By submitting a contribution, you confirm that you have the rights needed to submit it and that, to the extent you control copyright in it, you license it under GPL-3.0-or-later. You retain your copyright; no assignment of ownership is requested. See [`LICENSING.md`](LICENSING.md) for the project's authorship and licensing approach.
