@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (C) 2026 The iPhone Wi-Fi Backup contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A/B encrypted iPhone Wi-Fi backup runner.
 
@@ -8,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc2"
+VERSION = "0.2.0-rc3"
 
 import argparse
 import calendar
