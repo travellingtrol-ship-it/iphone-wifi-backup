@@ -1,0 +1,161 @@
+# Encrypted iPhone Wi-Fi Backup Runner
+
+**Version:** 0.2.0-rc2 — peer-review candidate  
+**Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
+
+A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
+
+## What it does
+
+- Alternates between A and B on a five-day interval measured from the last successful, verified backup.
+- Uses incremental backups for ordinary runs.
+- Performs a quarterly full refresh of A, then B five days later.
+- Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
+- Recovers an interrupted full-generation directory swap.
+- Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
+- Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
+- Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
+- Uses Bonjour mobdev2 discovery by default; an explicit host can be configured.
+
+## License
+
+This project is licensed under the GNU General Public License, version 3 or (at your option) any later version. The complete license text is in [`LICENSE`](LICENSE). SPDX identifier: `GPL-3.0-or-later`.
+
+## Current review status
+
+- 44 automated tests pass in the isolated test environment.
+- Python syntax compilation passes.
+- The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
+- A real restore has not been tested.
+- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file.
+
+This release is a peer-review candidate, not a claim of production readiness.
+
+## Requirements
+
+- Linux with Python 3.10 or later.
+- `pymobiledevice3` installed in a dedicated virtual environment.
+- `pyiosbackup` installed in the same environment (used for encrypted manifest verification).
+- `libsecret-tools` / `secret-tool` and an unlocked Secret Service keyring.
+- `systemd` user services for periodic execution.
+- An iPhone already paired with the computer, Wi-Fi backup connectivity enabled, and encrypted backups enabled on the device.
+
+The script does not use iCloud.
+
+## Configuration
+
+Copy `backup.env.example` to `~/.config/iphone-backup/backup.env`, edit the values for your machine, and set permissions to `0600`. The file contains device identifiers and local paths and must remain private.
+
+The launcher uses `IPHONE_BACKUP_PYTHON` to run the script inside the same virtual environment that contains `pyiosbackup`. The environment variables configure:
+
+| Variable | Purpose |
+|---|---|
+| `IPHONE_BACKUP_MOUNT` | Mount point of the dedicated backup SSD |
+| `IPHONE_BACKUP_ROOT` | Parent directory containing `Backup-A` and `Backup-B` |
+| `IPHONE_BACKUP_UDID` | iPhone UDID |
+| `IPHONE_BACKUP_TIMEZONE` | IANA time zone used for scheduling |
+| `IPHONE_BACKUP_VENV` | Virtual-environment path |
+| `IPHONE_BACKUP_PMD` | Optional explicit `pymobiledevice3` executable path |
+| `IPHONE_BACKUP_MOBDEV2_HOST` | Optional fixed IP/hostname; blank uses Bonjour discovery |
+| `IPHONE_BACKUP_KEYRING_SERVICE` | Secret Service lookup attribute (default `iphone-backup`) |
+| `IPHONE_BACKUP_STATE_DIR` | Optional state/log directory override |
+| `IPHONE_BACKUP_BASELINE_*` | Initial successful-backup history used by the one-time `--initialize` operation |
+
+`backup.env.example` contains placeholders only. Do not commit the real `backup.env` file.
+
+The first initialization requires both generation directories to exist and Backup-B to contain a valid encrypted backup. `--initialize` checks the mounted storage and verifies Backup-B before creating the state file. It refuses to overwrite an existing state file.
+
+## Installing the files (after review)
+
+Create the user directories and install the runner, launcher and unit templates:
+
+```bash
+mkdir -p ~/bin ~/.config/iphone-backup ~/.config/systemd/user
+install -m 700 iphone-backup.py ~/bin/iphone-backup.py
+install -m 700 iphone-backup-launcher.sh ~/bin/iphone-backup-launcher.sh
+install -m 600 backup.env.example ~/.config/iphone-backup/backup.env
+install -m 600 systemd/iphone-backup.service ~/.config/systemd/user/
+install -m 600 systemd/iphone-backup.timer ~/.config/systemd/user/
+```
+
+Edit `~/.config/iphone-backup/backup.env` with the correct mount point, UDID, virtual-environment Python path and bootstrap dates. Create the A/B folders and confirm the existing Backup-B generation verifies. Store the encrypted backup password in GNOME Keyring under the configured service and `device` attribute.
+
+After the private environment file and existing generations are ready, source the file in a terminal and initialize once. Then run a dry-run and inspect the log before enabling the timer:
+
+```bash
+set -a
+. "$HOME/.config/iphone-backup/backup.env"
+set +a
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --initialize
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --dry-run
+systemd-analyze --user verify ~/.config/systemd/user/iphone-backup.service ~/.config/systemd/user/iphone-backup.timer
+systemctl --user daemon-reload
+systemctl --user enable --now iphone-backup.timer
+```
+
+Inspect scheduling and logs with:
+
+```bash
+systemctl --user list-timers iphone-backup.timer
+journalctl --user -u iphone-backup.service
+```
+
+The timer is not intended to wake a powered-off computer. It catches up a missed calendar activation when the user service manager is running again. The Secret Service keyring must be unlocked when the backup runs.
+
+## Running the tests
+
+Place `iphone-backup.py` beside `test_iphone_backup.py`, then run:
+
+```bash
+python3 -m py_compile iphone-backup.py test_iphone_backup.py
+python3 -m unittest -v
+```
+
+The tests do not need an iPhone, keyring password, or mounted backup disk.
+
+## Manual operation
+
+After creating the private environment file and preparing both backup generations:
+
+```bash
+set -a
+. "$HOME/.config/iphone-backup/backup.env"
+set +a
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --initialize
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --dry-run
+```
+
+A normal invocation performs at most one due backup:
+
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py"
+```
+
+## systemd user scheduling
+
+Review the templates in `systemd/`. They run a check every 15 minutes; the script itself decides whether a five-day backup is due. A failed or unavailable-device run does not advance the state, so a later timer tick retries the same slot. The keyring must be available to the user service session.
+
+## Agreed storage policy
+
+- At least 100 GiB free: normal operation.
+- 50–100 GiB free: backup proceeds and a warning is logged.
+- Below 50 GiB free: backup is postponed or stopped.
+- Full staging also requires free space at least equal to the existing generation's size plus the 50 GiB reserve.
+
+## Known limitations / roadmap
+
+The following features are not in this runner yet:
+
+1. Once-daily email and iPhone alerts for low storage.
+2. Once-daily warning when no successful full backup has occurred for more than ten days.
+3. A dated settings/configuration-change log derived from selected backup artifacts.
+4. A tested restore workflow to this or another iPhone.
+5. A physical-device test of unattended Wi-Fi discovery and interrupted-transfer retry/resume.
+
+These are tracked separately so the project does not claim functionality that has not been implemented or verified.
+
+## Privacy and support requests
+
+Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitized error message, Linux/Python versions, and a minimal reproduction instead.
+
+See `SECURITY.md` and `CONTRIBUTING.md` before opening an issue.
