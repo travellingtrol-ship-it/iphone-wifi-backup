@@ -177,6 +177,16 @@ class VerificationTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
+    def test_keyring_query_uses_current_configuration(self):
+        with patch.object(app, "SECRET_TOOL", Path("/custom/secret-tool")), \
+             patch.object(app, "KEYRING_SERVICE", "review-service"), \
+             patch.object(app, "UDID", "test-device-id"):
+            self.assertEqual(
+                app.keyring_query(),
+                ["/custom/secret-tool", "lookup", "service",
+                 "review-service", "device", "test-device-id"],
+            )
+
     @patch.object(app, "verify_backup", return_value=42)
     @patch.object(app, "run_command_with_monitoring")
     def test_incremental_command_has_no_full_or_password(self, run_mock, verify_mock):
@@ -365,11 +375,73 @@ class FullRecoveryTests(unittest.TestCase):
         (self.target / "partial-new").write_text("new")
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
-        with self.assertRaisesRegex(RuntimeError, "both the installed candidate and previous generation were preserved"):
+        with self.assertRaisesRegex(RuntimeError, "Both the installed candidate and previous generation were preserved"):
             app.recover_full_transaction("A")
         self.assertTrue((self.target / "partial-new").exists())
         self.assertTrue((self.previous / "old").exists())
 
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_swap_failure_restores_previous_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_stage_install(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_stage_install):
+                with self.assertRaisesRegex(OSError, "simulated stage install failure"):
+                    app.run_backup("A", True)
+            self.assertTrue((target / "old").exists())
+            self.assertTrue(staging.exists())
+            self.assertFalse(previous.exists())
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_failed_swap_and_failed_rollback_preserve_previous_directory(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_install_and_rollback(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                if Path(src) == previous and Path(dst) == target:
+                    raise OSError("simulated rollback failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "automatic rollback failed"):
+                    app.run_backup("A", True)
+            self.assertFalse(target.exists())
+            self.assertTrue((previous / "old").exists())
+            self.assertTrue(staging.exists())
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("bad staged manifest"))
     @patch.object(app, "run_command_with_monitoring")
