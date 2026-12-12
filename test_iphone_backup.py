@@ -313,12 +313,14 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(backup_mock.call_args_list[0].args, ("A", True))
         self.assertEqual(backup_mock.call_args_list[1].args, ("A", True))
 
-    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "now_local", side_effect=[
+        dt("2026-12-15T22:00:00+01:00"), dt("2026-12-15T22:05:00+01:00")
+    ])
     @patch.object(app, "check_storage", return_value=80 * 1024**3)
     @patch.object(app, "run_backup", return_value=100)
-    def test_warning_band_still_allows_backup(self, backup_mock, storage_mock, now_mock):
-        self.assertEqual(app.main(["--dry-run"]), 0)
-        backup_mock.assert_not_called()
+    def test_warning_band_allows_real_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main([]), 0)
+        backup_mock.assert_called_once_with("A", True)
 
     @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
     @patch.object(app, "check_storage", return_value=200 * 1024**3)
@@ -357,16 +359,16 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertFalse(self.previous.exists())
         verify_mock.assert_called_once()
 
-    @patch.object(app, "verify_backup", side_effect=RuntimeError("bad manifest"))
-    def test_unverified_new_generation_rolls_back(self, verify_mock):
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
+    def test_verification_error_preserves_both_generations_for_manual_recovery(self, verify_mock):
         self.target.mkdir()
         (self.target / "partial-new").write_text("new")
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
-        result = app.recover_full_transaction("A")
-        self.assertIsNone(result)
-        self.assertTrue((self.target / "old").exists())
-        self.assertFalse((self.target / "partial-new").exists())
+        with self.assertRaisesRegex(RuntimeError, "both the installed candidate and previous generation were preserved"):
+            app.recover_full_transaction("A")
+        self.assertTrue((self.target / "partial-new").exists())
+        self.assertTrue((self.previous / "old").exists())
 
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("bad staged manifest"))
