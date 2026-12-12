@@ -1,4 +1,3 @@
-# Copyright (C) 2026 The iPhone Wi-Fi Backup contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
 import json
