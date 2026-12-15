@@ -717,7 +717,10 @@ def resolve_full_recovery(
             slot, "installed_pending_state",
             transaction_id=journal["transaction_id"],
             staged_identity=generation_identity(target),
-            completed_at=now_local().isoformat(timespec="seconds"),
+            completed_at=(
+                journal.get("completed_at")
+                or now_local().isoformat(timespec="seconds")
+            ),
         )
         if previous.exists():
             shutil.rmtree(previous)
@@ -738,7 +741,12 @@ def resolve_full_recovery(
             slot, "installed_pending_state",
             transaction_id=journal["transaction_id"],
             staged_identity=generation_identity(target),
-            completed_at=now_local().isoformat(timespec="seconds"),
+            # Acceptance may happen long after the backup completed. Preserve
+            # the original completion timestamp captured by the transaction.
+            completed_at=(
+                journal.get("completed_at")
+                or now_local().isoformat(timespec="seconds")
+            ),
         )
         if previous.exists():
             shutil.rmtree(previous)
