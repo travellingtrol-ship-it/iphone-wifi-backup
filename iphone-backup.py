@@ -409,6 +409,7 @@ def write_transaction_journal(
     *,
     transaction_id: str | None = None,
     staged_identity: dict | None = None,
+    previous_identity: dict | None = None,
     completed_at: str | None = None,
 ) -> dict:
     """Atomically persist transaction identity and phase before relying on them."""
@@ -429,6 +430,16 @@ def write_transaction_journal(
         else:
             _, staging, _ = full_transaction_paths(slot)
             staged_identity = generation_identity(staging) if staging.exists() else None
+    if previous_identity is None:
+        if current:
+            previous_identity = current.get("previous_identity")
+        else:
+            target, _, previous = full_transaction_paths(slot)
+            source = previous if previous.exists() else target
+            if phase == "prepared" and target.exists():
+                previous_identity = generation_identity(target)
+            elif source.exists() and (phase == "manual_recovery_required"):
+                previous_identity = generation_identity(source)
     if completed_at is None and current:
         completed_at = current.get("completed_at")
     journal = {
@@ -437,6 +448,7 @@ def write_transaction_journal(
         "phase": phase,
         "transaction_id": transaction_id,
         "staged_identity": staged_identity,
+        "previous_identity": previous_identity,
         "completed_at": completed_at,
     }
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -482,16 +494,32 @@ def read_transaction_journal(slot: str) -> dict | None:
             f"Full Backup-{slot} transaction journal is invalid; "
             "preserve all generation directories for operator inspection."
         )
-    identity = journal.get("staged_identity")
-    if identity is not None and (
-        not isinstance(identity, dict)
-        or not isinstance(identity.get("device"), int)
-        or not isinstance(identity.get("inode"), int)
-    ):
+    try:
+        uuid.UUID(journal["transaction_id"])
+    except (ValueError, AttributeError) as exc:
         raise RuntimeError(
-            f"Full Backup-{slot} transaction identity is invalid; "
-            "preserve all generation directories for operator inspection."
-        )
+            f"Full Backup-{slot} transaction ID is invalid; preserve all candidates."
+        ) from exc
+    for identity_key in ("staged_identity", "previous_identity"):
+        identity = journal.get(identity_key)
+        if identity is not None and (
+            not isinstance(identity, dict)
+            or not isinstance(identity.get("device"), int)
+            or not isinstance(identity.get("inode"), int)
+            or identity["device"] < 0 or identity["inode"] < 0
+        ):
+            raise RuntimeError(
+                f"Full Backup-{slot} {identity_key} is invalid; "
+                "preserve all generation directories for operator inspection."
+            )
+    completed_at = journal.get("completed_at")
+    if completed_at is not None:
+        try:
+            parse_time(completed_at)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Full Backup-{slot} completion timestamp is invalid; preserve all candidates."
+            ) from exc
     return journal
 
 
@@ -559,18 +587,19 @@ def resolve_full_recovery(
         )
     if resolution == "restore_previous":
         if (not previous.exists() and target.exists()
-                and journal.get("staged_identity") is not None
-                and generation_identity(target) != journal["staged_identity"]
-                and staging.exists()
-                and generation_identity(staging) == journal["staged_identity"]):
-            # The previous generation is already back at target; preserve the
-            # uninstalled candidate under the rejected name and acknowledge rollback.
+                and journal.get("previous_identity") is not None
+                and generation_identity(target) == journal["previous_identity"]):
+            # The previous generation is already back at target. Preserve any
+            # still-staged candidate before acknowledging the completed rollback.
             rejected = rejected_generation_path(slot, journal["transaction_id"])
-            if rejected.exists():
-                raise RuntimeError(
-                    f"Rejected-candidate path already exists; preserving all data: {rejected}"
-                )
-            os.replace(staging, rejected)
+            if staging.exists():
+                if (journal.get("staged_identity") is None
+                        or generation_identity(staging) != journal["staged_identity"]
+                        or rejected.exists()):
+                    raise RuntimeError(
+                        "Rollback candidates are ambiguous; preserving all directories."
+                    )
+                os.replace(staging, rejected)
             sync_backup_root()
             clear_transaction_journal(slot)
             logging.warning(
@@ -747,7 +776,8 @@ def recover_full_transaction(slot: str) -> int | None:
                 shutil.rmtree(staging)
                 sync_backup_root()
             return count
-        if (target.exists() and target_identity != staged_identity
+        if (target.exists() and journal.get("previous_identity") is not None
+                and target_identity == journal["previous_identity"]
                 and stage_identity == staged_identity and not previous.exists()):
             # The old target was restored after a failed install. It is not a full refresh.
             shutil.rmtree(staging)
@@ -762,6 +792,7 @@ def recover_full_transaction(slot: str) -> int | None:
             slot, "manual_recovery_required",
             transaction_id=journal["transaction_id"],
             staged_identity=staged_identity,
+            previous_identity=journal.get("previous_identity"),
         )
         raise RuntimeError(
             f"Backup-{slot} generation identity is ambiguous; candidates preserved."
