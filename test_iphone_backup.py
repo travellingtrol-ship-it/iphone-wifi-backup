@@ -222,7 +222,8 @@ class CommandTests(unittest.TestCase):
     @patch.object(app, "verify_backup", return_value=42)
     @patch.object(app, "run_command_with_monitoring")
     def test_full_command_stages_and_replaces_old_generation(self, run_mock, verify_mock):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, \\
+             patch.object(app, "STATE_DIR", Path(td) / "state"):
             app.BACKUP_ROOT = Path(td)
             target = Path(td) / "Backup-A"
             target.mkdir()
@@ -675,7 +676,7 @@ class FullRecoveryTests(unittest.TestCase):
         app.save_state(state)
         journal = app.write_transaction_journal(
             "A", "installed_pending_state",
-            staged_identity={"device": 1, "inode": 2},
+            staged_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
             completed_at="2026-12-15T22:00:00+01:00",
         )
         with patch.object(app, "ensure_recovery_store"):
@@ -748,6 +749,71 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertGreaterEqual(sync_mock.call_count, 3)
         self.assertTrue((self.target / app.UDID / "new").exists())
 
+
+
+
+    def test_generation_identity_survives_device_number_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            with patch.object(Path, "stat") as stat_mock:
+                # The marker-based identity must not consult st_dev or st_ino.
+                stat_mock.side_effect = AssertionError("stat identity must not be used")
+                self.assertEqual(app.generation_identity(generation), first)
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("manifest unreadable"))
+    def test_installed_pending_verification_failure_creates_manual_hold(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with self.assertRaisesRegex(RuntimeError, "failed verification"):
+            app.recover_full_transaction("A")
+        held = app.read_transaction_journal("A")
+        self.assertEqual(held["phase"], "manual_recovery_required")
+        self.assertEqual(held["staged_identity"], staged_id)
+        self.assertEqual(held["previous_identity"], previous_id)
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
+    def test_installed_pending_retries_backup_root_sync_when_cleanup_paths_absent(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        staged_id = app.generation_identity(self.target)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with patch.object(app, "verify_backup", return_value=7), \\
+             patch.object(app, "sync_backup_root") as sync_mock:
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        sync_mock.assert_called_once_with()
+
+    def test_legacy_rc6_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 2, "slot": "A", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 2)
+        with self.assertRaisesRegex(RuntimeError, "legacy RC6"):
+            app.resolve_full_recovery(
+                "A", "restore_previous", "11111111-2222-4333-8444-555555555555"
+            )
 
 
 class StorageTests(unittest.TestCase):
