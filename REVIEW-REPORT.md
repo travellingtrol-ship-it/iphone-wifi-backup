@@ -36,9 +36,9 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 
 The RC7 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
 - Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
-- 70 automated unit tests passed.
-- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561346213
-- Tested source commit: `c560c4f7e58bf3470766edf8bbce2772e0a24bf9`.
+- 72 automated unit tests passed.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561686825
+- Tested source commit: `8567b3532a7252ce166326515b13c1681680b667`.
 - Tests use temporary directories and mocks; no physical iPhone, keyring or backup SSD was used.
 
 ## Remaining technical limitations
