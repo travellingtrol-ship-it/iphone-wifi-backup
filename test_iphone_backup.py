@@ -333,6 +333,22 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(app.main([]), 0)
         backup_mock.assert_called_once_with("A", True)
 
+    @patch.object(app, "run_backup")
+    def test_legacy_journal_on_either_slot_blocks_all_rc7_backup_activity(self, backup_mock):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        app.transaction_journal_path("B").write_text(json.dumps({
+            "schema": 2, "slot": "B", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main([])
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main(["--dry-run"])
+        backup_mock.assert_not_called()
+
     @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
     @patch.object(app, "check_storage", return_value=200 * 1024**3)
     @patch.object(app, "run_backup")
