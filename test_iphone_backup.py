@@ -222,7 +222,7 @@ class CommandTests(unittest.TestCase):
     @patch.object(app, "verify_backup", return_value=42)
     @patch.object(app, "run_command_with_monitoring")
     def test_full_command_stages_and_replaces_old_generation(self, run_mock, verify_mock):
-        with tempfile.TemporaryDirectory() as td, \\
+        with tempfile.TemporaryDirectory() as td, \
              patch.object(app, "STATE_DIR", Path(td) / "state"):
             app.BACKUP_ROOT = Path(td)
             target = Path(td) / "Backup-A"
