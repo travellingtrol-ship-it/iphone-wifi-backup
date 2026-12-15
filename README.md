@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc8 — peer-review candidate  
+**Version:** 0.2.0-rc9 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -194,3 +194,10 @@ These are tracked separately so the project does not claim functionality that ha
 Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitised error message, Linux/Python versions, and a minimal reproduction instead.
 
 See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening an issue.
+
+
+## RC9 review corrections
+
+RC9 separates generation-marker parsing from directory fsync errors, keeps recovery inspection available when a generation marker is malformed, and reports rollback availability only when the resolver can validate the recorded previous generation and any staged candidate. Staged acceptance verifies that the staging UUID still matches the transaction journal before it can be installed. Initial scheduler baselines and timezone configuration are read at runtime rather than being frozen at module import.
+
+The verifier still checks encrypted manifest readability, not every payload object's presence, contents or decryptability. Incremental transfers still update the selected generation in place; an interrupted incremental run can leave that slot partially updated. These remain explicit limitations pending a safer incremental design and real restore testing.
