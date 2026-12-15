@@ -2,7 +2,7 @@
 
 **Last updated:** 15 December 2026  
 **Current candidate:** 0.2.0-rc9  
-**Status:** Draft PR #6; RC9 addresses three RC7 CodeRabbit findings. CI pending. Nothing is merged or installed.
+**Status:** Draft PR #7; RC9 addresses three RC7 CodeRabbit findings. CI pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -12,6 +12,7 @@
 - RC6 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/3
 - RC7 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/4
 - RC8 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/5
+- RC9 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/7
 - RC6 branch: `fix/rc6-recovery-hardening`
 - RC7 branch: `fix/rc7-persistent-recovery-identity`
 - RC8 branch: `fix/rc9-review-corrections`
