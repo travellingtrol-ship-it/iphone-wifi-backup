@@ -2,7 +2,7 @@
 
 **Last updated:** 15 December 2026  
 **Current candidate:** 0.2.0-rc7  
-**Status:** Draft PR #4; Python compilation and 72 automated tests pass. Independent review pending. Nothing is merged or installed.
+**Status:** Draft PR #4; Python compilation and 73 automated tests pass. Independent review pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -39,7 +39,7 @@ The recovery journal records both staged and previous generation identities. A c
 3. Recovery retries the backup-root directory sync before acknowledging completion, even when cleanup paths are already absent.
 4. The recovered-install path syncs the backup root after the installation rename and before advancing the journal.
 5. The full-command test isolates `STATE_DIR` inside its temporary directory.
-6. RC7 reads RC5 schema-1 and RC6 schema-2 journals for inspection but refuses automatic recovery or resolution using device/inode identities. Drain all pending RC6 transactions before upgrading; do not downgrade while any schema-3 RC7 journal exists.
+6. RC7 reads RC5 schema-1 and RC6 schema-2 journals for inspection but refuses automatic recovery or resolution using legacy identities. A global preflight blocks every RC7 backup run, including dry runs, until all legacy journals are resolved with their matching older release. Do not downgrade while any schema-3 RC7 journal exists.
 
 ## 4. Recovery CLI
 
@@ -63,7 +63,7 @@ Supported resolutions are `restore_previous`, `accept_staging`, and `accept_inst
 
 The RC6 regression suite covers transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 
-RC7 CI passed Python compilation and 72 automated tests on Python 3.12, commit `8567b3532a7252ce166326515b13c1681680b667`; run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561686825.
+RC7 CI passed Python compilation and 73 automated tests on Python 3.12, commit `0953a6632a3d10a679fdafbb868879e525ae8186`; run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397.
 
 GitHub Actions passed 65 tests on Python 3.12 for RC6 code revision `b80183f153610c02b84cbbfc8e8742fbc689b221`; Python syntax compilation also passed. Subsequent commits update documentation only. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
 
