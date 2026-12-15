@@ -418,8 +418,12 @@ def read_generation_marker(path: Path) -> dict:
             raise ValueError("generation_id must be a string")
         uuid.UUID(generation_id)
         return {"generation_id": generation_id}
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"Generation identity marker is missing: {marker}; preserve this generation."
+        ) from exc
     except OSError:
-        # Preserve the distinction between storage I/O failure and bad marker data.
+        # Preserve transient/read-only storage failures as filesystem errors.
         raise
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError(
