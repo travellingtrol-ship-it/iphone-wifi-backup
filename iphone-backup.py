@@ -214,6 +214,8 @@ def check_storage(slot: str | None = None, full: bool = False) -> int:
         raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
     if not BACKUP_ROOT.is_dir():
         raise RuntimeError(f"Backup root is missing: {BACKUP_ROOT}")
+    if os.stat(SSD_MOUNT).st_dev != os.stat(BACKUP_ROOT).st_dev:
+        raise RuntimeError("Backup root is not on the configured mounted SSD.")
     for existing_slot in ("A", "B"):
         directory = BACKUP_ROOT / f"Backup-{existing_slot}"
         if not directory.is_dir():
@@ -603,6 +605,12 @@ def resolve_full_recovery(
     elif resolution == "accept_installed":
         if not target.exists():
             raise RuntimeError("accept_installed requires an existing target generation.")
+        if (journal.get("staged_identity") is not None
+                and generation_identity(target) != journal["staged_identity"]):
+            raise RuntimeError(
+                "Target is not the staged generation recorded by this hold; "
+                "preserve candidates and choose another resolution."
+            )
         verify_backup(target / UDID)
         journal = write_transaction_journal(
             slot, "installed_pending_state",
@@ -692,7 +700,18 @@ def recover_full_transaction(slot: str) -> int | None:
         target_identity = generation_identity(target) if target.exists() else None
         stage_identity = generation_identity(staging) if staging.exists() else None
         if staged_identity and target_identity == staged_identity:
-            count = verify_backup(target / UDID)
+            try:
+                count = verify_backup(target / UDID)
+            except Exception as exc:
+                write_transaction_journal(
+                    slot, "manual_recovery_required",
+                    transaction_id=journal["transaction_id"],
+                    staged_identity=staged_identity,
+                )
+                raise RuntimeError(
+                    f"Installed Backup-{slot} candidate failed verification; "
+                    "all recovery candidates preserved."
+                ) from exc
             completed_at = now_local().isoformat(timespec="seconds")
             journal = write_transaction_journal(
                 slot, "installed_pending_state",
@@ -938,6 +957,13 @@ def main(argv: list[str] | None = None) -> int:
         slot, full = choose_run(state, now)
         if not SSD_MOUNT.is_mount():
             raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+
+        # Any pending transaction must be reconciled only against the intended SSD.
+        if full:
+            _, staging_path, previous_path = full_transaction_paths(slot)
+            if (transaction_journal_path(slot).exists()
+                    or staging_path.exists() or previous_path.exists()):
+                ensure_recovery_store()
 
         # A dry run is read-only, including when a previous full swap needs recovery.
         if args.dry_run and full:
