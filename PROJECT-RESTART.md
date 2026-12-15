@@ -39,7 +39,7 @@ The recovery journal records both staged and previous generation identities. A c
 3. Recovery retries the backup-root directory sync before acknowledging completion, even when cleanup paths are already absent.
 4. The recovered-install path syncs the backup root after the installation rename and before advancing the journal.
 5. The full-command test isolates `STATE_DIR` inside its temporary directory.
-6. RC7 reads RC6 schema-2 journals for inspection but refuses automatic recovery or resolution using device/inode identities. Drain all pending RC6 transactions before upgrading; do not downgrade while any schema-3 RC7 journal exists.
+6. RC7 reads RC5 schema-1 and RC6 schema-2 journals for inspection but refuses automatic recovery or resolution using device/inode identities. Drain all pending RC6 transactions before upgrading; do not downgrade while any schema-3 RC7 journal exists.
 
 ## 4. Recovery CLI
 
