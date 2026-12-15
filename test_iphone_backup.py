@@ -741,12 +741,16 @@ class FullRecoveryTests(unittest.TestCase):
         self.previous.mkdir()
         (self.previous / "fallback").write_text("old")
         app.save_state(app.initial_state())
-        journal = app.write_transaction_journal("A", "manual_recovery_required")
-        app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
+        completed_at = "2026-12-15T22:00:00+01:00"
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required", completed_at=completed_at
+        )
+        with patch.object(app, "now_local", return_value=dt("2026-12-18T09:00:00+01:00")):
+            app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
         state = app.load_state()
         self.assertEqual(state["last_slot"], "A")
-        self.assertIsNotNone(state["last_full_A"])
-        self.assertEqual(state["last_success"], state["last_full_A"])
+        self.assertEqual(state["last_full_A"], completed_at)
+        self.assertEqual(state["last_success"], completed_at)
         self.assertFalse(self.previous.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
 
