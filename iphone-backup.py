@@ -411,6 +411,10 @@ def ensure_generation_identity(path: Path) -> dict:
             data = json.loads(marker.read_text(encoding="utf-8"))
             generation_id = data["generation_id"]
             uuid.UUID(generation_id)
+            # A prior attempt may have published this marker but failed to sync
+            # the containing directory. Retry the durability barrier every time
+            # before allowing a transaction journal to rely on this identity.
+            fsync_directory(path)
             return {"generation_id": generation_id}
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
