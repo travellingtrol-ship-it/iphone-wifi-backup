@@ -721,6 +721,7 @@ def resolve_full_recovery(
                 "preserve candidates and choose another resolution."
             )
         verify_backup(target / UDID)
+        sync_backup_root()
         journal = write_transaction_journal(
             slot, "installed_pending_state",
             transaction_id=journal["transaction_id"],
@@ -906,6 +907,8 @@ def recover_full_transaction(slot: str) -> int | None:
             raise RuntimeError(
                 f"Backup-{slot} generation identity is ambiguous; candidates preserved."
             )
+        # The target may be a recovered rename not yet confirmed durable.
+        sync_backup_root()
         journal = write_transaction_journal(
             slot, "installed_pending_state",
             transaction_id=journal["transaction_id"],
