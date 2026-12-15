@@ -448,10 +448,10 @@ class FullRecoveryTests(unittest.TestCase):
             device.mkdir(parents=True)
             (device / "new").write_text("new")
         original_writer = app.write_transaction_journal
-        def fail_manual_write(slot, phase):
+        def fail_manual_write(slot, phase, **kwargs):
             if phase == "manual_recovery_required":
                 raise OSError("simulated journal update interruption")
-            return original_writer(slot, phase)
+            return original_writer(slot, phase, **kwargs)
         with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
              patch.object(app, "verify_backup", return_value=3), \
              patch.object(app, "write_transaction_journal", side_effect=fail_manual_write):
@@ -763,7 +763,7 @@ class FullRecoveryTests(unittest.TestCase):
             def renumbered_stat(path, *args, **kwargs):
                 info = original_stat(path, *args, **kwargs)
                 if path == generation:
-                    return SimpleNamespace(st_dev=info.st_dev + 100, st_ino=info.st_ino + 200)
+                    return info._replace(st_dev=info.st_dev + 100, st_ino=info.st_ino + 200)
                 return info
 
             with patch.object(Path, "stat", new=renumbered_stat):
