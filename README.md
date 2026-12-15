@@ -34,7 +34,7 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- RC7: 72 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561686825
+- RC7: 73 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397
 - Regression tests cover transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 - Tests use temporary directories and mocks; they do not prove physical SSD power-loss durability or unattended operation on a physical iPhone.
 - A real restore has not been tested.
@@ -44,7 +44,7 @@ This release is a peer-review candidate, not a claim of production readiness or 
 
 ## RC6/RC7 version transition
 
-Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-1 RC5 journal exists, use RC5 to inspect and resolve it; if a schema-2 RC6 journal exists, use RC6, then confirm both slots are clear before starting RC7. RC7 can display RC5 schema-1 and RC6 schema-2 legacy journals but deliberately refuses to reinterpret their device/inode identities. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
+Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-1 RC5 journal exists, use RC5 to inspect and resolve it; if a schema-2 RC6 journal exists, use RC6, then confirm both slots are clear before starting RC7. RC7 can inspect RC5 schema-1 and RC6 schema-2 legacy journals but refuses to reinterpret them. A legacy journal on either slot blocks all RC7 backup activity, including dry runs, until the matching older release resolves it. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
 
 ## Requirements
 
