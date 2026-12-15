@@ -444,7 +444,7 @@ def ensure_generation_identity(path: Path) -> dict:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
-            handle.write("\\n")
+            handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temp_name, 0o600)
