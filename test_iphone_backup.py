@@ -385,6 +385,20 @@ class FullRecoveryTests(unittest.TestCase):
         app.STATE_FILE = app.STATE_DIR / "state.json"
         self.target, self.staging, self.previous = app.full_transaction_paths("A")
 
+    def test_recovery_inspection_does_not_promise_missing_rollback(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+        )
+        with patch("builtins.print") as print_mock:
+            app.show_full_recovery("A")
+        report = json.loads(print_mock.call_args.args[0])
+        self.assertFalse(report["previous_exists"])
+        self.assertFalse(report["rollback_available"])
+
     def test_interrupted_before_stage_install_restores_old_generation(self):
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
