@@ -831,7 +831,7 @@ class FullRecoveryTests(unittest.TestCase):
             "completed_at": None,
         }))
         self.assertEqual(app.read_transaction_journal("A")["schema"], 2)
-        with self.assertRaisesRegex(RuntimeError, "legacy RC6"):
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
             app.resolve_full_recovery(
                 "A", "restore_previous", "11111111-2222-4333-8444-555555555555"
             )
