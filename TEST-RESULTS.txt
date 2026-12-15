@@ -1,6 +1,6 @@
-Release candidate: 0.2.0-rc8
+Release candidate: 0.2.0-rc9
 Python syntax compilation: PENDING (GitHub Actions)
-Unittest suite: PENDING (GitHub Actions; RC7 baseline 73 tests, RC8 adds 2 regression tests)
+Unit test suite: PENDING (GitHub Actions; RC8 baseline 75 tests with 1 CI failure; RC9 adds regression coverage)
 CI operating system: Ubuntu 26.04.1
 Execution mode: automated unit/simulation tests; temporary directories and mocks only
 Physical iPhone / keyring / backup SSD: NOT USED
