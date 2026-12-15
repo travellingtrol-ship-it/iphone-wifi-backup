@@ -245,7 +245,7 @@ class CommandTests(unittest.TestCase):
             self.assertFalse((Path(td) / ".Backup-A.previous").exists())
             self.assertTrue((other / "fallback-marker").exists())
             self.assertTrue((target / app.UDID / "new-full-marker").exists())
-            self.assertEqual(verify_mock.call_args.args[0],
+            self.assertEqual(verify_mock.call_args_list[0].args[0],
                              Path(td) / ".Backup-A.full-staging" / app.UDID)
 
 
@@ -341,7 +341,8 @@ class MainFlowTests(unittest.TestCase):
 
 
     def test_dry_run_does_not_consume_journal_only_completion_marker(self):
-        app.BACKUP_ROOT = Path(self.temp.name) / "backup-root"
+        app.SSD_MOUNT = Path(self.temp.name)
+        app.BACKUP_ROOT = app.SSD_MOUNT / "backup-root"
         app.BACKUP_ROOT.mkdir()
         (app.BACKUP_ROOT / "Backup-A").mkdir()
         (app.BACKUP_ROOT / "Backup-B").mkdir()
@@ -629,13 +630,12 @@ class FullRecoveryTests(unittest.TestCase):
         with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
              patch.object(app, "verify_backup", return_value=3):
             real_replace = app.os.replace
-            def interrupt_after_rollback(src, dst):
-                result = real_replace(src, dst)
-                if Path(src) == previous and Path(dst) == target:
-                    raise RuntimeError("simulated stop after rollback rename")
-                return result
-            with patch.object(app.os, "replace", side_effect=interrupt_after_rollback):
-                with self.assertRaisesRegex(RuntimeError, "stop after rollback"):
+            def fail_install_then_allow_rollback(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage installation failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_then_allow_rollback):
+                with self.assertRaisesRegex(OSError, "stage installation failure"):
                     app.run_backup("A", True)
         journal = app.read_transaction_journal("A")
         self.assertEqual(journal["phase"], "installing")
