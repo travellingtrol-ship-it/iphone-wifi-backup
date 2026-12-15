@@ -415,6 +415,41 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertTrue((staging / app.UDID / "new").exists())
         self.assertFalse(target.exists())
 
+    def test_failed_manual_journal_update_leaves_installing_marker_for_safe_retry(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        original_writer = app.write_transaction_journal
+        def fail_manual_write(slot, phase):
+            if phase == "manual_recovery_required":
+                raise OSError("simulated journal update interruption")
+            return original_writer(slot, phase)
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3), \
+             patch.object(app, "write_transaction_journal", side_effect=fail_manual_write):
+            real_replace = app.os.replace
+            def fail_install_and_rollback(src, dst):
+                if (Path(src), Path(dst)) in {
+                    (staging, target), (previous, target)
+                }:
+                    raise OSError("simulated rename failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
+                    app.run_backup("A", True)
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+            app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        self.assertFalse(target.exists())
+
     def test_installing_journal_with_absent_target_becomes_manual_hold(self):
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
