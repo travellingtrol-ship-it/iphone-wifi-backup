@@ -7,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc7"
+VERSION = "0.2.0-rc8"
 
 import argparse
 import calendar
@@ -662,7 +662,7 @@ def resolve_full_recovery(
         raise RuntimeError(
             f"Backup-{slot} has a legacy recovery journal (schema "
             f"{journal['schema']}). Resolve it using its matching older runner before switching versions; "
-            "RC7 will not reinterpret device/inode identities."
+            "RC8 will not reinterpret legacy device/inode identities."
         )
     if recovery_id is not None and recovery_id != journal["transaction_id"]:
         raise RuntimeError(
@@ -784,7 +784,7 @@ def recover_full_transaction(slot: str) -> int | None:
         raise RuntimeError(
             f"Backup-{slot} has a legacy recovery journal (schema "
             f"{journal['schema']}). Quiesce the runner and resolve it using the matching older runner "
-            "before allowing RC7 to manage this slot."
+            "before allowing RC8 to manage this slot."
         )
 
     if phase == "manual_recovery_required":
@@ -1055,14 +1055,14 @@ def run_backup(slot: str, full: bool) -> int:
 
 
 def ensure_no_legacy_transactions() -> None:
-    """Enforce the documented quiesce-and-drain boundary before any RC7 run."""
+    """Enforce the documented quiesce-and-drain boundary before any RC8 run."""
     for slot in ("A", "B"):
         journal = read_transaction_journal(slot)
         if journal is not None and journal["schema"] != 3:
             raise RuntimeError(
                 f"Legacy Backup-{slot} full-transaction journal schema "
                 f"{journal['schema']} detected. No backup has been started. "
-                "Stop RC7 and resolve the pending transaction using the matching "
+                "Stop RC8 and resolve the pending transaction using the matching "
                 "older release (RC5 for schema 1; RC6 for schema 2), then retry."
             )
 
