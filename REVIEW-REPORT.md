@@ -4,7 +4,7 @@ Updated: 15 December 2026
 
 ## Technical review baseline
 
-The RC6 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
+The RC6 baseline was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
 - Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
 - 65 automated unit tests passed.
 - CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
@@ -32,6 +32,15 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 5. The full-command test redirects `STATE_DIR` into its temporary directory.
 6. RC7 can inspect RC6 schema-2 journals but refuses to reinterpret their device/inode identities. Version changes require a quiesce-and-drain procedure.
 
+## RC7 validation baseline
+
+The RC7 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
+- Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
+- 69 automated unit tests passed.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49560869321
+- Tested source commit: `609202c64696f0d642a00417eb99a89fb2334e14`.
+- Tests use temporary directories and mocks; no physical iPhone, keyring or backup SSD was used.
+
 ## Remaining technical limitations
 
 - The verifier checks required metadata, encryption status, password access and the decrypted manifest. It does **not** independently decrypt or checksum every payload file.
@@ -44,4 +53,4 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 
 ## Review conclusion
 
-RC6 implements changes for all eight distinct findings in the RC5 CodeRabbit review, including the additional scenarios described in the four inline comments. The automated test suite and syntax compilation pass. This remains a draft peer-review candidate, not production-ready or approved for unattended backups. Obtain another independent review and complete physical-device validation before considering installation.
+RC7 implements changes for the five findings in the RC6 CodeRabbit review. Its syntax compilation and 69 automated tests pass in GitHub Actions. This remains a draft peer-review candidate, not production-ready or approved for unattended backups. Obtain independent review and complete physical-device validation before considering installation.
