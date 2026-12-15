@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc6 — peer-review candidate  
+**Version:** 0.2.0-rc7 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -34,13 +34,17 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- 65 automated tests passed on GitHub Actions for the current RC6 code (Python 3.12); Python syntax compilation also passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
+- RC7: 73 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397
 - Regression tests cover transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 - Tests use temporary directories and mocks; they do not prove physical SSD power-loss durability or unattended operation on a physical iPhone.
 - A real restore has not been tested.
 - The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file. Incremental runs update their selected generation in place; a failed transfer may leave that generation partially updated, while the other A/B generation remains untouched.
 
 This release is a peer-review candidate, not a claim of production readiness or legal certification.
+
+## RC6/RC7 version transition
+
+Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-1 RC5 journal exists, use RC5 to inspect and resolve it; if a schema-2 RC6 journal exists, use RC6, then confirm both slots are clear before starting RC7. RC7 can inspect RC5 schema-1 and RC6 schema-2 legacy journals but refuses to reinterpret them. A legacy journal on either slot blocks all RC7 backup activity, including dry runs, until the matching older release resolves it. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
 
 ## Requirements
 

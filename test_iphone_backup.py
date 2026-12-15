@@ -222,7 +222,8 @@ class CommandTests(unittest.TestCase):
     @patch.object(app, "verify_backup", return_value=42)
     @patch.object(app, "run_command_with_monitoring")
     def test_full_command_stages_and_replaces_old_generation(self, run_mock, verify_mock):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(app, "STATE_DIR", Path(td) / "state"):
             app.BACKUP_ROOT = Path(td)
             target = Path(td) / "Backup-A"
             target.mkdir()
@@ -331,6 +332,22 @@ class MainFlowTests(unittest.TestCase):
     def test_warning_band_allows_real_backup(self, backup_mock, storage_mock, now_mock):
         self.assertEqual(app.main([]), 0)
         backup_mock.assert_called_once_with("A", True)
+
+    @patch.object(app, "run_backup")
+    def test_legacy_journal_on_either_slot_blocks_all_rc7_backup_activity(self, backup_mock):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        app.transaction_journal_path("B").write_text(json.dumps({
+            "schema": 2, "slot": "B", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main([])
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main(["--dry-run"])
+        backup_mock.assert_not_called()
 
     @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
     @patch.object(app, "check_storage", return_value=200 * 1024**3)
@@ -447,10 +464,10 @@ class FullRecoveryTests(unittest.TestCase):
             device.mkdir(parents=True)
             (device / "new").write_text("new")
         original_writer = app.write_transaction_journal
-        def fail_manual_write(slot, phase):
+        def fail_manual_write(slot, phase, **kwargs):
             if phase == "manual_recovery_required":
                 raise OSError("simulated journal update interruption")
-            return original_writer(slot, phase)
+            return original_writer(slot, phase, **kwargs)
         with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
              patch.object(app, "verify_backup", return_value=3), \
              patch.object(app, "write_transaction_journal", side_effect=fail_manual_write):
@@ -675,7 +692,7 @@ class FullRecoveryTests(unittest.TestCase):
         app.save_state(state)
         journal = app.write_transaction_journal(
             "A", "installed_pending_state",
-            staged_identity={"device": 1, "inode": 2},
+            staged_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
             completed_at="2026-12-15T22:00:00+01:00",
         )
         with patch.object(app, "ensure_recovery_store"):
@@ -748,6 +765,134 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertGreaterEqual(sync_mock.call_count, 3)
         self.assertTrue((self.target / app.UDID / "new").exists())
 
+
+
+
+    def test_generation_identity_survives_device_number_change(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            original_stat = Path.stat
+
+            def renumbered_stat(path, *args, **kwargs):
+                info = original_stat(path, *args, **kwargs)
+                if path == generation:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_dev=info.st_dev + 100,
+                        st_ino=info.st_ino + 200,
+                    )
+                return info
+
+            with patch.object(Path, "stat", new=renumbered_stat):
+                self.assertEqual(app.generation_identity(generation), first)
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("manifest unreadable"))
+    def test_installed_pending_verification_failure_creates_manual_hold(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with self.assertRaisesRegex(RuntimeError, "failed verification"):
+            app.recover_full_transaction("A")
+        held = app.read_transaction_journal("A")
+        self.assertEqual(held["phase"], "manual_recovery_required")
+        self.assertEqual(held["staged_identity"], staged_id)
+        self.assertEqual(held["previous_identity"], previous_id)
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
+    def test_recovered_install_sync_precedes_installed_pending_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+        )
+        events = []
+        original_writer = app.write_transaction_journal
+
+        def record_writer(slot, phase, **kwargs):
+            if phase == "installed_pending_state":
+                events.append("journal")
+            return original_writer(slot, phase, **kwargs)
+
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root", side_effect=lambda: events.append("sync")), \
+             patch.object(app, "write_transaction_journal", side_effect=record_writer):
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        self.assertLess(events.index("sync"), events.index("journal"))
+
+    def test_recovered_install_sync_failure_does_not_advance_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity=app.generation_identity(self.previous),
+        )
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root", side_effect=OSError("fsync failed")):
+            with self.assertRaisesRegex(OSError, "fsync failed"):
+                app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
+    def test_installed_pending_retries_backup_root_sync_when_cleanup_paths_absent(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        staged_id = app.generation_identity(self.target)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root") as sync_mock:
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        sync_mock.assert_called_once_with()
+
+    def test_legacy_rc5_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 1, "slot": "A", "phase": "manual_recovery_required"
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 1)
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
+            app.recover_full_transaction("A")
+
+    def test_legacy_rc6_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 2, "slot": "A", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 2)
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
+            app.resolve_full_recovery(
+                "A", "restore_previous", "11111111-2222-4333-8444-555555555555"
+            )
 
 
 class StorageTests(unittest.TestCase):

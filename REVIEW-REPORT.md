@@ -1,10 +1,10 @@
-# Technical review report — 0.2.0-rc6
+# Technical review report — 0.2.0-rc7
 
 Updated: 15 December 2026
 
 ## Technical review baseline
 
-The RC6 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
+The RC6 baseline was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
 - Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
 - 65 automated unit tests passed.
 - CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
@@ -12,7 +12,7 @@ The RC6 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.1
 
 The RC5 CodeRabbit review was a static/finite-model review. Its report explicitly stated that repository code was not executed for the cited interruption sequence. RC6 adds regression tests for those reported states.
 
-## Changes in RC6
+## Changes carried forward from RC6
 
 1. **Generation identity and rollback detection:** the journal persists a unique transaction ID, the staged generation's device/inode identity, and the previous generation's identity. A restored previous generation is distinguished from the newly installed generation and is not credited as a full refresh.
 2. **Stale resolution protection:** inspection displays the transaction ID, and the CLI requires that exact ID for a resolution. The active journal is checked while holding the exclusive lock.
@@ -22,6 +22,24 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 6. **Read-only dry run:** a pending journal is included in the recovery guard. Dry-run does not consume journal evidence or alter generation directories.
 7. **Mounted-store check:** recovery CLI commands and scheduled recovery verify that the configured SSD mount is mounted and the backup root resides on that filesystem. Storage checks enforce the same-filesystem condition.
 8. **Lock contention status:** inspection/resolution return exit status 75 when skipped because the lock is held. Ordinary timer invocations retain the existing successful skip status.
+
+## RC7 changes addressing CodeRabbit's RC6 review
+
+1. Generation identity is now a UUID marker stored and synced inside each generation directory; it does not depend on Linux device numbers or inode numbers.
+2. Verification failure in `installed_pending_state` changes the journal to `manual_recovery_required`, preserving both candidate generations and their recorded identities.
+3. Recovery retries `fsync(BACKUP_ROOT)` before returning a recovered completion, even when cleanup paths are already absent.
+4. Recovery syncs the backup root after the installation rename and before writing `installed_pending_state`.
+5. The full-command test redirects `STATE_DIR` into its temporary directory.
+6. RC7 can inspect RC5 schema-1 and RC6 schema-2 journals but refuses to reinterpret them. A global preflight blocks all backup activity, including dry runs, until the matching older release resolves any legacy journal.
+
+## RC7 validation baseline
+
+The RC7 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
+- Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
+- 73 automated unit tests passed.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397
+- Tested source commit: `0953a6632a3d10a679fdafbb868879e525ae8186`.
+- Tests use temporary directories and mocks; no physical iPhone, keyring or backup SSD was used.
 
 ## Remaining technical limitations
 
@@ -35,4 +53,4 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 
 ## Review conclusion
 
-RC6 implements changes for all eight distinct findings in the RC5 CodeRabbit review, including the additional scenarios described in the four inline comments. The automated test suite and syntax compilation pass. This remains a draft peer-review candidate, not production-ready or approved for unattended backups. Obtain another independent review and complete physical-device validation before considering installation.
+RC7 implements changes for the five findings in the RC6 CodeRabbit review. Its syntax compilation and 70 automated tests pass in GitHub Actions. This remains a draft peer-review candidate, not production-ready or approved for unattended backups. Obtain independent review and complete physical-device validation before considering installation.
