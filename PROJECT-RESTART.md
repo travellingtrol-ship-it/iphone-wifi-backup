@@ -1,8 +1,8 @@
 # iPhone Wi-Fi Backup — project restart notes
 
 **Last updated:** 15 December 2026  
-**Current candidate:** 0.2.0-rc6  
-**Status:** Draft PR #3; 65 automated tests and Python compilation pass on the current RC6 code. Nothing is merged or installed.
+**Current candidate:** 0.2.0-rc7  
+**Status:** RC7 branch `fix/rc7-persistent-recovery-identity`; CI and independent review pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -10,13 +10,14 @@
 - RC4 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
 - RC5 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/2
 - RC6 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/3
+- RC7 review: pending
 - RC6 branch: `fix/rc6-recovery-hardening`
 
 The Codeberg repository was deleted. The Codeberg account is retained but dormant. GitHub is the active publication and review location.
 
 RC6 is based on the RC5 review branch. PR #2 remains open as review history; PR #3 targets the RC5 branch. Do not merge either PR until independent review is complete and the user explicitly approves.
 
-## 2. RC6 changes
+## 2. RC6 changes carried forward
 
 RC6 addresses the eight distinct findings from the RC5 CodeRabbit review:
 
@@ -31,7 +32,16 @@ RC6 addresses the eight distinct findings from the RC5 CodeRabbit review:
 
 The recovery journal records both staged and previous generation identities. A completed full swap remains journalled until scheduler state durably records its completion. A later normal invocation can clear an already-acknowledged journal without moving the schedule backwards.
 
-## 3. Recovery CLI
+## 3. RC7 changes
+
+1. Replaces `st_dev`/`st_ino` generation identity with a persistent UUID marker inside each generation directory. Marker creation is file-synced and directory-synced.
+2. Verification failure in `installed_pending_state` creates a manual recovery hold while preserving both generations and journal identities.
+3. Recovery retries the backup-root directory sync before acknowledging completion, even when cleanup paths are already absent.
+4. The recovered-install path syncs the backup root after the installation rename and before advancing the journal.
+5. The full-command test isolates `STATE_DIR` inside its temporary directory.
+6. RC7 reads RC6 schema-2 journals for inspection but refuses automatic recovery or resolution using device/inode identities. Drain all pending RC6 transactions before upgrading; do not downgrade while any schema-3 RC7 journal exists.
+
+## 4. Recovery CLI
 
 Inspect a hold:
 
@@ -49,7 +59,7 @@ The JSON output includes a transaction-specific `recovery_id`. Supply that exact
 
 Supported resolutions are `restore_previous`, `accept_staging`, and `accept_installed`. If an invalid target is present, `restore_previous` moves it to a rejected-candidate directory and preserves it before restoring the previous generation.
 
-## 4. Validation status and limits
+## 5. Validation status and limits
 
 The RC6 regression suite covers transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 
@@ -61,7 +71,7 @@ The verifier decrypts and enumerates the backup manifest; it does not decrypt/ch
 
 Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-change log, and a tested restore workflow remain unimplemented.
 
-## 5. Agreed operating requirements
+## 6. Agreed operating requirements
 
 - Maintain two encrypted local generations, Backup-A and Backup-B, on the external SSD.
 - Ordinary backups are incremental and scheduled every five days after the last successful verified backup.
@@ -71,7 +81,7 @@ Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-c
 - Do not use iCloud.
 - Do not install or enable automation until peer review is complete and the user explicitly approves.
 
-## 6. Project operating rules
+## 7. Project operating rules
 
 - Keep secrets, identifiers, private environment files, backup data and personal local paths out of public commits.
 - Do not invent or configure Git identity.
@@ -80,7 +90,7 @@ Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-c
 - Do not claim payload-level integrity, unattended operation or restore capability until directly tested.
 - Preserve the user's one-action-at-a-time workflow when giving local terminal instructions.
 
-## 7. Main project files
+## 8. Main project files
 
 - `iphone-backup.py` — scheduler, storage policy, backup runner, verification and transaction recovery.
 - `test_iphone_backup.py` — unit and simulation tests.
