@@ -1,8 +1,8 @@
 # iPhone Wi-Fi Backup — project restart notes
 
 **Last updated:** 15 December 2026  
-**Current candidate:** 0.2.0-rc8  
-**Status:** Draft PR #5; RC8 addresses three RC7 CodeRabbit findings. CI pending. Nothing is merged or installed.
+**Current candidate:** 0.2.0-rc9  
+**Status:** Draft PR #6; RC9 addresses three RC7 CodeRabbit findings. CI pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -14,7 +14,7 @@
 - RC8 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/5
 - RC6 branch: `fix/rc6-recovery-hardening`
 - RC7 branch: `fix/rc7-persistent-recovery-identity`
-- RC8 branch: `fix/rc8-marker-and-recovery-timestamps`
+- RC8 branch: `fix/rc9-review-corrections`
 
 The Codeberg repository was deleted. The Codeberg account is retained but dormant. GitHub is the active publication and review location.
 
@@ -111,3 +111,17 @@ Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-c
 - `backup.env.example` — placeholders for private local configuration.
 - `README.md`, `REVIEW-REPORT.md`, `TEST-RESULTS.txt` — project documentation and validation record.
 - `.github/workflows/tests.yml` — Python compilation and unit-test workflow.
+
+
+## RC9 changes (15 December 2026)
+
+- Corrects the RC8 CI failure by separating marker validation from directory fsync; transient fsync errors retain their real exception and do not mark a valid UUID corrupt.
+- Validates generation-marker JSON shape and makes recovery inspection resilient to malformed marker data.
+- Computes rollback availability using the same previous/staging identity conditions enforced by the restore resolver.
+- Requires accept_staging to match the journal's staged-generation UUID before accepting it; preserves transaction metadata on post-rename verification failure.
+- Loads timezone and initial baseline configuration at runtime, avoiding import-time timezone failure and stale environment capture.
+- Adds regression tests for marker sync retry, malformed marker handling, rollback eligibility, staged-generation replacement, and runtime baseline configuration.
+
+RC9 is a draft peer-review candidate. CI status and independent review must be checked before any installation decision. The verification and dependency checks performed locally apply to the existing ~/iphone-verify-env only; they do not prove the future production service environment.
+
+Known design limits remain unchanged: incremental backups write directly into the active generation, so interruption can partially update that slot; the verifier checks the encrypted manifest but does not independently audit every payload file. Physical-device, SSD power-loss, unattended service and restore tests remain outstanding.
