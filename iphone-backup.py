@@ -762,7 +762,7 @@ def resolve_full_recovery(
                 "restore_previous requires an existing, identity-matched previous "
                 "generation or a provably restored target."
             )
-        if read_generation_marker(previous) != expected_previous:
+        if generation_identity(previous) != expected_previous:
             raise RuntimeError(
                 "Previous-generation identity does not match the recovery journal; "
                 "preserving all directories."
