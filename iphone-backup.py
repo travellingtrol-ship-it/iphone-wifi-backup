@@ -7,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc4"
+VERSION = "0.2.0-rc5"
 
 import argparse
 import calendar
@@ -363,51 +363,189 @@ def full_transaction_paths(slot: str) -> tuple[Path, Path, Path]:
     return target, staging, previous
 
 
-def recover_full_transaction(slot: str) -> int | None:
-    """Recover a full-backup swap without discarding an unverified generation."""
+def transaction_journal_path(slot: str) -> Path:
     if slot not in {"A", "B"}:
         raise ValueError(f"Invalid backup slot: {slot!r}")
+    return STATE_DIR / f"full-transaction-{slot}.json"
+
+
+def write_transaction_journal(slot: str, phase: str) -> None:
+    """Atomically persist a transaction phase before relying on it after a crash."""
+    allowed = {"prepared", "old_moved", "installing", "manual_recovery_required"}
+    if phase not in allowed:
+        raise ValueError(f"Invalid full transaction phase: {phase!r}")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    path = transaction_journal_path(slot)
+    fd, temp_name = tempfile.mkstemp(prefix=f"{path.name}.", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"schema": 1, "slot": slot, "phase": phase}, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+        dir_fd = os.open(STATE_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def read_transaction_journal(slot: str) -> dict | None:
+    path = transaction_journal_path(slot)
+    if not path.exists():
+        return None
+    try:
+        with path.open(encoding="utf-8") as handle:
+            journal = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is unreadable; "
+            "preserve all generation directories for operator inspection."
+        ) from exc
+    if (not isinstance(journal, dict) or journal.get("schema") != 1
+            or journal.get("slot") != slot
+            or journal.get("phase") not in {
+                "prepared", "old_moved", "installing", "manual_recovery_required"
+            }):
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is invalid; "
+            "preserve all generation directories for operator inspection."
+        )
+    return journal
+
+
+def clear_transaction_journal(slot: str) -> None:
+    path = transaction_journal_path(slot)
+    if path.exists():
+        path.unlink()
+        dir_fd = os.open(STATE_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def show_full_recovery(slot: str) -> None:
     target, staging, previous = full_transaction_paths(slot)
+    print(json.dumps({
+        "slot": slot,
+        "journal": read_transaction_journal(slot),
+        "target_exists": target.exists(),
+        "staging_exists": staging.exists(),
+        "previous_exists": previous.exists(),
+        "target": str(target),
+        "staging": str(staging),
+        "previous": str(previous),
+    }, indent=2))
 
-    if previous.exists():
-        if target.exists():
-            try:
-                count = verify_backup(target / UDID)
-            except Exception as exc:
-                # A verification error can mean keyring, dependency, I/O or password
-                # trouble; it is not proof that the candidate backup is corrupt.
-                # Preserve BOTH directories for diagnosis and manual recovery.
-                logging.critical(
-                    "Cannot verify the installed Backup-%s candidate. Preserving "
-                    "%s and %s; no generation has been deleted.",
-                    slot, target, previous,
-                )
-                raise RuntimeError(
-                    f"Backup-{slot} full-swap recovery is ambiguous. Both the "
-                    "installed candidate and previous generation were preserved; "
-                    "resolve the verification problem before retrying."
-                ) from exc
-            else:
-                logging.info(
-                    "Recovered a completed full Backup-%s swap (%d manifest files).",
-                    slot, count,
-                )
-                shutil.rmtree(previous)
-                if staging.exists():
-                    shutil.rmtree(staging)
-                return count
 
-        # Power loss after moving the old target aside but before installing staging.
-        # The target is absent, so this rename restores the old generation safely.
+def resolve_full_recovery(slot: str, resolution: str) -> None:
+    """Perform an explicitly selected resolution of a held full-swap transaction."""
+    target, staging, previous = full_transaction_paths(slot)
+    journal = read_transaction_journal(slot)
+    if journal is None or journal["phase"] != "manual_recovery_required":
+        raise RuntimeError(f"Backup-{slot} has no manual-recovery hold to resolve.")
+    if resolution == "restore_previous":
+        if target.exists() or not previous.exists():
+            raise RuntimeError(
+                "restore_previous requires an absent target and an existing previous generation."
+            )
         os.replace(previous, target)
         if staging.exists():
             shutil.rmtree(staging)
-        logging.warning("Restored previous Backup-%s after an interrupted swap.", slot)
+    elif resolution == "accept_staging":
+        if target.exists() or not staging.exists():
+            raise RuntimeError(
+                "accept_staging requires an absent target and an existing staging generation."
+            )
+        verify_backup(staging / UDID)
+        os.replace(staging, target)
+        verify_backup(target / UDID)
+        if previous.exists():
+            shutil.rmtree(previous)
+    elif resolution == "accept_installed":
+        if not target.exists():
+            raise RuntimeError("accept_installed requires an existing target generation.")
+        verify_backup(target / UDID)
+        if previous.exists():
+            shutil.rmtree(previous)
+        if staging.exists():
+            shutil.rmtree(staging)
+    else:
+        raise ValueError(f"Unknown recovery resolution: {resolution!r}")
+    clear_transaction_journal(slot)
+    logging.warning("Operator explicitly resolved Backup-%s full recovery using %s.",
+                    slot, resolution)
+
+
+def recover_full_transaction(slot: str) -> int | None:
+    """Recover a full swap; ambiguous states are held for explicit operator action."""
+    target, staging, previous = full_transaction_paths(slot)
+    journal = read_transaction_journal(slot)
+    phase = journal["phase"] if journal else None
+
+    if phase == "manual_recovery_required":
+        raise RuntimeError(
+            f"Backup-{slot} is held in manual_recovery_required state. "
+            f"Inspect with --show-full-recovery {slot}; resolve explicitly."
+        )
+
+    if previous.exists() and not target.exists():
+        if phase == "installing" or phase is None:
+            # The durable installing marker means the staged rename may have failed
+            # or the process may have stopped mid-transaction. Preserve all candidates.
+            write_transaction_journal(slot, "manual_recovery_required")
+            raise RuntimeError(
+                f"Backup-{slot} recovery is ambiguous; all candidates preserved "
+                "under manual_recovery_required."
+            )
+        os.replace(previous, target)
+        if staging.exists():
+            shutil.rmtree(staging)
+        clear_transaction_journal(slot)
+        logging.warning("Restored previous Backup-%s before stage installation.", slot)
         return None
 
-    # Staging without a previous directory means the swap never began.
-    if staging.exists():
+    if previous.exists() and target.exists():
+        try:
+            count = verify_backup(target / UDID)
+        except Exception as exc:
+            write_transaction_journal(slot, "manual_recovery_required")
+            logging.critical(
+                "Cannot verify installed Backup-%s candidate; preserving target, "
+                "previous and staging for operator recovery.", slot,
+            )
+            raise RuntimeError(
+                f"Backup-{slot} full-swap recovery is ambiguous; candidates preserved."
+            ) from exc
+        shutil.rmtree(previous)
+        if staging.exists():
+            shutil.rmtree(staging)
+        clear_transaction_journal(slot)
+        logging.info("Recovered completed full Backup-%s swap (%d files).", slot, count)
+        return count
+
+    if target.exists() and phase in {"prepared", "old_moved"}:
+        if staging.exists():
+            shutil.rmtree(staging)
+        clear_transaction_journal(slot)
+        return None
+
+    if target.exists() and phase == "installing":
+        count = verify_backup(target / UDID)
+        clear_transaction_journal(slot)
+        return count
+
+    if staging.exists() and not previous.exists():
         shutil.rmtree(staging)
+    if phase:
+        clear_transaction_journal(slot)
     return None
 
 
@@ -439,27 +577,35 @@ def run_backup(slot: str, full: bool) -> int:
 
     if full:
         _, staging, previous = full_transaction_paths(slot)
-        # Both directories are on the same SSD, so rename operations stay local.
+        # Persist intent before each rename. 'installing' is durable before
+        # attempting stage installation, so an absent target is never guessed safe.
+        write_transaction_journal(slot, "prepared")
         os.replace(target, previous)
+        write_transaction_journal(slot, "old_moved")
+        write_transaction_journal(slot, "installing")
         try:
             os.replace(staging, target)
         except Exception as swap_error:
             try:
                 os.replace(previous, target)
             except Exception as rollback_error:
+                # The durable installing marker remains if this journal update fails.
+                try:
+                    write_transaction_journal(slot, "manual_recovery_required")
+                except Exception:
+                    logging.exception("Could not update manual-recovery journal; "
+                                      "durable installing marker remains.")
                 logging.critical(
-                    "Full Backup-%s swap failed and rollback also failed. "
-                    "The previous generation remains at %s; staging remains at %s.",
+                    "Full Backup-%s install and rollback failed. Preserving %s and %s.",
                     slot, previous, staging,
                 )
                 raise RuntimeError(
-                    f"Backup-{slot} swap failed and automatic rollback failed; "
-                    f"preserve {previous} and {staging} for manual recovery."
+                    f"Backup-{slot} install and rollback failed; manual recovery required."
                 ) from rollback_error
+            clear_transaction_journal(slot)
             raise swap_error
-        # Treat cleanup as part of the commit: if it fails, leave state unchanged.
-        # The next run can verify the installed generation and finish this cleanup.
         shutil.rmtree(previous)
+        clear_transaction_journal(slot)
 
     logging.info(
         "Offline encrypted verification passed: %d files in manifest.", file_count
@@ -480,7 +626,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="create the one-time state file from the reviewed existing-backup baseline",
     )
+    parser.add_argument("--show-full-recovery", choices=("A", "B"))
+    parser.add_argument("--resolve-full-recovery", choices=("A", "B"))
+    parser.add_argument(
+        "--resolution",
+        choices=("restore_previous", "accept_staging", "accept_installed"),
+    )
     args = parser.parse_args(argv)
+    if args.resolution and not args.resolve_full_recovery:
+        parser.error("--resolution requires --resolve-full-recovery")
+    if args.resolve_full_recovery and not args.resolution:
+        parser.error("--resolve-full-recovery requires --resolution")
 
     os.umask(0o077)
     configure_logging()
@@ -491,6 +647,13 @@ def main(argv: list[str] | None = None) -> int:
             fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             logging.info("Another backup process holds the lock; skipping this tick.")
+            return 0
+
+        if args.show_full_recovery:
+            show_full_recovery(args.show_full_recovery)
+            return 0
+        if args.resolve_full_recovery:
+            resolve_full_recovery(args.resolve_full_recovery, args.resolution)
             return 0
 
         if args.initialize:
