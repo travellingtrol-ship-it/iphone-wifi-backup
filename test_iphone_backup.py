@@ -796,6 +796,48 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertTrue(self.target.exists())
         self.assertTrue(self.previous.exists())
 
+    def test_recovered_install_sync_precedes_installed_pending_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+        )
+        events = []
+        original_writer = app.write_transaction_journal
+
+        def record_writer(slot, phase, **kwargs):
+            if phase == "installed_pending_state":
+                events.append("journal")
+            return original_writer(slot, phase, **kwargs)
+
+        with patch.object(app, "verify_backup", return_value=7), \\
+             patch.object(app, "sync_backup_root", side_effect=lambda: events.append("sync")), \\
+             patch.object(app, "write_transaction_journal", side_effect=record_writer):
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        self.assertLess(events.index("sync"), events.index("journal"))
+
+    def test_recovered_install_sync_failure_does_not_advance_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity=app.generation_identity(self.previous),
+        )
+        with patch.object(app, "verify_backup", return_value=7), \\
+             patch.object(app, "sync_backup_root", side_effect=OSError("fsync failed")):
+            with self.assertRaisesRegex(OSError, "fsync failed"):
+                app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
     def test_installed_pending_retries_backup_root_sync_when_cleanup_paths_absent(self):
         self.target.mkdir()
         (self.target / app.UDID).mkdir()
