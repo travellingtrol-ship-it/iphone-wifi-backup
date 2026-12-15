@@ -1,6 +1,6 @@
 # iPhone Wi-Fi Backup — project restart notes
 
-**Last updated:** 12 December 2026  
+**Last updated:** 15 December 2026  
 **Current candidate:** 0.2.0-rc4 (review branch; not merged or installed)  
 **Status:** 47 automated tests pass; independent peer review and real-device validation remain pending.
 
@@ -13,7 +13,7 @@ The public `main` branches currently contain 0.2.0-rc3. The rc4 fixes are on Git
 
 `fix/rc4-safe-recovery`
 
-Current branch HEAD: `d4e33620527bd579b2eadd15148cf49b1b584606`
+Current branch HEAD before this privacy update: `d4e33620527bd579b2eadd15148cf49b1b584606`.
 
 Draft peer-review pull request: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
 
@@ -42,10 +42,10 @@ https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/490209
 
 ## 4. Agreed backup design and user requirements
 
-- Laptop: Lenovo ThinkPad X1 Extreme Gen 3, model 20TK000AMB.
+- Laptop: Lenovo ThinkPad X1 Extreme Gen 3.
 - OS: Ubuntu 26.04.1 LTS.
 - iPhone: iPhone 17, iOS 27.2.1.
-- Backup destination: dedicated 2 TB Samsung SSD.
+- Backup destination: dedicated 2 TB external SSD.
 - Two independent generations: Backup-A and Backup-B.
 - Ordinary backups every five days, incremental.
 - Full A refresh every three months; full B refresh five days after A.
@@ -66,17 +66,12 @@ The real device UDID, SSD mount UUID/path, IP address, keyring password and priv
 
 ## 5. Tomorrow's starting point
 
-First inspect the local clones and branch status. The known local paths are:
+First inspect the local clones and branch status. Set `SYNC_CLONE` to the path of your local Codeberg synchronisation clone and `PROJECT_DIR` to the project working directory. Keep those actual paths in your local notes, not in this public document.
 
-- Existing Codeberg sync clone: `/home/joe/Desktop/iPhone programming/iphone-backup-codeberg-sync`
-- Earlier extracted project folder: `/home/joe/Desktop/iPhone programming/iphone-backup-public-review`
-
-The sync clone was originally cloned from GitHub main and has Codeberg as a remote. It may still be on main at rc3. Fetch the rc4 branch from GitHub before using it.
-
-Suggested first command in a terminal:
+Suggested first command in a terminal, after substituting your local clone path:
 
 ```bash
-cd "/home/joe/Desktop/iPhone programming/iphone-backup-codeberg-sync" && git status --short --branch && git remote -v
+cd "/path/to/your/local/iphone-backup-codeberg-sync" && git status --short --branch && git remote -v
 ```
 
 Then fetch the rc4 branch:
@@ -111,7 +106,7 @@ If the local branch already exists, switch to it and pull instead of creating it
 - Never invent or assume the user's email address or Git identity. Never configure Git identity without explicit user approval.
 - Do not install or enable the backup service without explicit approval.
 - Do not change the existing backups or run a real restore as part of software review.
-- Keep secrets, identifiers and private paths out of public commits.
+- Keep secrets, identifiers and private local paths out of public commits.
 - Distinguish tests that passed in simulation/CI from tests performed on the actual iPhone.
 - Do not claim payload integrity, unattended operation or restore capability until directly tested.
 - No iCloud.
