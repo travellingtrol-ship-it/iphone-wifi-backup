@@ -1027,6 +1027,19 @@ def run_backup(slot: str, full: bool) -> int:
     return file_count
 
 
+def ensure_no_legacy_transactions() -> None:
+    """Enforce the documented quiesce-and-drain boundary before any RC7 run."""
+    for slot in ("A", "B"):
+        journal = read_transaction_journal(slot)
+        if journal is not None and journal["schema"] != 3:
+            raise RuntimeError(
+                f"Legacy Backup-{slot} full-transaction journal schema "
+                f"{journal['schema']} detected. No backup has been started. "
+                "Stop RC7 and resolve the pending transaction using the matching "
+                "older release (RC5 for schema 1; RC6 for schema 2), then retry."
+            )
+
+
 def reconcile_recorded_transactions(state: dict) -> None:
     """Clear pending journals only when scheduler state already records that exact transaction."""
     for slot in ("A", "B"):
@@ -1113,6 +1126,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         state = load_state()
+        # A legacy journal on either slot blocks all RC7 backup activity until
+        # the matching older release has drained it; this also applies to dry runs.
+        ensure_no_legacy_transactions()
         if not args.dry_run:
             reconcile_recorded_transactions(state)
         now = now_local()
