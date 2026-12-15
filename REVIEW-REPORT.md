@@ -54,3 +54,14 @@ The RC7 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.1
 ## Review conclusion
 
 RC7 implements changes for the five findings in the RC6 CodeRabbit review. Its syntax compilation and 70 automated tests pass in GitHub Actions. This remains a draft peer-review candidate, not production-ready or approved for unattended backups. Obtain independent review and complete physical-device validation before considering installation.
+
+
+## RC7 CodeRabbit review and RC8 responses
+
+The RC7 CodeRabbit review raised two Minor findings and one Trivial finding:
+
+1. **Generation-marker durability:** an existing marker could be returned after a prior directory fsync failure without retrying the sync. RC8 now syncs the generation directory on every existing-marker read before returning its UUID. A regression test simulates the failed sync and verifies that the retry repeats it without changing the UUID.
+2. **Completion timestamp:** accepting an installed generation after a delayed manual hold could replace the original completion timestamp with the later acceptance time. RC8 preserves the journal's original `completed_at` for both installed and staged acceptance. A regression test accepts a generation three days later and checks scheduler state against the original timestamp.
+3. **Rollback availability:** a verification hold could imply that a previous generation remained available after it had already been deleted. RC8 reports `rollback_available` based on an existing previous generation or a provably restored previous generation, and recovery errors now refer to existing candidates rather than promising a rollback copy.
+
+RC8 is a draft review branch. Its CI result is pending; no installation or merge has occurred.

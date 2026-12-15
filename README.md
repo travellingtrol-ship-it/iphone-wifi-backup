@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc7 — peer-review candidate  
+**Version:** 0.2.0-rc8 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -11,9 +11,11 @@ A small Python runner for maintaining two independent encrypted iPhone backup ge
 - Uses incremental backups for ordinary runs.
 - Performs a quarterly full refresh of A, then B five days later.
 - Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
-- Recovers interrupted full-generation swaps using a durable transaction ID and the staged generation's filesystem identity; a restored old generation is never credited as a completed full refresh.
+- Recovers interrupted full-generation swaps using a durable transaction ID and persistent UUID markers; a restored old generation is never credited as a completed full refresh.
 - Synchronises backup-root directory entries after generation renames/deletions and records scheduler completion before clearing the transaction journal.
-- Recovery inspection displays a transaction ID; explicit resolutions require that exact ID, verify the mounted SSD store, and preserve rejected candidates.
+- Existing generation markers are directory-synced again on every read before their UUID can be committed to a transaction journal.
+- Operator acceptance preserves the original backup completion timestamp.
+- Recovery inspection reports whether a usable previous-generation rollback is actually available and displays a transaction ID; explicit resolutions require that exact ID, verify the mounted SSD store, and preserve rejected candidates.
 - Dry runs leave pending recovery journals and generation directories untouched; recovery commands return a distinct non-zero status when skipped by lock contention.
 - Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
 - Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
