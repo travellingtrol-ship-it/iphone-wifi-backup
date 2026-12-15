@@ -7,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc6"
+VERSION = "0.2.0-rc7"
 
 import argparse
 import calendar
@@ -398,9 +398,46 @@ def ensure_recovery_store() -> None:
         )
 
 
+GENERATION_MARKER = ".iphone-backup-generation.json"
+
+
+def ensure_generation_identity(path: Path) -> dict:
+    """Return a persistent generation UUID, creating and syncing its marker once."""
+    if not path.is_dir():
+        raise RuntimeError(f"Generation directory is missing: {path}")
+    marker = path / GENERATION_MARKER
+    if marker.exists():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            generation_id = data["generation_id"]
+            uuid.UUID(generation_id)
+            return {"generation_id": generation_id}
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Generation identity marker is invalid: {marker}; preserve this generation."
+            ) from exc
+
+    generation_id = str(uuid.uuid4())
+    payload = {"schema": 1, "generation_id": generation_id}
+    fd, temp_name = tempfile.mkstemp(prefix=f"{GENERATION_MARKER}.", dir=path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, marker)
+        fsync_directory(path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return {"generation_id": generation_id}
+
+
 def generation_identity(path: Path) -> dict:
-    info = path.stat()
-    return {"device": info.st_dev, "inode": info.st_ino}
+    """Read the persistent identity that survives SSD device renumbering."""
+    return ensure_generation_identity(path)
 
 
 def write_transaction_journal(
@@ -443,7 +480,7 @@ def write_transaction_journal(
     if completed_at is None and current:
         completed_at = current.get("completed_at")
     journal = {
-        "schema": 2,
+        "schema": 3,
         "slot": slot,
         "phase": phase,
         "transaction_id": transaction_id,
@@ -482,7 +519,7 @@ def read_transaction_journal(slot: str) -> dict | None:
             f"Full Backup-{slot} transaction journal is unreadable; "
             "preserve all generation directories for operator inspection."
         ) from exc
-    if (not isinstance(journal, dict) or journal.get("schema") != 2
+    if (not isinstance(journal, dict) or journal.get("schema") not in {2, 3}
             or journal.get("slot") != slot
             or journal.get("phase") not in {
                 "prepared", "old_moved", "installing",
@@ -502,12 +539,28 @@ def read_transaction_journal(slot: str) -> dict | None:
         ) from exc
     for identity_key in ("staged_identity", "previous_identity"):
         identity = journal.get(identity_key)
-        if identity is not None and (
-            not isinstance(identity, dict)
-            or not isinstance(identity.get("device"), int)
-            or not isinstance(identity.get("inode"), int)
-            or identity["device"] < 0 or identity["inode"] < 0
-        ):
+        if journal["schema"] == 2:
+            valid_identity = (
+                identity is None or (
+                    isinstance(identity, dict)
+                    and isinstance(identity.get("device"), int)
+                    and isinstance(identity.get("inode"), int)
+                    and identity["device"] >= 0 and identity["inode"] >= 0
+                )
+            )
+        else:
+            valid_identity = (
+                identity is None or (
+                    isinstance(identity, dict)
+                    and isinstance(identity.get("generation_id"), str)
+                )
+            )
+            if valid_identity and identity is not None:
+                try:
+                    uuid.UUID(identity["generation_id"])
+                except (ValueError, AttributeError):
+                    valid_identity = False
+        if not valid_identity:
             raise RuntimeError(
                 f"Full Backup-{slot} {identity_key} is invalid; "
                 "preserve all generation directories for operator inspection."
@@ -581,6 +634,12 @@ def resolve_full_recovery(
     journal = read_transaction_journal(slot)
     if journal is None or journal["phase"] != "manual_recovery_required":
         raise RuntimeError(f"Backup-{slot} has no manual-recovery hold to resolve.")
+    if journal["schema"] != 3:
+        raise RuntimeError(
+            f"Backup-{slot} has a legacy RC6 recovery journal (schema "
+            f"{journal['schema']}). Resolve it using RC6 before switching versions; "
+            "RC7 will not reinterpret device/inode identities."
+        )
     if recovery_id is not None and recovery_id != journal["transaction_id"]:
         raise RuntimeError(
             "Recovery ID is stale: the active hold has changed since inspection."
@@ -688,6 +747,13 @@ def recover_full_transaction(slot: str) -> int | None:
     journal = read_transaction_journal(slot)
     phase = journal["phase"] if journal else None
 
+    if journal is not None and journal["schema"] != 3:
+        raise RuntimeError(
+            f"Backup-{slot} has a legacy RC6 recovery journal (schema "
+            f"{journal['schema']}). Quiesce the runner and resolve it using RC6 "
+            "before allowing RC7 to manage this slot."
+        )
+
     if phase == "manual_recovery_required":
         raise RuntimeError(
             f"Backup-{slot} is held in manual_recovery_required state. "
@@ -709,13 +775,26 @@ def recover_full_transaction(slot: str) -> int | None:
                 staged_identity=journal.get("staged_identity"),
             )
             raise RuntimeError("Installed generation identity changed; candidates preserved.")
-        count = verify_backup(target / UDID)
+        try:
+            count = verify_backup(target / UDID)
+        except Exception as exc:
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"],
+                staged_identity=journal.get("staged_identity"),
+                previous_identity=journal.get("previous_identity"),
+                completed_at=journal.get("completed_at"),
+            )
+            raise RuntimeError(
+                f"Installed Backup-{slot} candidate failed verification; "
+                "both generations remain available for operator recovery."
+            ) from exc
         if previous.exists():
             shutil.rmtree(previous)
-            sync_backup_root()
         if staging.exists():
             shutil.rmtree(staging)
-            sync_backup_root()
+        # Retry even when an earlier attempt removed paths but failed its fsync.
+        sync_backup_root()
         return count
 
     if previous.exists() and not target.exists():
@@ -762,6 +841,8 @@ def recover_full_transaction(slot: str) -> int | None:
                     f"Installed Backup-{slot} candidate failed verification; "
                     "all recovery candidates preserved."
                 ) from exc
+            # Persist the installed rename before advancing the journal.
+            sync_backup_root()
             completed_at = now_local().isoformat(timespec="seconds")
             journal = write_transaction_journal(
                 slot, "installed_pending_state",
@@ -882,8 +963,14 @@ def run_backup(slot: str, full: bool) -> int:
 
     if full:
         _, staging, previous = full_transaction_paths(slot)
-        # Persist the staged directory identity before any generation rename.
-        write_transaction_journal(slot, "prepared")
+        # UUID markers survive remounts where Linux st_dev values can change.
+        staged_identity = ensure_generation_identity(staging)
+        previous_identity = ensure_generation_identity(target)
+        write_transaction_journal(
+            slot, "prepared",
+            staged_identity=staged_identity,
+            previous_identity=previous_identity,
+        )
         os.replace(target, previous)
         sync_backup_root()
         write_transaction_journal(slot, "old_moved")
@@ -915,6 +1002,8 @@ def run_backup(slot: str, full: bool) -> int:
         completed_at = now_local().isoformat(timespec="seconds")
         journal = write_transaction_journal(
             slot, "installed_pending_state",
+            staged_identity=staged_identity,
+            previous_identity=previous_identity,
             completed_at=completed_at,
         )
         if previous.exists():
@@ -931,7 +1020,8 @@ def reconcile_recorded_transactions(state: dict) -> None:
     """Clear pending journals only when scheduler state already records that exact transaction."""
     for slot in ("A", "B"):
         journal = read_transaction_journal(slot)
-        if (journal and journal["phase"] == "installed_pending_state"
+        if (journal and journal["schema"] == 3
+                and journal["phase"] == "installed_pending_state"
                 and journal.get("completed_at")
                 and state.get(f"last_full_{slot}") == journal["completed_at"]):
             # Scheduler state is already durable; clearing this local journal
