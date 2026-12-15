@@ -2,7 +2,7 @@
 
 **Last updated:** 15 December 2026  
 **Current candidate:** 0.2.0-rc7  
-**Status:** RC7 branch `fix/rc7-persistent-recovery-identity`; CI and independent review pending. Nothing is merged or installed.
+**Status:** Draft PR #4; Python compilation and 69 automated tests pass. Independent review pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -10,7 +10,7 @@
 - RC4 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
 - RC5 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/2
 - RC6 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/3
-- RC7 review: pending
+- RC7 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/4
 - RC6 branch: `fix/rc6-recovery-hardening`
 
 The Codeberg repository was deleted. The Codeberg account is retained but dormant. GitHub is the active publication and review location.
@@ -62,6 +62,8 @@ Supported resolutions are `restore_previous`, `accept_staging`, and `accept_inst
 ## 5. Validation status and limits
 
 The RC6 regression suite covers transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
+
+RC7 CI passed Python compilation and 69 automated tests on Python 3.12, commit `609202c64696f0d642a00417eb99a89fb2334e14`; run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49560869321.
 
 GitHub Actions passed 65 tests on Python 3.12 for RC6 code revision `b80183f153610c02b84cbbfc8e8742fbc689b221`; Python syntax compilation also passed. Subsequent commits update documentation only. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
 
