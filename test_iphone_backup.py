@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import os
 import importlib.util
 import json
 import plistlib
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 from zoneinfo import ZoneInfo
 
 SCRIPT = Path(__file__).with_name("iphone-backup.py")
@@ -88,6 +89,18 @@ class StateTests(unittest.TestCase):
         state["last_success"] = "2026-12-10T21:20:00+00:00"
         with self.assertRaisesRegex(RuntimeError, "later than last_success"):
             app.validate_state(state)
+
+
+    def test_initial_state_reads_environment_at_call_time(self):
+        with patch.dict(os.environ, {
+            "IPHONE_BACKUP_BASELINE_LAST_SUCCESS": "2026-12-01T00:00:00+00:00",
+            "IPHONE_BACKUP_BASELINE_LAST_SLOT": "A",
+            "IPHONE_BACKUP_BASELINE_LAST_FULL_A": "2026-11-01T00:00:00+00:00",
+        }, clear=False):
+            state = app.initial_state()
+        self.assertEqual(state["last_success"], "2026-12-01T00:00:00+00:00")
+        self.assertEqual(state["last_slot"], "A")
+        self.assertEqual(state["last_full_A"], "2026-11-01T00:00:00+00:00")
 
 
 class InitializeTests(unittest.TestCase):
@@ -399,6 +412,40 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertFalse(report["previous_exists"])
         self.assertFalse(report["rollback_available"])
 
+    def test_inspection_survives_non_object_generation_marker(self):
+        self.target.mkdir()
+        (self.target / app.GENERATION_MARKER).write_text("null")
+        app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            previous_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+        )
+        with patch("builtins.print") as print_mock:
+            app.show_full_recovery("A")
+        report = json.loads(print_mock.call_args.args[0])
+        self.assertTrue(report["target_exists"])
+        self.assertFalse(report["rollback_available"])
+
+    def test_rollback_available_requires_identity_matched_previous_and_stage(self):
+        self.target.mkdir()
+        self.previous.mkdir()
+        self.staging.mkdir()
+        expected_previous = app.generation_identity(self.previous)
+        expected_staged = app.generation_identity(self.staging)
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            previous_identity=expected_previous,
+            staged_identity=expected_staged,
+        )
+        self.assertTrue(app.recovery_rollback_available(
+            "A", journal, self.target, self.staging, self.previous
+        ))
+        (self.staging / app.GENERATION_MARKER).write_text(json.dumps({
+            "schema": 1, "generation_id": "11111111-2222-4333-8444-555555555555"
+        }))
+        self.assertFalse(app.recovery_rollback_available(
+            "A", journal, self.target, self.staging, self.previous
+        ))
+
     def test_interrupted_before_stage_install_restores_old_generation(self):
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
@@ -555,6 +602,23 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertFalse(self.previous.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
         self.assertEqual(verify_mock.call_count, 2)
+
+    @patch.object(app, "verify_backup", return_value=7)
+    def test_accept_staging_rejects_replaced_staging_generation(self, verify_mock):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        (self.staging / app.GENERATION_MARKER).write_text(json.dumps({
+            "schema": 1, "generation_id": "11111111-2222-4333-8444-555555555555"
+        }))
+        with self.assertRaisesRegex(RuntimeError, "identity does not match"):
+            app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        self.assertTrue(self.staging.exists())
+        self.assertTrue(self.previous.exists())
+        self.assertFalse(self.target.exists())
+        verify_mock.assert_not_called()
 
     @patch.object(app, "verify_backup", return_value=7)
     @patch.object(app, "run_command_with_monitoring")
@@ -790,15 +854,47 @@ class FullRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             generation = Path(td) / "Backup-A"
             generation.mkdir()
-            first = app.ensure_generation_identity(generation)
-            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")) as sync_mock:
+            marker = generation / app.GENERATION_MARKER
+            # Fail the directory sync after the marker has been atomically
+            # published. The marker must survive and the next read must retry
+            # the durability barrier using the same UUID.
+            with patch.object(
+                app, "fsync_directory",
+                side_effect=[OSError("initial sync failed"), None],
+            ) as sync_mock:
+                with self.assertRaisesRegex(OSError, "initial sync failed"):
+                    app.ensure_generation_identity(generation)
+                self.assertTrue(marker.is_file())
+                published = json.loads(marker.read_text(encoding="utf-8"))
+                published_id = published["generation_id"]
+                recovered = app.ensure_generation_identity(generation)
+                self.assertEqual(sync_mock.call_count, 2)
+                self.assertEqual(
+                    sync_mock.call_args_list,
+                    [call(generation), call(generation)],
+                )
+            self.assertEqual(recovered, {"generation_id": published_id})
+            self.assertEqual(
+                json.loads(marker.read_text(encoding="utf-8"))["generation_id"],
+                published_id,
+            )
+
+    def test_malformed_generation_marker_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            (generation / app.GENERATION_MARKER).write_text("[]")
+            with self.assertRaisesRegex(RuntimeError, "marker is invalid"):
+                app.ensure_generation_identity(generation)
+
+    def test_generation_marker_sync_error_is_not_misreported_as_corruption(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            app.ensure_generation_identity(generation)
+            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")):
                 with self.assertRaisesRegex(OSError, "sync failed"):
                     app.ensure_generation_identity(generation)
-                sync_mock.assert_called_once_with(generation)
-            with patch.object(app, "fsync_directory") as retry_sync:
-                second = app.ensure_generation_identity(generation)
-                retry_sync.assert_called_once_with(generation)
-            self.assertEqual(second, first)
 
     def test_generation_identity_survives_device_number_change(self):
         from types import SimpleNamespace

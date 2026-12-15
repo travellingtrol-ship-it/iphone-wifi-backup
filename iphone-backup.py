@@ -35,7 +35,6 @@ BACKUP_ROOT = Path(os.environ.get(
     "IPHONE_BACKUP_ROOT", str(SSD_MOUNT / "iPhone-Backups")
 ))
 UDID = os.environ.get("IPHONE_BACKUP_UDID", "00000000-0000-0000-0000-000000000000")
-ZONE = ZoneInfo(os.environ.get("IPHONE_BACKUP_TIMEZONE", "UTC"))
 VENV = Path(os.environ.get("IPHONE_BACKUP_VENV", str(Path.home() / ".venvs/iphone-backup")))
 PMD = Path(os.environ.get("IPHONE_BACKUP_PMD", str(VENV / "bin" / "pymobiledevice3")))
 MOBDEV2_HOST = os.environ.get("IPHONE_BACKUP_MOBDEV2_HOST", "").strip()
@@ -67,26 +66,23 @@ def keyring_query() -> list[str]:
 # New installations start with an intentionally old baseline, making A the first
 # full backup and B the next full backup five days later. Existing installations
 # can set these four values in their private EnvironmentFile.
-INITIAL_STATE = {
-    "schema": 1,
-    "last_success": os.environ.get(
-        "IPHONE_BACKUP_BASELINE_LAST_SUCCESS", "2000-01-01T00:00:00+00:00"
-    ),
-    "last_slot": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_SLOT", "B"),
-    "last_full_A": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_A") or None,
-    "last_full_B": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_B") or None,
-}
+
+
+
+def configured_zone() -> ZoneInfo:
+    """Load timezone configuration at runtime, after logging is configured."""
+    return ZoneInfo(os.environ.get("IPHONE_BACKUP_TIMEZONE", "UTC"))
 
 
 def now_local() -> datetime:
-    return datetime.now(ZONE)
+    return datetime.now(configured_zone())
 
 
 def parse_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         raise ValueError(f"Timestamp has no timezone: {value!r}")
-    return parsed.astimezone(ZONE)
+    return parsed.astimezone(configured_zone())
 
 
 def add_calendar_months(value: datetime, months: int) -> datetime:
@@ -130,7 +126,16 @@ def choose_run(state: dict, now: datetime) -> tuple[str, bool]:
 
 
 def initial_state() -> dict:
-    return dict(INITIAL_STATE)
+    """Build the first-run baseline from the current deployment environment."""
+    return {
+        "schema": 1,
+        "last_success": os.environ.get(
+            "IPHONE_BACKUP_BASELINE_LAST_SUCCESS", "2000-01-01T00:00:00+00:00"
+        ),
+        "last_slot": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_SLOT", "B"),
+        "last_full_A": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_A") or None,
+        "last_full_B": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_B") or None,
+    }
 
 
 def validate_state(state: dict) -> None:
@@ -401,25 +406,37 @@ def ensure_recovery_store() -> None:
 GENERATION_MARKER = ".iphone-backup-generation.json"
 
 
+def read_generation_marker(path: Path) -> dict:
+    """Read and validate a generation marker without changing filesystem state."""
+    marker = path / GENERATION_MARKER
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("marker JSON must be an object")
+        generation_id = data.get("generation_id")
+        if not isinstance(generation_id, str):
+            raise ValueError("generation_id must be a string")
+        uuid.UUID(generation_id)
+        return {"generation_id": generation_id}
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Generation identity marker is invalid or unreadable: {marker}; "
+            "preserve this generation."
+        ) from exc
+
+
 def ensure_generation_identity(path: Path) -> dict:
     """Return a persistent generation UUID, creating and syncing its marker once."""
     if not path.is_dir():
         raise RuntimeError(f"Generation directory is missing: {path}")
     marker = path / GENERATION_MARKER
     if marker.exists():
-        try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-            generation_id = data["generation_id"]
-            uuid.UUID(generation_id)
-            # A prior attempt may have published this marker but failed to sync
-            # the containing directory. Retry the durability barrier every time
-            # before allowing a transaction journal to rely on this identity.
-            fsync_directory(path)
-            return {"generation_id": generation_id}
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"Generation identity marker is invalid: {marker}; preserve this generation."
-            ) from exc
+        identity = read_generation_marker(path)
+        # Keep the durability barrier outside marker parsing/validation: a
+        # filesystem sync failure is a sync failure, not evidence of corruption.
+        # Retry it on every read before allowing a journal to rely on this UUID.
+        fsync_directory(path)
+        return identity
 
     generation_id = str(uuid.uuid4())
     payload = {"schema": 1, "generation_id": generation_id}
@@ -599,6 +616,42 @@ def rejected_generation_path(slot: str, transaction_id: str) -> Path:
     return BACKUP_ROOT / f".Backup-{slot}.rejected-{transaction_id}"
 
 
+def recovery_rollback_available(
+    slot: str, journal: dict | None, target: Path, staging: Path, previous: Path
+) -> bool:
+    """Return true only when restore_previous can safely use the recorded old generation."""
+    if not journal or journal.get("schema") != 3:
+        return False
+    expected_previous = journal.get("previous_identity")
+    if not isinstance(expected_previous, dict):
+        return False
+    rejected = rejected_generation_path(slot, journal["transaction_id"])
+    try:
+        if previous.is_dir():
+            if generation_identity(previous) != expected_previous:
+                return False
+            if target.exists() and rejected.exists():
+                return False
+            if staging.exists():
+                expected_staged = journal.get("staged_identity")
+                if not isinstance(expected_staged, dict):
+                    return False
+                if generation_identity(staging) != expected_staged:
+                    return False
+            return True
+        if target.is_dir() and generation_identity(target) == expected_previous:
+            if staging.exists():
+                expected_staged = journal.get("staged_identity")
+                if not isinstance(expected_staged, dict):
+                    return False
+                if generation_identity(staging) != expected_staged or rejected.exists():
+                    return False
+            return True
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return False
+    return False
+
+
 def show_full_recovery(slot: str) -> None:
     target, staging, previous = full_transaction_paths(slot)
     journal = read_transaction_journal(slot)
@@ -607,16 +660,16 @@ def show_full_recovery(slot: str) -> None:
         if journal and journal.get("transaction_id") else None
     )
     previous_already_restored = False
-    if (target.is_dir() and journal and journal.get("previous_identity")):
-        marker = target / GENERATION_MARKER
+    if target.is_dir() and journal and journal.get("previous_identity"):
         try:
-            marker_data = json.loads(marker.read_text(encoding="utf-8"))
             previous_already_restored = (
-                marker_data.get("generation_id")
-                == journal["previous_identity"].get("generation_id")
+                read_generation_marker(target) == journal["previous_identity"]
             )
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        except RuntimeError:
             previous_already_restored = False
+    rollback_available = recovery_rollback_available(
+        slot, journal, target, staging, previous
+    )
     print(json.dumps({
         "slot": slot,
         "journal": journal,
@@ -624,7 +677,8 @@ def show_full_recovery(slot: str) -> None:
         "target_exists": target.exists(),
         "staging_exists": staging.exists(),
         "previous_exists": previous.exists(),
-        "rollback_available": previous.exists() or previous_already_restored,
+        "previous_already_restored": previous_already_restored,
+        "rollback_available": rollback_available,
         "rejected_exists": bool(rejected and rejected.exists()),
         "target": str(target),
         "staging": str(staging),
@@ -662,16 +716,21 @@ def resolve_full_recovery(
         raise RuntimeError(
             f"Backup-{slot} has a legacy recovery journal (schema "
             f"{journal['schema']}). Resolve it using its matching older runner before switching versions; "
-            "RC8 will not reinterpret legacy device/inode identities."
+            "RC9 will not reinterpret legacy device/inode identities."
         )
     if recovery_id is not None and recovery_id != journal["transaction_id"]:
         raise RuntimeError(
             "Recovery ID is stale: the active hold has changed since inspection."
         )
     if resolution == "restore_previous":
-        if (not previous.exists() and target.exists()
-                and journal.get("previous_identity") is not None
-                and generation_identity(target) == journal["previous_identity"]):
+        expected_previous = journal.get("previous_identity")
+        if not isinstance(expected_previous, dict):
+            raise RuntimeError(
+                "The hold has no validated previous-generation identity; "
+                "preserving all directories."
+            )
+        if (not previous.exists() and target.is_dir()
+                and read_generation_marker(target) == expected_previous):
             # The previous generation is already back at target. Preserve any
             # still-staged candidate before acknowledging the completed rollback.
             rejected = rejected_generation_path(slot, journal["transaction_id"])
@@ -690,10 +749,23 @@ def resolve_full_recovery(
                 "candidate preserved at %s.", slot, rejected,
             )
             return
-        if not previous.exists():
+        if not previous.is_dir():
             raise RuntimeError(
-                "restore_previous requires an existing previous generation or a "
-                "provably restored target with its staged candidate."
+                "restore_previous requires an existing, identity-matched previous "
+                "generation or a provably restored target."
+            )
+        if generation_identity(previous) != expected_previous:
+            raise RuntimeError(
+                "Previous-generation identity does not match the recovery journal; "
+                "preserving all directories."
+            )
+        if staging.exists() and (
+            journal.get("staged_identity") is None
+            or generation_identity(staging) != journal["staged_identity"]
+        ):
+            raise RuntimeError(
+                "Staging identity does not match the recovery journal; "
+                "preserving all directories."
             )
         if target.exists():
             rejected = rejected_generation_path(slot, journal["transaction_id"])
@@ -709,9 +781,16 @@ def resolve_full_recovery(
             shutil.rmtree(staging)
             sync_backup_root()
     elif resolution == "accept_staging":
-        if target.exists() or not staging.exists():
+        if target.exists() or not staging.is_dir():
             raise RuntimeError(
                 "accept_staging requires an absent target and an existing staging generation."
+            )
+        expected_staged = journal.get("staged_identity")
+        if (not isinstance(expected_staged, dict)
+                or generation_identity(staging) != expected_staged):
+            raise RuntimeError(
+                "Staging generation identity does not match the inspected recovery hold; "
+                "preserving all directories."
             )
         verify_backup(staging / UDID)
         os.replace(staging, target)
@@ -723,6 +802,8 @@ def resolve_full_recovery(
                 slot, "manual_recovery_required",
                 transaction_id=journal["transaction_id"],
                 staged_identity=journal.get("staged_identity"),
+                previous_identity=journal.get("previous_identity"),
+                completed_at=journal.get("completed_at"),
             )
             raise
         journal = write_transaction_journal(
@@ -784,7 +865,7 @@ def recover_full_transaction(slot: str) -> int | None:
         raise RuntimeError(
             f"Backup-{slot} has a legacy recovery journal (schema "
             f"{journal['schema']}). Quiesce the runner and resolve it using the matching older runner "
-            "before allowing RC8 to manage this slot."
+            "before allowing RC9 to manage this slot."
         )
 
     if phase == "manual_recovery_required":
@@ -1055,7 +1136,7 @@ def run_backup(slot: str, full: bool) -> int:
 
 
 def ensure_no_legacy_transactions() -> None:
-    """Enforce the documented quiesce-and-drain boundary before any RC8 run."""
+    """Enforce the documented quiesce-and-drain boundary before any RC9 run."""
     for slot in ("A", "B"):
         journal = read_transaction_journal(slot)
         if journal is not None and journal["schema"] != 3:

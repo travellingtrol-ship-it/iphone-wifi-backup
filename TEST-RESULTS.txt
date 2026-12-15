@@ -1,6 +1,8 @@
-Release candidate: 0.2.0-rc8
-Python syntax compilation: PENDING (GitHub Actions)
-Unittest suite: PENDING (GitHub Actions; RC7 baseline 73 tests, RC8 adds 2 regression tests)
+Release candidate: 0.2.0-rc9
+Python syntax compilation: PASSED (GitHub Actions, Python 3.12)
+Unit test suite: PASSED (81 tests)
+Tested code commit: 8ec4f0174e8f02ae7b73bbeb812fe4cd2aa22b65
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748
 CI operating system: Ubuntu 26.04.1
 Execution mode: automated unit/simulation tests; temporary directories and mocks only
 Physical iPhone / keyring / backup SSD: NOT USED
