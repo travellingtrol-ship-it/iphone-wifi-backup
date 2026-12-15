@@ -606,6 +606,17 @@ def show_full_recovery(slot: str) -> None:
         rejected_generation_path(slot, journal["transaction_id"])
         if journal and journal.get("transaction_id") else None
     )
+    previous_already_restored = False
+    if (target.is_dir() and journal and journal.get("previous_identity")):
+        marker = target / GENERATION_MARKER
+        try:
+            marker_data = json.loads(marker.read_text(encoding="utf-8"))
+            previous_already_restored = (
+                marker_data.get("generation_id")
+                == journal["previous_identity"].get("generation_id")
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            previous_already_restored = False
     print(json.dumps({
         "slot": slot,
         "journal": journal,
@@ -613,6 +624,7 @@ def show_full_recovery(slot: str) -> None:
         "target_exists": target.exists(),
         "staging_exists": staging.exists(),
         "previous_exists": previous.exists(),
+        "rollback_available": previous.exists() or previous_already_restored,
         "rejected_exists": bool(rejected and rejected.exists()),
         "target": str(target),
         "staging": str(staging),
@@ -808,7 +820,8 @@ def recover_full_transaction(slot: str) -> int | None:
             )
             raise RuntimeError(
                 f"Installed Backup-{slot} candidate failed verification; "
-                "both generations remain available for operator recovery."
+                "existing candidates are preserved; rollback is available only if "
+                "the previous generation still exists or is already restored."
             ) from exc
         if previous.exists():
             shutil.rmtree(previous)
@@ -910,8 +923,8 @@ def recover_full_transaction(slot: str) -> int | None:
                 staged_identity=journal.get("staged_identity") if journal else None,
             )
             logging.critical(
-                "Cannot verify installed Backup-%s candidate; preserving target, "
-                "previous and staging for operator recovery.", slot,
+                "Cannot verify installed Backup-%s candidate; preserving all "
+                "remaining candidates for operator recovery.", slot,
             )
             raise RuntimeError(
                 f"Backup-{slot} full-swap recovery is ambiguous; candidates preserved."
