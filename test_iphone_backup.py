@@ -768,6 +768,20 @@ class FullRecoveryTests(unittest.TestCase):
 
 
 
+    def test_existing_generation_marker_retries_directory_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")) as sync_mock:
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    app.ensure_generation_identity(generation)
+                sync_mock.assert_called_once_with(generation)
+            with patch.object(app, "fsync_directory") as retry_sync:
+                second = app.ensure_generation_identity(generation)
+                retry_sync.assert_called_once_with(generation)
+            self.assertEqual(second, first)
+
     def test_generation_identity_survives_device_number_change(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as td:
