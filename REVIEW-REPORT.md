@@ -1,4 +1,4 @@
-# Technical review report — 0.2.0-rc9
+# Technical review report — 0.2.0-rc10
 
 Updated: 15 December 2026
 
@@ -81,3 +81,13 @@ RC9 addresses the RC8 CI failure and the material RC8 review findings:
 The accept_staging error path explicitly carries forward the previous identity and original completion timestamp. The previously reported concern that write_transaction_journal silently lost those fields was not reproduced: the helper inherited omitted values from the current journal. RC9 still passes them explicitly for clarity.
 
 The two architectural limitations remain: incremental backups modify their active generation in place, and verification enumerates the decrypted manifest without auditing every payload. CI uses synthetic directories and mocks; no physical SSD, iPhone, restore or power-loss behaviour is established by these tests.
+
+
+## RC10 review corrections (2026-12-15)
+
+- Recovery inspection now reads generation markers without creating them; missing/malformed markers make eligibility unavailable, while filesystem I/O errors remain distinguishable and propagate.
+- Rollback availability is limited to schema-3 manual-recovery holds and requires the same previous/staging layout the resolver can act on; an already-restored target is considered only when the previous path is absent.
+- Recovery validates the configured timezone before any mutating resolution, preventing accept-staging from renaming a candidate before timestamp creation fails.
+- Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
+
+RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
