@@ -647,6 +647,43 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertFalse(staging.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
 
+
+    def test_restore_previous_accepts_proven_rollback_and_preserves_stage(self):
+        self.target.mkdir()
+        (self.target / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "candidate").write_text("candidate")
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        # Simulate rollback already restoring target before the hold was recorded.
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            transaction_id=journal["transaction_id"],
+            staged_identity=app.generation_identity(self.staging),
+        )
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
+        rejected = app.rejected_generation_path("A", journal["transaction_id"])
+        self.assertTrue((self.target / "old").exists())
+        self.assertTrue((rejected / "candidate").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    def test_recorded_completion_reconciles_journal_without_rewinding_state(self):
+        state = app.initial_state()
+        state["last_success"] = "2026-12-20T22:00:00+01:00"
+        state["last_slot"] = "A"
+        state["last_full_A"] = "2026-12-15T22:00:00+01:00"
+        app.save_state(state)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity={"device": 1, "inode": 2},
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with patch.object(app, "ensure_recovery_store"):
+            app.reconcile_recorded_transactions(state)
+        self.assertIsNone(app.read_transaction_journal("A"))
+        self.assertEqual(app.load_state()["last_success"], "2026-12-20T22:00:00+01:00")
+
+
     def test_stale_recovery_id_cannot_resolve_replacement_hold(self):
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
