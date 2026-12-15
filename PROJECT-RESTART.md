@@ -1,8 +1,8 @@
 # iPhone Wi-Fi Backup — project restart notes
 
 **Last updated:** 15 December 2026  
-**Current candidate:** 0.2.0-rc7  
-**Status:** Draft PR #4; Python compilation and 73 automated tests pass. Independent review pending. Nothing is merged or installed.
+**Current candidate:** 0.2.0-rc8  
+**Status:** Draft PR #5; RC8 addresses three RC7 CodeRabbit findings. CI pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -11,13 +11,23 @@
 - RC5 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/2
 - RC6 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/3
 - RC7 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/4
+- RC8 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/5
 - RC6 branch: `fix/rc6-recovery-hardening`
+- RC7 branch: `fix/rc7-persistent-recovery-identity`
+- RC8 branch: `fix/rc8-marker-and-recovery-timestamps`
 
 The Codeberg repository was deleted. The Codeberg account is retained but dormant. GitHub is the active publication and review location.
 
 RC6 is based on the RC5 review branch. PR #2 remains open as review history; PR #3 targets the RC5 branch. Do not merge either PR until independent review is complete and the user explicitly approves.
 
-## 2. RC6 changes carried forward
+## 2. RC8 changes
+
+- Existing generation UUID markers are directory-synced on every read before their identity is returned.
+- Manual acceptance preserves the original transaction completion timestamp rather than resetting the scheduler interval.
+- Recovery inspection reports whether a previous-generation rollback is actually available; messages no longer imply that a deleted previous generation remains usable.
+- Two new regression tests cover marker-sync retry and delayed acceptance timestamp preservation; a third covers rollback availability reporting.
+
+## 3. RC6 changes carried forward
 
 RC6 addresses the eight distinct findings from the RC5 CodeRabbit review:
 
