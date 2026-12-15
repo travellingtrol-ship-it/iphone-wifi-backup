@@ -418,9 +418,16 @@ def read_generation_marker(path: Path) -> dict:
             raise ValueError("generation_id must be a string")
         uuid.UUID(generation_id)
         return {"generation_id": generation_id}
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except FileNotFoundError as exc:
         raise RuntimeError(
-            f"Generation identity marker is invalid or unreadable: {marker}; "
+            f"Generation identity marker is missing: {marker}; preserve this generation."
+        ) from exc
+    except OSError:
+        # Preserve transient/read-only storage failures as filesystem errors.
+        raise
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Generation identity marker is invalid: {marker}; "
             "preserve this generation."
         ) from exc
 
@@ -625,10 +632,12 @@ def recovery_rollback_available(
     expected_previous = journal.get("previous_identity")
     if not isinstance(expected_previous, dict):
         return False
+    if journal.get("phase") != "manual_recovery_required":
+        return False
     rejected = rejected_generation_path(slot, journal["transaction_id"])
     try:
         if previous.is_dir():
-            if generation_identity(previous) != expected_previous:
+            if read_generation_marker(previous) != expected_previous:
                 return False
             if target.exists() and rejected.exists():
                 return False
@@ -636,18 +645,19 @@ def recovery_rollback_available(
                 expected_staged = journal.get("staged_identity")
                 if not isinstance(expected_staged, dict):
                     return False
-                if generation_identity(staging) != expected_staged:
+                if read_generation_marker(staging) != expected_staged:
                     return False
             return True
-        if target.is_dir() and generation_identity(target) == expected_previous:
+        if (not previous.exists() and target.is_dir()
+                and read_generation_marker(target) == expected_previous):
             if staging.exists():
                 expected_staged = journal.get("staged_identity")
                 if not isinstance(expected_staged, dict):
                     return False
-                if generation_identity(staging) != expected_staged or rejected.exists():
+                if read_generation_marker(staging) != expected_staged or rejected.exists():
                     return False
             return True
-    except (OSError, RuntimeError, ValueError, TypeError):
+    except RuntimeError:
         return False
     return False
 
@@ -722,6 +732,8 @@ def resolve_full_recovery(
         raise RuntimeError(
             "Recovery ID is stale: the active hold has changed since inspection."
         )
+    # Validate before any rename; acceptance may need a timestamp after install.
+    configured_zone()
     if resolution == "restore_previous":
         expected_previous = journal.get("previous_identity")
         if not isinstance(expected_previous, dict):
@@ -787,7 +799,7 @@ def resolve_full_recovery(
             )
         expected_staged = journal.get("staged_identity")
         if (not isinstance(expected_staged, dict)
-                or generation_identity(staging) != expected_staged):
+                or read_generation_marker(staging) != expected_staged):
             raise RuntimeError(
                 "Staging generation identity does not match the inspected recovery hold; "
                 "preserving all directories."
