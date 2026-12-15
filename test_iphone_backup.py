@@ -794,7 +794,7 @@ class FullRecoveryTests(unittest.TestCase):
             staged_identity=staged_id,
             completed_at="2026-12-15T22:00:00+01:00",
         )
-        with patch.object(app, "verify_backup", return_value=7), \\
+        with patch.object(app, "verify_backup", return_value=7), \
              patch.object(app, "sync_backup_root") as sync_mock:
             self.assertEqual(app.recover_full_transaction("A"), 7)
         sync_mock.assert_called_once_with()
