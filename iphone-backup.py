@@ -558,9 +558,30 @@ def resolve_full_recovery(
             "Recovery ID is stale: the active hold has changed since inspection."
         )
     if resolution == "restore_previous":
+        if (not previous.exists() and target.exists()
+                and journal.get("staged_identity") is not None
+                and generation_identity(target) != journal["staged_identity"]
+                and staging.exists()
+                and generation_identity(staging) == journal["staged_identity"]):
+            # The previous generation is already back at target; preserve the
+            # uninstalled candidate under the rejected name and acknowledge rollback.
+            rejected = rejected_generation_path(slot, journal["transaction_id"])
+            if rejected.exists():
+                raise RuntimeError(
+                    f"Rejected-candidate path already exists; preserving all data: {rejected}"
+                )
+            os.replace(staging, rejected)
+            sync_backup_root()
+            clear_transaction_journal(slot)
+            logging.warning(
+                "Confirmed previously completed rollback for Backup-%s; "
+                "candidate preserved at %s.", slot, rejected,
+            )
+            return
         if not previous.exists():
             raise RuntimeError(
-                "restore_previous requires an existing previous generation."
+                "restore_previous requires an existing previous generation or a "
+                "provably restored target with its staged candidate."
             )
         if target.exists():
             rejected = rejected_generation_path(slot, journal["transaction_id"])
@@ -875,6 +896,19 @@ def run_backup(slot: str, full: bool) -> int:
     return file_count
 
 
+def reconcile_recorded_transactions(state: dict) -> None:
+    """Clear pending journals only when scheduler state already records that exact transaction."""
+    for slot in ("A", "B"):
+        journal = read_transaction_journal(slot)
+        if (journal and journal["phase"] == "installed_pending_state"
+                and journal.get("completed_at")
+                and state.get(f"last_full_{slot}") == journal["completed_at"]
+                and state.get("last_slot") == slot
+                and state.get("last_success") == journal["completed_at"]):
+            ensure_recovery_store()
+            clear_transaction_journal(slot)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the next due A/B iPhone backup.")
     parser.add_argument("--version", action="version", version=VERSION)
@@ -948,6 +982,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         state = load_state()
+        if not args.dry_run:
+            reconcile_recorded_transactions(state)
         now = now_local()
         due_at = parse_time(state["last_success"]) + BACKUP_INTERVAL
         if now < due_at:
