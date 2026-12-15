@@ -44,7 +44,7 @@ This release is a peer-review candidate, not a claim of production readiness or 
 
 ## RC6/RC7 version transition
 
-Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-2 RC6 journal exists, use the RC6 runner to inspect and resolve it, then confirm both slots are clear before starting RC7. RC7 can display legacy journals but deliberately refuses to reinterpret their device/inode identities. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
+Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-1 RC5 journal exists, use RC5 to inspect and resolve it; if a schema-2 RC6 journal exists, use RC6, then confirm both slots are clear before starting RC7. RC7 can display RC5 schema-1 and RC6 schema-2 legacy journals but deliberately refuses to reinterpret their device/inode identities. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
 
 ## Requirements
 
