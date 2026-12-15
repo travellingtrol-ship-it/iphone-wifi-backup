@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc9 — peer-review candidate  
+**Version:** 0.2.0-rc10 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -201,3 +201,13 @@ See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before
 RC9 separates generation-marker parsing from directory fsync errors, keeps recovery inspection available when a generation marker is malformed, and reports rollback availability only when the resolver can validate the recorded previous generation and any staged candidate. Staged acceptance verifies that the staging UUID still matches the transaction journal before it can be installed. Initial scheduler baselines and timezone configuration are read at runtime rather than being frozen at module import.
 
 The verifier still checks encrypted manifest readability, not every payload object's presence, contents or decryptability. Incremental transfers still update the selected generation in place; an interrupted incremental run can leave that slot partially updated. These remain explicit limitations pending a safer incremental design and real restore testing.
+
+
+## RC10 review corrections (2026-12-15)
+
+- Recovery inspection now reads generation markers without creating them; missing/malformed markers make eligibility unavailable, while filesystem I/O errors remain distinguishable and propagate.
+- Rollback availability is limited to schema-3 manual-recovery holds and requires the same previous/staging layout the resolver can act on; an already-restored target is considered only when the previous path is absent.
+- Recovery validates the configured timezone before any mutating resolution, preventing accept-staging from renaming a candidate before timestamp creation fails.
+- Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
+
+RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
