@@ -815,8 +815,8 @@ class FullRecoveryTests(unittest.TestCase):
                 events.append("journal")
             return original_writer(slot, phase, **kwargs)
 
-        with patch.object(app, "verify_backup", return_value=7), \\
-             patch.object(app, "sync_backup_root", side_effect=lambda: events.append("sync")), \\
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root", side_effect=lambda: events.append("sync")), \
              patch.object(app, "write_transaction_journal", side_effect=record_writer):
             self.assertEqual(app.recover_full_transaction("A"), 7)
         self.assertLess(events.index("sync"), events.index("journal"))
@@ -830,7 +830,7 @@ class FullRecoveryTests(unittest.TestCase):
             staged_identity=app.generation_identity(self.target),
             previous_identity=app.generation_identity(self.previous),
         )
-        with patch.object(app, "verify_backup", return_value=7), \\
+        with patch.object(app, "verify_backup", return_value=7), \
              patch.object(app, "sync_backup_root", side_effect=OSError("fsync failed")):
             with self.assertRaisesRegex(OSError, "fsync failed"):
                 app.recover_full_transaction("A")
