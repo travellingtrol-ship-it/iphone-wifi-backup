@@ -1,6 +1,6 @@
 Release candidate: 0.2.0-rc7
 Python syntax compilation: PASS (GitHub Actions, Python 3.12)
-Unittest suite: 70 tests passed (GitHub Actions)
+Unittest suite: 69 tests passed (GitHub Actions)
 CI operating system: Ubuntu 26.04.1
 CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
 Code revision tested: RC7 CI commit pending
