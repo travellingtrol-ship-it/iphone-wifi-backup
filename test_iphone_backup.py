@@ -475,6 +475,53 @@ class FullRecoveryTests(unittest.TestCase):
         verify_mock.assert_called_once()
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
+    def test_recovery_inspection_does_not_create_missing_generation_markers(self):
+        self.previous.mkdir()
+        self.staging.mkdir()
+        staged = app.generation_identity(self.staging)
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            previous_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+            staged_identity=staged,
+        )
+        marker = self.previous / app.GENERATION_MARKER
+        self.assertFalse(marker.exists())
+        self.assertFalse(app.recovery_rollback_available(
+            "A", journal, self.target, self.staging, self.previous
+        ))
+        self.assertFalse(marker.exists())
+
+    def test_recovery_inspection_requires_manual_hold_and_absent_previous_for_restored_target(self):
+        self.target.mkdir()
+        self.previous.write_text("not a directory")
+        identity = app.generation_identity(self.target)
+        journal = app.write_transaction_journal("A", "prepared", previous_identity=identity)
+        self.assertFalse(app.recovery_rollback_available(
+            "A", journal, self.target, self.staging, self.previous
+        ))
+        self.previous.unlink()
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required", previous_identity=identity
+        )
+        self.assertTrue(app.recovery_rollback_available(
+            "A", journal, self.target, self.staging, self.previous
+        ))
+
+    def test_accept_staging_rejects_invalid_timezone_before_rename(self):
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        staged_id = app.generation_identity(self.staging)
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required", staged_identity=staged_id,
+            completed_at=None,
+        )
+        with patch.dict(os.environ, {"IPHONE_BACKUP_TIMEZONE": "Not/A_Real_Zone"}):
+            with self.assertRaises(Exception):
+                app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.staging.exists())
+        self.assertEqual(app.read_transaction_journal("A")["transaction_id"], journal["transaction_id"])
+
     def test_verification_error_preserves_both_generations_for_manual_recovery(self, verify_mock):
         self.target.mkdir()
         (self.target / "partial-new").write_text("new")
