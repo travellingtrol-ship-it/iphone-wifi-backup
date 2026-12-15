@@ -1,6 +1,9 @@
 name: RC8 static security checks
 
 on:
+  pull_request:
+    branches:
+      - fix/rc7-persistent-recovery-identity
   push:
     branches:
       - rc8-static-analysis
