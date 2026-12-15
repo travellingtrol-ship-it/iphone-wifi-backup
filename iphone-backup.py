@@ -902,10 +902,9 @@ def reconcile_recorded_transactions(state: dict) -> None:
         journal = read_transaction_journal(slot)
         if (journal and journal["phase"] == "installed_pending_state"
                 and journal.get("completed_at")
-                and state.get(f"last_full_{slot}") == journal["completed_at"]
-                and state.get("last_slot") == slot
-                and state.get("last_success") == journal["completed_at"]):
-            ensure_recovery_store()
+                and state.get(f"last_full_{slot}") == journal["completed_at"]):
+            # Scheduler state is already durable; clearing this local journal
+            # requires no further access to the SSD.
             clear_transaction_journal(slot)
 
 
