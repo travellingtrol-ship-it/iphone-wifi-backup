@@ -379,7 +379,7 @@ class FullRecoveryTests(unittest.TestCase):
         (self.target / "partial-new").write_text("new")
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
-        with self.assertRaisesRegex(RuntimeError, "Both the installed candidate and previous generation were preserved"):
+        with self.assertRaisesRegex(RuntimeError, "candidates preserved"):
             app.recover_full_transaction("A")
         self.assertTrue((self.target / "partial-new").exists())
         self.assertTrue((self.previous / "old").exists())
@@ -520,7 +520,7 @@ class FullRecoveryTests(unittest.TestCase):
                 return real_replace(src, dst)
 
             with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
-                with self.assertRaisesRegex(RuntimeError, "automatic rollback failed"):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
                     app.run_backup("A", True)
             self.assertFalse(target.exists())
             self.assertTrue((previous / "old").exists())
