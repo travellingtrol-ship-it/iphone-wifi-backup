@@ -34,7 +34,7 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- RC7: 69 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49560869321
+- RC7: 70 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561346213
 - Regression tests cover transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 - Tests use temporary directories and mocks; they do not prove physical SSD power-loss durability or unattended operation on a physical iPhone.
 - A real restore has not been tested.
