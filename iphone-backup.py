@@ -687,6 +687,23 @@ def show_full_recovery(slot: str) -> None:
     }, indent=2))
 
 
+def record_accepted_full_backup(slot: str, journal: dict) -> None:
+    """Persist operator acceptance in scheduler state before releasing the hold."""
+    if not journal.get("completed_at"):
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            transaction_id=journal["transaction_id"],
+            staged_identity=journal.get("staged_identity"),
+            completed_at=now_local().isoformat(timespec="seconds"),
+        )
+    state = load_state()
+    completed = journal["completed_at"]
+    state["last_success"] = completed
+    state["last_slot"] = slot
+    state[f"last_full_{slot}"] = completed
+    save_state(state)
+
+
 def resolve_full_recovery(
     slot: str, resolution: str, recovery_id: str | None = None
 ) -> None:
