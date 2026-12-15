@@ -385,6 +385,20 @@ class FullRecoveryTests(unittest.TestCase):
         app.STATE_FILE = app.STATE_DIR / "state.json"
         self.target, self.staging, self.previous = app.full_transaction_paths("A")
 
+    def test_recovery_inspection_does_not_promise_missing_rollback(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+        )
+        with patch("builtins.print") as print_mock:
+            app.show_full_recovery("A")
+        report = json.loads(print_mock.call_args.args[0])
+        self.assertFalse(report["previous_exists"])
+        self.assertFalse(report["rollback_available"])
+
     def test_interrupted_before_stage_install_restores_old_generation(self):
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
@@ -741,12 +755,16 @@ class FullRecoveryTests(unittest.TestCase):
         self.previous.mkdir()
         (self.previous / "fallback").write_text("old")
         app.save_state(app.initial_state())
-        journal = app.write_transaction_journal("A", "manual_recovery_required")
-        app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
+        completed_at = "2026-12-15T22:00:00+01:00"
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required", completed_at=completed_at
+        )
+        with patch.object(app, "now_local", return_value=dt("2026-12-18T09:00:00+01:00")):
+            app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
         state = app.load_state()
         self.assertEqual(state["last_slot"], "A")
-        self.assertIsNotNone(state["last_full_A"])
-        self.assertEqual(state["last_success"], state["last_full_A"])
+        self.assertEqual(state["last_full_A"], completed_at)
+        self.assertEqual(state["last_success"], completed_at)
         self.assertFalse(self.previous.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
 
@@ -767,6 +785,20 @@ class FullRecoveryTests(unittest.TestCase):
 
 
 
+
+    def test_existing_generation_marker_retries_directory_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")) as sync_mock:
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    app.ensure_generation_identity(generation)
+                sync_mock.assert_called_once_with(generation)
+            with patch.object(app, "fsync_directory") as retry_sync:
+                second = app.ensure_generation_identity(generation)
+                retry_sync.assert_called_once_with(generation)
+            self.assertEqual(second, first)
 
     def test_generation_identity_survives_device_number_change(self):
         from types import SimpleNamespace

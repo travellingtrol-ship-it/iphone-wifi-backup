@@ -1,0 +1,74 @@
+name: RC8 static security checks
+
+on:
+  pull_request:
+    branches:
+      - fix/rc7-persistent-recovery-identity
+  push:
+    branches:
+      - rc8-static-analysis
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  codeql:
+    name: CodeQL (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out RC8 review candidate
+        uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: python
+          build-mode: none
+      - name: Analyze with CodeQL
+        uses: github/codeql-action/analyze@v3
+
+  bandit:
+    name: Bandit (Python security)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out RC8 review candidate
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Bandit
+        run: python -m pip install --upgrade bandit
+      - name: Scan Python source and tests
+        run: |
+          bandit -ll -f txt -o bandit-report.txt --exit-zero iphone-backup.py test_iphone_backup.py
+          cat bandit-report.txt
+      - name: Upload Bandit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc8-bandit-report
+          path: bandit-report.txt
+          if-no-files-found: warn
+
+  shellcheck:
+    name: ShellCheck (shell scripts)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out RC8 review candidate
+        uses: actions/checkout@v4
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes shellcheck
+      - name: Scan repository shell scripts
+        shell: bash
+        run: |
+          mapfile -d '' scripts < <(find . -type f -name '*.sh' -print0)
+          if (("${#scripts[@]}" == 0)); then
+            echo "No .sh files found; ShellCheck has no shell scripts to analyse."
+          else
+            shellcheck "${scripts[@]}"
+          fi
