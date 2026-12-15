@@ -30,7 +30,7 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 3. Recovery retries `fsync(BACKUP_ROOT)` before returning a recovered completion, even when cleanup paths are already absent.
 4. Recovery syncs the backup root after the installation rename and before writing `installed_pending_state`.
 5. The full-command test redirects `STATE_DIR` into its temporary directory.
-6. RC7 can inspect RC6 schema-2 journals but refuses to reinterpret their device/inode identities. Version changes require a quiesce-and-drain procedure.
+6. RC7 can inspect RC5 schema-1 and RC6 schema-2 journals but refuses to reinterpret their device/inode identities. Version changes require a quiesce-and-drain procedure.
 
 ## RC7 validation baseline
 
