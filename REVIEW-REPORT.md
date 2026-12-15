@@ -1,4 +1,4 @@
-# Technical review report — 0.2.0-rc7
+# Technical review report — 0.2.0-rc9
 
 Updated: 15 December 2026
 
@@ -65,3 +65,19 @@ The RC7 CodeRabbit review raised two Minor findings and one Trivial finding:
 3. **Rollback availability:** a verification hold could imply that a previous generation remained available after it had already been deleted. RC8 reports `rollback_available` based on an existing previous generation or a provably restored previous generation, and recovery errors now refer to existing candidates rather than promising a rollback copy.
 
 RC8 is a draft review branch. Its CI result is pending; no installation or merge has occurred.
+
+
+## RC9 responses to independent source reviews
+
+RC9 addresses the RC8 CI failure and the material RC8 review findings:
+
+1. Marker JSON parsing/UUID validation is isolated from directory fsync. A valid marker whose fsync fails now raises the original filesystem error; the marker remains unchanged and retry repeats the sync.
+2. Recovery inspection validates generation-marker JSON shape and remains usable when a marker is malformed. It does not claim rollback is available merely because a path exists.
+3. A shared rollback-eligibility check validates the recorded previous-generation UUID and any staged candidate against the journal. The restore resolver applies the same identity checks before moving or deleting candidates.
+4. accept_staging requires the staging generation UUID to match the inspected journal before verification or rename, preventing stale timestamps from being applied to a replacement directory.
+5. The timezone is loaded after application logging setup, avoiding import-time failure before logging is configured.
+6. Initial baseline values are read when initial_state() is called, not captured at module import.
+
+The accept_staging error path explicitly carries forward the previous identity and original completion timestamp. The previously reported concern that write_transaction_journal silently lost those fields was not reproduced: the helper inherited omitted values from the current journal. RC9 still passes them explicitly for clarity.
+
+The two architectural limitations remain: incremental backups modify their active generation in place, and verification enumerates the decrypted manifest without auditing every payload. CI uses synthetic directories and mocks; no physical SSD, iPhone, restore or power-loss behaviour is established by these tests.
