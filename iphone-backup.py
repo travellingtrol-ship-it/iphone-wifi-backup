@@ -927,7 +927,9 @@ def recover_full_transaction(slot: str) -> int | None:
                 "remaining candidates for operator recovery.", slot,
             )
             raise RuntimeError(
-                f"Backup-{slot} full-swap recovery is ambiguous; candidates preserved."
+                f"Backup-{slot} full-swap recovery is ambiguous; existing candidates "
+            "preserved. A previous-generation rollback is available only if the "
+            "previous generation still exists or is already restored."
             ) from exc
         if not journal or not journal.get("staged_identity") or (
             generation_identity(target) != journal["staged_identity"]
