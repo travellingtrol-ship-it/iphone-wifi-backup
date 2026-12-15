@@ -340,6 +340,24 @@ class MainFlowTests(unittest.TestCase):
         backup_mock.assert_not_called()
 
 
+    def test_dry_run_does_not_consume_journal_only_completion_marker(self):
+        app.BACKUP_ROOT = Path(self.temp.name) / "backup-root"
+        app.BACKUP_ROOT.mkdir()
+        (app.BACKUP_ROOT / "Backup-A").mkdir()
+        (app.BACKUP_ROOT / "Backup-B").mkdir()
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=app.generation_identity(app.BACKUP_ROOT / "Backup-A"),
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        before_state = app.STATE_FILE.read_text()
+        with patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00")):
+            self.assertEqual(app.main(["--dry-run"]), 0)
+        self.assertEqual(app.read_transaction_journal("A"), journal)
+        self.assertEqual(app.STATE_FILE.read_text(), before_state)
+
+
+
 class FullRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -367,10 +385,14 @@ class FullRecoveryTests(unittest.TestCase):
         (self.target / app.UDID).mkdir()
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
-        app.write_transaction_journal("A", "installing")
+        app.write_transaction_journal(
+            "A", "installing", staged_identity=app.generation_identity(self.target)
+        )
         result = app.recover_full_transaction("A")
         self.assertEqual(result, 17)
         self.assertFalse(self.previous.exists())
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "installed_pending_state")
         verify_mock.assert_called_once()
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
@@ -481,7 +503,8 @@ class FullRecoveryTests(unittest.TestCase):
         self.staging.mkdir()
         (self.staging / "new").write_text("new")
         app.write_transaction_journal("A", "manual_recovery_required")
-        app.resolve_full_recovery("A", "restore_previous")
+        journal = app.read_transaction_journal("A")
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
         self.assertTrue((self.target / "old").exists())
         self.assertFalse(self.staging.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
@@ -493,7 +516,9 @@ class FullRecoveryTests(unittest.TestCase):
         self.staging.mkdir()
         (self.staging / app.UDID).mkdir()
         app.write_transaction_journal("A", "manual_recovery_required")
-        app.resolve_full_recovery("A", "accept_staging")
+        app.save_state(app.initial_state())
+        journal = app.read_transaction_journal("A")
+        app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
         self.assertTrue((self.target / app.UDID).is_dir())
         self.assertFalse(self.previous.exists())
         self.assertIsNone(app.read_transaction_journal("A"))
@@ -528,6 +553,11 @@ class FullRecoveryTests(unittest.TestCase):
             self.assertTrue((target / "old").exists())
             self.assertTrue(staging.exists())
             self.assertFalse(previous.exists())
+            self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+            self.assertIsNone(app.recover_full_transaction("A"))
+            self.assertTrue((target / "old").exists())
+            self.assertFalse(staging.exists())
+            self.assertIsNone(app.read_transaction_journal("A"))
 
     @patch.object(app, "verify_backup", return_value=7)
     @patch.object(app, "run_command_with_monitoring")
@@ -586,6 +616,101 @@ class FullRecoveryTests(unittest.TestCase):
             self.assertIsNone(app.recover_full_transaction("A"))
             self.assertTrue(marker.exists())
             self.assertFalse((Path(td) / ".Backup-A.full-staging").exists())
+
+
+    def test_rollback_identity_is_not_credited_as_full_completion(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3):
+            real_replace = app.os.replace
+            def interrupt_after_rollback(src, dst):
+                result = real_replace(src, dst)
+                if Path(src) == previous and Path(dst) == target:
+                    raise RuntimeError("simulated stop after rollback rename")
+                return result
+            with patch.object(app.os, "replace", side_effect=interrupt_after_rollback):
+                with self.assertRaisesRegex(RuntimeError, "stop after rollback"):
+                    app.run_backup("A", True)
+        journal = app.read_transaction_journal("A")
+        self.assertEqual(journal["phase"], "installing")
+        self.assertTrue((target / "old").exists())
+        self.assertTrue(staging.exists())
+        self.assertFalse(previous.exists())
+        self.assertIsNone(app.recover_full_transaction("A"))
+        self.assertTrue((target / "old").exists())
+        self.assertFalse(staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    def test_stale_recovery_id_cannot_resolve_replacement_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "candidate").write_text("candidate")
+        first = app.write_transaction_journal("A", "manual_recovery_required")
+        old_id = first["transaction_id"]
+        app.write_transaction_journal(
+            "A", "manual_recovery_required", transaction_id="replacement-hold-id"
+        )
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            app.resolve_full_recovery("A", "restore_previous", old_id)
+        self.assertTrue((self.previous / "old").exists())
+        self.assertFalse(self.target.exists())
+
+    @patch.object(app, "verify_backup", side_effect=[4, RuntimeError("invalid after rename")])
+    def test_failed_accept_staging_can_restore_previous_and_preserve_invalid_target(self, verify_mock):
+        self.previous.mkdir()
+        (self.previous / "known-good").write_text("good")
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        with self.assertRaisesRegex(RuntimeError, "invalid after rename"):
+            app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
+        rejected = app.rejected_generation_path("A", journal["transaction_id"])
+        self.assertTrue((self.target / "known-good").exists())
+        self.assertTrue((rejected / app.UDID).exists())
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=8)
+    def test_accept_installed_records_full_completion_in_scheduler(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "fallback").write_text("old")
+        app.save_state(app.initial_state())
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
+        state = app.load_state()
+        self.assertEqual(state["last_slot"], "A")
+        self.assertIsNotNone(state["last_full_A"])
+        self.assertEqual(state["last_success"], state["last_full_A"])
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=5)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_generation_directory_is_synced_after_swap_renames(self, run_mock, verify_mock):
+        self.target.mkdir()
+        (self.target / "old").write_text("old")
+        def create_stage(command):
+            device = self.staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        run_mock.side_effect = create_stage
+        with patch.object(app, "sync_backup_root", wraps=app.sync_backup_root) as sync_mock:
+            app.run_backup("A", True)
+        self.assertGreaterEqual(sync_mock.call_count, 3)
+        self.assertTrue((self.target / app.UDID / "new").exists())
+
 
 
 class StorageTests(unittest.TestCase):
@@ -704,6 +829,46 @@ class ProcessSimulationTests(unittest.TestCase):
                 mount_patcher.stop()
                 app.SSD_MOUNT = old_mount
                 app.PROCESS_POLL_SECONDS = old_poll
+
+
+class RecoveryCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.SSD_MOUNT = base / "ssd"
+        app.SSD_MOUNT.mkdir()
+        app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+        app.BACKUP_ROOT.mkdir()
+        app.configure_logging = lambda: None
+
+    def test_cli_requires_recovery_id_for_resolution(self):
+        with self.assertRaises(SystemExit) as caught:
+            app.main(["--resolve-full-recovery", "A", "--resolution", "restore_previous"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_recovery_commands_return_nonzero_when_lock_is_held(self):
+        import fcntl
+        app.save_state(app.initial_state())
+        with app.LOCK_FILE.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(app.main(["--show-full-recovery", "A"]), 75)
+
+    def test_recovery_store_rejects_unmounted_ssd(self):
+        with patch.object(Path, "is_mount", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                app.ensure_recovery_store()
+
+    def test_show_recovery_displays_transaction_id(self):
+        (app.BACKUP_ROOT / "Backup-A").mkdir()
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        with patch.object(app, "ensure_recovery_store"):
+            self.assertEqual(app.main(["--show-full-recovery", "A"]), 0)
+        self.assertEqual(journal["transaction_id"], app.read_transaction_journal("A")["transaction_id"])
+
 
 
 class LockTests(unittest.TestCase):
