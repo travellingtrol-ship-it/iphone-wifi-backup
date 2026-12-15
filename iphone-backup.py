@@ -381,7 +381,7 @@ def write_transaction_journal(slot: str, phase: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump({"schema": 1, "slot": slot, "phase": phase}, handle)
-            handle.write("\\n")
+            handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temp_name, 0o600)
