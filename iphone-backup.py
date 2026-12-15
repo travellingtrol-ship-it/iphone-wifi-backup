@@ -519,25 +519,33 @@ def read_transaction_journal(slot: str) -> dict | None:
             f"Full Backup-{slot} transaction journal is unreadable; "
             "preserve all generation directories for operator inspection."
         ) from exc
-    if (not isinstance(journal, dict) or journal.get("schema") not in {2, 3}
+    if (not isinstance(journal, dict) or journal.get("schema") not in {1, 2, 3}
             or journal.get("slot") != slot
             or journal.get("phase") not in {
                 "prepared", "old_moved", "installing",
                 "manual_recovery_required", "installed_pending_state"
-            }
-            or not isinstance(journal.get("transaction_id"), str)
+            }):
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is invalid; "
+            "preserve all generation directories for operator inspection."
+        )
+    if journal["schema"] >= 2 and (
+            not isinstance(journal.get("transaction_id"), str)
             or not journal["transaction_id"]):
         raise RuntimeError(
             f"Full Backup-{slot} transaction journal is invalid; "
             "preserve all generation directories for operator inspection."
         )
-    try:
-        uuid.UUID(journal["transaction_id"])
-    except (ValueError, AttributeError) as exc:
-        raise RuntimeError(
-            f"Full Backup-{slot} transaction ID is invalid; preserve all candidates."
-        ) from exc
+    if journal["schema"] >= 2:
+        try:
+            uuid.UUID(journal["transaction_id"])
+        except (ValueError, AttributeError) as exc:
+            raise RuntimeError(
+                f"Full Backup-{slot} transaction ID is invalid; preserve all candidates."
+            ) from exc
     for identity_key in ("staged_identity", "previous_identity"):
+        if journal["schema"] == 1:
+            continue
         identity = journal.get(identity_key)
         if journal["schema"] == 2:
             valid_identity = (
@@ -592,12 +600,12 @@ def show_full_recovery(slot: str) -> None:
     journal = read_transaction_journal(slot)
     rejected = (
         rejected_generation_path(slot, journal["transaction_id"])
-        if journal else None
+        if journal and journal.get("transaction_id") else None
     )
     print(json.dumps({
         "slot": slot,
         "journal": journal,
-        "recovery_id": journal["transaction_id"] if journal else None,
+        "recovery_id": journal.get("transaction_id") if journal else None,
         "target_exists": target.exists(),
         "staging_exists": staging.exists(),
         "previous_exists": previous.exists(),
@@ -636,8 +644,8 @@ def resolve_full_recovery(
         raise RuntimeError(f"Backup-{slot} has no manual-recovery hold to resolve.")
     if journal["schema"] != 3:
         raise RuntimeError(
-            f"Backup-{slot} has a legacy RC6 recovery journal (schema "
-            f"{journal['schema']}). Resolve it using RC6 before switching versions; "
+            f"Backup-{slot} has a legacy recovery journal (schema "
+            f"{journal['schema']}). Resolve it using its matching older runner before switching versions; "
             "RC7 will not reinterpret device/inode identities."
         )
     if recovery_id is not None and recovery_id != journal["transaction_id"]:
@@ -751,7 +759,7 @@ def recover_full_transaction(slot: str) -> int | None:
     if journal is not None and journal["schema"] != 3:
         raise RuntimeError(
             f"Backup-{slot} has a legacy RC6 recovery journal (schema "
-            f"{journal['schema']}). Quiesce the runner and resolve it using RC6 "
+            f"{journal['schema']}). Quiesce the runner and resolve it using the matching older runner "
             "before allowing RC7 to manage this slot."
         )
 
