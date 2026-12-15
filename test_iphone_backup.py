@@ -345,6 +345,8 @@ class FullRecoveryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         app.BACKUP_ROOT = Path(self.temp.name)
+        app.STATE_DIR = Path(self.temp.name) / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
         self.target, self.staging, self.previous = app.full_transaction_paths("A")
 
     def test_interrupted_before_stage_install_restores_old_generation(self):
@@ -352,6 +354,7 @@ class FullRecoveryTests(unittest.TestCase):
         (self.previous / "old").write_text("old")
         self.staging.mkdir()
         (self.staging / "partial").write_text("partial")
+        app.write_transaction_journal("A", "old_moved")
         result = app.recover_full_transaction("A")
         self.assertIsNone(result)
         self.assertTrue((self.target / "old").exists())
@@ -364,6 +367,7 @@ class FullRecoveryTests(unittest.TestCase):
         (self.target / app.UDID).mkdir()
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
+        app.write_transaction_journal("A", "installing")
         result = app.recover_full_transaction("A")
         self.assertEqual(result, 17)
         self.assertFalse(self.previous.exists())
@@ -380,6 +384,85 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertTrue((self.target / "partial-new").exists())
         self.assertTrue((self.previous / "old").exists())
 
+
+    def test_double_failure_sets_manual_hold_and_retry_preserves_every_candidate(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3):
+            real_replace = app.os.replace
+            def fail_install_and_rollback(src, dst):
+                if (Path(src), Path(dst)) in {
+                    (staging, target), (previous, target)
+                }:
+                    raise OSError("simulated rename failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
+                    app.run_backup("A", True)
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        with self.assertRaisesRegex(RuntimeError, "manual_recovery_required"):
+            app.recover_full_transaction("A")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        self.assertFalse(target.exists())
+
+    def test_installing_journal_with_absent_target_becomes_manual_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "new").write_text("new")
+        app.write_transaction_journal("A", "installing")
+        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+            app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((self.previous / "old").exists())
+        self.assertTrue((self.staging / "new").exists())
+
+    def test_interrupted_journal_replace_preserves_previous_valid_record(self):
+        app.write_transaction_journal("A", "prepared")
+        real_replace = app.os.replace
+        def fail_journal_replace(src, dst):
+            if Path(dst) == app.transaction_journal_path("A"):
+                raise OSError("simulated journal replace interruption")
+            return real_replace(src, dst)
+        with patch.object(app.os, "replace", side_effect=fail_journal_replace):
+            with self.assertRaisesRegex(OSError, "journal replace interruption"):
+                app.write_transaction_journal("A", "installing")
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "prepared")
+
+    def test_explicit_restore_previous_resolution_clears_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "new").write_text("new")
+        app.write_transaction_journal("A", "manual_recovery_required")
+        app.resolve_full_recovery("A", "restore_previous")
+        self.assertTrue((self.target / "old").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=4)
+    def test_explicit_accept_staging_resolution_verifies_and_installs(self, verify_mock):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        app.write_transaction_journal("A", "manual_recovery_required")
+        app.resolve_full_recovery("A", "accept_staging")
+        self.assertTrue((self.target / app.UDID).is_dir())
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+        self.assertEqual(verify_mock.call_count, 2)
 
     @patch.object(app, "verify_backup", return_value=7)
     @patch.object(app, "run_command_with_monitoring")
