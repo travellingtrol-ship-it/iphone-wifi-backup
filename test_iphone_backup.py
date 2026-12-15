@@ -692,7 +692,7 @@ class FullRecoveryTests(unittest.TestCase):
         first = app.write_transaction_journal("A", "manual_recovery_required")
         old_id = first["transaction_id"]
         app.write_transaction_journal(
-            "A", "manual_recovery_required", transaction_id="replacement-hold-id"
+            "A", "manual_recovery_required", transaction_id="11111111-2222-4333-8444-555555555555"
         )
         with self.assertRaisesRegex(RuntimeError, "stale"):
             app.resolve_full_recovery("A", "restore_previous", old_id)
