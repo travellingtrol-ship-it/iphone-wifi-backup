@@ -30,15 +30,15 @@ The RC5 CodeRabbit review was a static/finite-model review. Its report explicitl
 3. Recovery retries `fsync(BACKUP_ROOT)` before returning a recovered completion, even when cleanup paths are already absent.
 4. Recovery syncs the backup root after the installation rename and before writing `installed_pending_state`.
 5. The full-command test redirects `STATE_DIR` into its temporary directory.
-6. RC7 can inspect RC5 schema-1 and RC6 schema-2 journals but refuses to reinterpret their device/inode identities. Version changes require a quiesce-and-drain procedure.
+6. RC7 can inspect RC5 schema-1 and RC6 schema-2 journals but refuses to reinterpret them. A global preflight blocks all backup activity, including dry runs, until the matching older release resolves any legacy journal.
 
 ## RC7 validation baseline
 
 The RC7 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
 - Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
-- 72 automated unit tests passed.
-- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49561686825
-- Tested source commit: `8567b3532a7252ce166326515b13c1681680b667`.
+- 73 automated unit tests passed.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397
+- Tested source commit: `0953a6632a3d10a679fdafbb868879e525ae8186`.
 - Tests use temporary directories and mocks; no physical iPhone, keyring or backup SSD was used.
 
 ## Remaining technical limitations
