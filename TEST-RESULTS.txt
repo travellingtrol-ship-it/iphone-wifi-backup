@@ -1,10 +1,14 @@
-Release candidate: 0.2.0-rc4
+Release candidate: 0.2.0-rc6
 Python syntax compilation: PASS (GitHub Actions, Python 3.12)
-Unittest suite: 47 tests passed (GitHub Actions)
+Unittest suite: 65 tests passed (GitHub Actions)
 CI operating system: Ubuntu 26.04.1
-CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49020980779
-Execution mode: automated unit/simulation tests; no physical iPhone, keyring, or backup SSD used
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
+Code revision tested: b80183f153610c02b84cbbfc8e8742fbc689b221
+Execution mode: automated unit/simulation tests; temporary directories and mocks only
+Physical iPhone / keyring / backup SSD: NOT USED
+SSD power-loss durability test: NOT RUN
 Restore test: NOT RUN
 Payload-level decryption/integrity verification: NOT IMPLEMENTED
 Incremental interruption on physical device: NOT TESTED
+Unattended systemd operation: NOT TESTED
 License: GPL-3.0-or-later

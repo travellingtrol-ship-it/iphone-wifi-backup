@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc3 — peer-review candidate  
+**Version:** 0.2.0-rc6 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -11,8 +11,10 @@ A small Python runner for maintaining two independent encrypted iPhone backup ge
 - Uses incremental backups for ordinary runs.
 - Performs a quarterly full refresh of A, then B five days later.
 - Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
-- Recovers an interrupted full-generation directory swap; ambiguous verification failures preserve both candidate and previous generations for manual resolution.
-- If a full-backup directory swap and its rollback both fail, preserves the previous and staging directories and raises a critical error.
+- Recovers interrupted full-generation swaps using a durable transaction ID and the staged generation's filesystem identity; a restored old generation is never credited as a completed full refresh.
+- Synchronises backup-root directory entries after generation renames/deletions and records scheduler completion before clearing the transaction journal.
+- Recovery inspection displays a transaction ID; explicit resolutions require that exact ID, verify the mounted SSD store, and preserve rejected candidates.
+- Dry runs leave pending recovery journals and generation directories untouched; recovery commands return a distinct non-zero status when skipped by lock contention.
 - Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
 - Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
 - Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
@@ -32,9 +34,9 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- 47 automated tests passed on GitHub Actions for 0.2.0-rc4 (Python 3.12); Python syntax compilation passed in the same run.
-- The new tests cover verification-error preservation, successful rollback after a failed staging rename, failed rollback preservation, dynamic keyring command construction, and actual execution in the 50–100 GiB warning band.
-- The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
+- 65 automated tests passed on GitHub Actions for the current RC6 code (Python 3.12); Python syntax compilation also passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
+- Regression tests cover transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
+- Tests use temporary directories and mocks; they do not prove physical SSD power-loss durability or unattended operation on a physical iPhone.
 - A real restore has not been tested.
 - The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file. Incremental runs update their selected generation in place; a failed transfer may leave that generation partially updated, while the other A/B generation remains untouched.
 
@@ -139,6 +141,24 @@ A normal invocation performs at most one due backup:
 ```bash
 "$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py"
 ```
+
+### Full-backup recovery
+
+Inspect a held transaction first:
+
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --show-full-recovery A
+```
+
+The JSON output includes a `recovery_id`. Supply that exact ID when resolving the inspected hold:
+
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" \
+  --resolve-full-recovery A --resolution restore_previous \
+  --recovery-id "<recovery_id>"
+```
+
+Supported resolutions are `restore_previous`, `accept_staging`, and `accept_installed`. If an invalid installed target is present, `restore_previous` preserves it under a transaction-specific rejected name before restoring the previous generation. Operator acceptance of an installed full generation updates the scheduler; restoring the previous generation does not. A recovery command skipped because another process holds the lock exits with status 75.
 
 ## systemd user scheduling
 

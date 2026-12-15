@@ -1,124 +1,91 @@
 # iPhone Wi-Fi Backup — project restart notes
 
 **Last updated:** 15 December 2026  
-**Current candidate:** 0.2.0-rc4 (review branch; not merged or installed)  
-**Status:** 47 automated tests pass; independent peer review and real-device validation remain pending.
+**Current candidate:** 0.2.0-rc6  
+**Status:** Draft PR #3; 65 automated tests and Python compilation pass on the current RC6 code. Nothing is merged or installed.
 
-## 1. Repositories
+## 1. Repository and review branches
 
-- GitHub: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
-- Codeberg: https://codeberg.org/j5701sv8j_mozmail/iphone-wifi-backup-linux
+- GitHub repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+- RC4 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
+- RC5 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/2
+- RC6 review: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/3
+- RC6 branch: `fix/rc6-recovery-hardening`
 
-The public `main` branches currently contain 0.2.0-rc3. The rc4 fixes are on GitHub branch:
+The Codeberg repository was deleted. The Codeberg account is retained but dormant. GitHub is the active publication and review location.
 
-`fix/rc4-safe-recovery`
+RC6 is based on the RC5 review branch. PR #2 remains open as review history; PR #3 targets the RC5 branch. Do not merge either PR until independent review is complete and the user explicitly approves.
 
-Current branch HEAD before this privacy update: `d4e33620527bd579b2eadd15148cf49b1b584606`.
+## 2. RC6 changes
 
-Draft peer-review pull request: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/1
+RC6 addresses the eight distinct findings from the RC5 CodeRabbit review:
 
-The latest rc4 work is not yet merged into GitHub main or synchronised to Codeberg. Keep the two hosts aligned after review.
+1. Persists a unique transaction ID and the staged generation's filesystem identity so a restored old generation is not counted as a completed full refresh.
+2. Requires the recovery ID displayed by inspection when resolving a hold, preventing delayed commands from resolving a different transaction.
+3. Records operator acceptance of a verified installed full generation in scheduler state. Restoring the previous generation does not advance the schedule.
+4. Preserves an invalid installed candidate under a transaction-specific rejected name while restoring the previous generation.
+5. Synchronises the backup-root directory after generation renames and deletions before advancing or clearing the journal.
+6. Keeps dry-run read-only when a transaction journal or recovery candidate exists.
+7. Verifies that the configured SSD mount is present and the backup root is on the mounted filesystem before recovery operations.
+8. Returns exit status 75 when an explicit recovery command is skipped because the lock is held; ordinary timer lock skips remain successful.
 
-## 2. Current rc4 changes
+The recovery journal records both staged and previous generation identities. A completed full swap remains journalled until scheduler state durably records its completion. A later normal invocation can clear an already-acknowledged journal without moving the schedule backwards.
 
-- Full-swap recovery no longer deletes an installed candidate merely because verification raised an exception. When verification is ambiguous and a previous generation exists, both directories are preserved and the runner stops for manual resolution.
-- If the staged-generation rename fails, rollback is attempted. If rollback also fails, a critical error is logged and the previous and staging directories are preserved.
-- Keyring lookup command is constructed dynamically at verification time.
-- Transaction path construction validates that the slot is A or B.
-- Regression tests cover the above cases and the non-dry-run 50–100 GiB warning band.
-- GitHub Actions compiles the Python files and runs the unit tests.
+## 3. Recovery CLI
 
-**Automated result:** 47 tests passed; Python compilation passed. CI run:
-https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49020980779
+Inspect a hold:
 
-## 3. Important remaining limitations
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --show-full-recovery A
+```
 
-1. Verification checks metadata, encryption flag, password access and the decrypted manifest. It does not decrypt/checksum every payload file.
-2. Incremental backups update the chosen generation in place. A failed transfer can partially update that generation; the other A/B generation is left untouched.
-3. The simulated end-to-end test mocks verification. No physical iPhone backup/restore test has been performed by rc4 CI.
-4. Real Wi-Fi interruption/resume, keyring availability under systemd, and unattended operation remain untested.
-5. Email/iPhone alerts, the >10-day full-backup warning and the dated settings-change log are not implemented.
-6. A real restore has not been tested.
+The JSON output includes a transaction-specific `recovery_id`. Supply that exact value when resolving:
 
-## 4. Agreed backup design and user requirements
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" \
+  --resolve-full-recovery A --resolution restore_previous \
+  --recovery-id "<recovery_id>"
+```
 
-- Laptop: Lenovo ThinkPad X1 Extreme Gen 3.
-- OS: Ubuntu 26.04.1 LTS.
-- iPhone: iPhone 17, iOS 27.2.1.
-- Backup destination: dedicated 2 TB external SSD.
-- Two independent generations: Backup-A and Backup-B.
-- Ordinary backups every five days, incremental.
-- Full A refresh every three months; full B refresh five days after A.
-- Storage policy: under 100 GiB free, alert once per day; 50–100 GiB permits backup with warning; below 50 GiB postpones/stops backup.
-- If the phone is unavailable, retry on a later timer tick; the five-day interval starts after successful verification.
-- Encrypted local backups; no iCloud.
+Supported resolutions are `restore_previous`, `accept_staging`, and `accept_installed`. If an invalid target is present, `restore_previous` moves it to a rejected-candidate directory and preserves it before restoring the previous generation.
+
+## 4. Validation status and limits
+
+The RC6 regression suite covers transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
+
+GitHub Actions passed 65 tests on Python 3.12 for RC6 code revision `b80183f153610c02b84cbbfc8e8742fbc689b221`; Python syntax compilation also passed. Subsequent commits update documentation only. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
+
+The tests use temporary directories and mocks. They do not prove physical SSD power-loss durability, real iPhone backup/restore, Wi-Fi interruption/resume, GNOME Keyring availability under systemd, or unattended operation.
+
+The verifier decrypts and enumerates the backup manifest; it does not decrypt/checksum every payload file. Incremental backups update the selected generation in place, so an interrupted incremental transfer may leave that generation partially updated while the alternate generation remains untouched.
+
+Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-change log, and a tested restore workflow remain unimplemented.
+
+## 5. Agreed operating requirements
+
+- Maintain two encrypted local generations, Backup-A and Backup-B, on the external SSD.
+- Ordinary backups are incremental and scheduled every five days after the last successful verified backup.
+- Full A refreshes occur quarterly; full B follows five days after A.
+- Below 50 GiB free, postpone or stop the backup. From 50–100 GiB, proceed with a warning.
+- If the iPhone is unavailable, retry on a later timer tick; the five-day interval starts after successful verification.
+- Do not use iCloud.
 - Do not install or enable automation until peer review is complete and the user explicitly approves.
 
-### Existing backup baseline
+## 6. Project operating rules
 
-- Backup-A contains the original USB-created backup from 9 December 2026. The planned first Wi-Fi replacement of A was a full backup on its turn.
-- Backup-B contains the first Wi-Fi backup made 10 December 2026; offline manifest/decryption verification passed.
-- The initial B verification was successful. The runner's `--initialize` operation expects Backup-B to be present and verifiable.
+- Keep secrets, identifiers, private environment files, backup data and personal local paths out of public commits.
+- Do not invent or configure Git identity.
+- Do not alter the user's real backups or run a real restore during source review.
+- Distinguish CI simulations from physical-device tests.
+- Do not claim payload-level integrity, unattended operation or restore capability until directly tested.
+- Preserve the user's one-action-at-a-time workflow when giving local terminal instructions.
 
-### Local setup details (keep private)
+## 7. Main project files
 
-The real device UDID, SSD mount UUID/path, IP address, keyring password and private `backup.env` belong only in the user's local configuration. They are intentionally not repeated in this public project note. Do not commit `backup.env`, backup folders, logs containing device identifiers, or keyring data.
-
-## 5. Tomorrow's starting point
-
-First inspect the local clones and branch status. Set `SYNC_CLONE` to the path of your local Codeberg synchronisation clone and `PROJECT_DIR` to the project working directory. Keep those actual paths in your local notes, not in this public document.
-
-Suggested first command in a terminal, after substituting your local clone path:
-
-```bash
-cd "/path/to/your/local/iphone-backup-codeberg-sync" && git status --short --branch && git remote -v
-```
-
-Then fetch the rc4 branch:
-
-```bash
-git fetch origin fix/rc4-safe-recovery
-```
-
-Inspect the candidate:
-
-```bash
-git switch --create fix/rc4-safe-recovery --track origin/fix/rc4-safe-recovery
-python3 -m py_compile iphone-backup.py test_iphone_backup.py
-python3 -m unittest -v
-```
-
-If the local branch already exists, switch to it and pull instead of creating it again.
-
-## 6. Next project tasks, in order
-
-1. Inspect the rc4 branch and compare it with Gemini's findings.
-2. Ask Gemini to review the rc4 text bundle; focus on the recovery changes and the new tests.
-3. Obtain another independent peer review.
-4. Review the manifest/payload format and determine whether safe payload-level integrity checking can be implemented with the actual pyiosbackup format.
-5. Decide how to mitigate partial in-place incremental updates without doubling storage requirements or risking the alternate generation.
-6. Synchronise the reviewed rc4 branch to Codeberg; preserve commit history.
-7. Only after peer review, discuss physical-device tests. Installation/automation still requires the user's explicit approval.
-
-## 7. Project operating rules
-
-- One command per turn; wait for its output before the next command.
-- Never invent or assume the user's email address or Git identity. Never configure Git identity without explicit user approval.
-- Do not install or enable the backup service without explicit approval.
-- Do not change the existing backups or run a real restore as part of software review.
-- Keep secrets, identifiers and private local paths out of public commits.
-- Distinguish tests that passed in simulation/CI from tests performed on the actual iPhone.
-- Do not claim payload integrity, unattended operation or restore capability until directly tested.
-- No iCloud.
-
-## 8. Project files
-
-Main files:
 - `iphone-backup.py` — scheduler, storage policy, backup runner, verification and transaction recovery.
 - `test_iphone_backup.py` — unit and simulation tests.
 - `iphone-backup.service`, `iphone-backup.timer` — systemd user units.
 - `iphone-backup-launcher.sh` — environment/virtualenv launcher.
 - `backup.env.example` — placeholders for private local configuration.
-- `README.md`, `REVIEW-REPORT.md`, `TEST-RESULTS.txt` — user/developer documentation and test status.
-- `SECURITY.md`, `LEGAL-NOTICE.md`, `LICENSING.md`, `UPSTREAM-REFERENCES.md`, `CONTRIBUTING.md`, `LICENSE` — security, legal and licensing documents.
-- `.github/workflows/tests.yml` — automated compile and unit-test workflow.
+- `README.md`, `REVIEW-REPORT.md`, `TEST-RESULTS.txt` — project documentation and validation record.
+- `.github/workflows/tests.yml` — Python compilation and unit-test workflow.
