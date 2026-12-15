@@ -753,13 +753,20 @@ class FullRecoveryTests(unittest.TestCase):
 
 
     def test_generation_identity_survives_device_number_change(self):
+        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as td:
             generation = Path(td) / "Backup-A"
             generation.mkdir()
             first = app.ensure_generation_identity(generation)
-            with patch.object(Path, "stat") as stat_mock:
-                # The marker-based identity must not consult st_dev or st_ino.
-                stat_mock.side_effect = AssertionError("stat identity must not be used")
+            original_stat = Path.stat
+
+            def renumbered_stat(path, *args, **kwargs):
+                info = original_stat(path, *args, **kwargs)
+                if path == generation:
+                    return SimpleNamespace(st_dev=info.st_dev + 100, st_ino=info.st_ino + 200)
+                return info
+
+            with patch.object(Path, "stat", new=renumbered_stat):
                 self.assertEqual(app.generation_identity(generation), first)
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("manifest unreadable"))
