@@ -763,7 +763,11 @@ class FullRecoveryTests(unittest.TestCase):
             def renumbered_stat(path, *args, **kwargs):
                 info = original_stat(path, *args, **kwargs)
                 if path == generation:
-                    return info._replace(st_dev=info.st_dev + 100, st_ino=info.st_ino + 200)
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_dev=info.st_dev + 100,
+                        st_ino=info.st_ino + 200,
+                    )
                 return info
 
             with patch.object(Path, "stat", new=renumbered_stat):
