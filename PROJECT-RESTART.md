@@ -123,6 +123,9 @@ Email/iPhone storage alerts, the >10-day full-backup alert, the dated settings-c
 - Loads timezone and initial baseline configuration at runtime, avoiding import-time timezone failure and stale environment capture.
 - Adds regression tests for marker sync retry, malformed marker handling, rollback eligibility, staged-generation replacement, and runtime baseline configuration.
 
-RC9 is a draft peer-review candidate. CI status and independent review must be checked before any installation decision. The verification and dependency checks performed locally apply to the existing ~/iphone-verify-env only; they do not prove the future production service environment.
+RC9 is a draft peer-review candidate. CI passed syntax compilation and 81 automated tests on Python 3.12 (tested code commit 8ec4f0174e8f02ae7b73bbeb812fe4cd2aa22b65; run 49641906748). Independent CodeRabbit and Qodo reviews have been requested and are pending. The verification and dependency checks performed locally apply to the existing ~/iphone-verify-env only; they do not prove the future production service environment.
 
 Known design limits remain unchanged: incremental backups write directly into the active generation, so interruption can partially update that slot; the verifier checks the encrypted manifest but does not independently audit every payload file. Physical-device, SSD power-loss, unattended service and restore tests remain outstanding.
+
+
+RC9 CI result: Python syntax compilation PASSED; 81 automated tests PASSED on GitHub Actions / Ubuntu 26.04.1 / Python 3.12. Run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748. This validates only mocked/unit/simulation tests, not the physical iPhone, SSD, keyring, restore or unattended systemd behaviour.
