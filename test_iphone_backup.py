@@ -854,17 +854,30 @@ class FullRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             generation = Path(td) / "Backup-A"
             generation.mkdir()
-            first = app.ensure_generation_identity(generation)
-            marker_before = (generation / app.GENERATION_MARKER).read_text()
-            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")) as sync_mock:
-                with self.assertRaisesRegex(OSError, "sync failed"):
+            marker = generation / app.GENERATION_MARKER
+            # Fail the directory sync after the marker has been atomically
+            # published. The marker must survive and the next read must retry
+            # the durability barrier using the same UUID.
+            with patch.object(
+                app, "fsync_directory",
+                side_effect=[OSError("initial sync failed"), None],
+            ) as sync_mock:
+                with self.assertRaisesRegex(OSError, "initial sync failed"):
                     app.ensure_generation_identity(generation)
-                sync_mock.assert_called_once_with(generation)
-            self.assertEqual((generation / app.GENERATION_MARKER).read_text(), marker_before)
-            with patch.object(app, "fsync_directory") as retry_sync:
-                second = app.ensure_generation_identity(generation)
-                retry_sync.assert_called_once_with(generation)
-            self.assertEqual(second, first)
+                self.assertTrue(marker.is_file())
+                published = json.loads(marker.read_text(encoding="utf-8"))
+                published_id = published["generation_id"]
+                recovered = app.ensure_generation_identity(generation)
+                self.assertEqual(sync_mock.call_count, 2)
+                self.assertEqual(
+                    sync_mock.call_args_list,
+                    [call(generation), call(generation)],
+                )
+            self.assertEqual(recovered, {"generation_id": published_id})
+            self.assertEqual(
+                json.loads(marker.read_text(encoding="utf-8"))["generation_id"],
+                published_id,
+            )
 
     def test_malformed_generation_marker_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
