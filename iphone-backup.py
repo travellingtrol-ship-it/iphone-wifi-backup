@@ -758,7 +758,7 @@ def recover_full_transaction(slot: str) -> int | None:
 
     if journal is not None and journal["schema"] != 3:
         raise RuntimeError(
-            f"Backup-{slot} has a legacy RC6 recovery journal (schema "
+            f"Backup-{slot} has a legacy recovery journal (schema "
             f"{journal['schema']}). Quiesce the runner and resolve it using the matching older runner "
             "before allowing RC7 to manage this slot."
         )
