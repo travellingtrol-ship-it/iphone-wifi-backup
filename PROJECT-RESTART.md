@@ -2,7 +2,7 @@
 
 **Last updated:** 15 December 2026  
 **Current candidate:** 0.2.0-rc6  
-**Status:** Draft PR #3; automated validation is being rerun after final recovery hardening. Nothing is merged or installed.
+**Status:** Draft PR #3; 65 automated tests and Python compilation pass on the current RC6 code. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -53,7 +53,7 @@ Supported resolutions are `restore_previous`, `accept_staging`, and `accept_inst
 
 The RC6 regression suite covers transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
 
-GitHub Actions has passed 65 tests on Python 3.12 for an earlier RC6 revision. The latest transaction-identity refinements require a fresh CI run before that result can be attributed to the current branch head.
+GitHub Actions passed 65 tests on Python 3.12 for RC6 code revision `b80183f153610c02b84cbbfc8e8742fbc689b221`; Python syntax compilation also passed. Subsequent commits update documentation only. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49548248208
 
 The tests use temporary directories and mocks. They do not prove physical SSD power-loss durability, real iPhone backup/restore, Wi-Fi interruption/resume, GNOME Keyring availability under systemd, or unattended operation.
 
