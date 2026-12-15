@@ -1,0 +1,2463 @@
+GEMINI RC8 FULL SOURCE TEXT
+============================
+
+Repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+Exact commit: 13f47af1c5e8d11f27c571e7cee68d7cddbff87e
+Version: 0.2.0-rc8
+
+This file embeds the complete source text of the two files Gemini explicitly requested:
+- iphone-backup.py
+- test_iphone_backup.py
+
+Both were fetched from the exact commit above. No source was modified.
+
+===== BEGIN FILE: iphone-backup.py =====
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A/B encrypted iPhone Wi-Fi backup runner.
+
+A single invocation runs at most one due backup. Failed runs do not advance
+state; a systemd timer retries the same pending slot later.
+"""
+from __future__ import annotations
+
+VERSION = "0.2.0-rc8"
+
+import argparse
+import calendar
+import fcntl
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# Deployment-specific values are supplied through a private systemd EnvironmentFile.
+# The public source contains only safe placeholders; no device identifiers or paths.
+SSD_MOUNT = Path(os.environ.get("IPHONE_BACKUP_MOUNT", "/mnt/iphone-backup"))
+BACKUP_ROOT = Path(os.environ.get(
+    "IPHONE_BACKUP_ROOT", str(SSD_MOUNT / "iPhone-Backups")
+))
+UDID = os.environ.get("IPHONE_BACKUP_UDID", "00000000-0000-0000-0000-000000000000")
+ZONE = ZoneInfo(os.environ.get("IPHONE_BACKUP_TIMEZONE", "UTC"))
+VENV = Path(os.environ.get("IPHONE_BACKUP_VENV", str(Path.home() / ".venvs/iphone-backup")))
+PMD = Path(os.environ.get("IPHONE_BACKUP_PMD", str(VENV / "bin" / "pymobiledevice3")))
+MOBDEV2_HOST = os.environ.get("IPHONE_BACKUP_MOBDEV2_HOST", "").strip()
+SECRET_TOOL = os.environ.get(
+    "IPHONE_BACKUP_SECRET_TOOL", shutil.which("secret-tool") or "secret-tool"
+)
+KEYRING_SERVICE = os.environ.get("IPHONE_BACKUP_KEYRING_SERVICE", "iphone-backup")
+
+STATE_DIR = Path(os.environ.get(
+    "IPHONE_BACKUP_STATE_DIR", str(Path.home() / ".local" / "state" / "iphone-backup")
+))
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "backup.log"
+LOCK_FILE = STATE_DIR / "backup.lock"
+
+BACKUP_INTERVAL = timedelta(days=5)
+FULL_INTERVAL_MONTHS = 3
+BACKUP_TIMEOUT_SECONDS = 8 * 60 * 60
+PROCESS_POLL_SECONDS = 60
+MIN_FREE_BYTES = 50 * 1024**3
+WARN_FREE_BYTES = 100 * 1024**3
+
+def keyring_query() -> list[str]:
+    """Build the Secret Service lookup command from current configuration."""
+    return [
+        str(SECRET_TOOL), "lookup", "service", KEYRING_SERVICE, "device", UDID
+    ]
+
+# New installations start with an intentionally old baseline, making A the first
+# full backup and B the next full backup five days later. Existing installations
+# can set these four values in their private EnvironmentFile.
+INITIAL_STATE = {
+    "schema": 1,
+    "last_success": os.environ.get(
+        "IPHONE_BACKUP_BASELINE_LAST_SUCCESS", "2000-01-01T00:00:00+00:00"
+    ),
+    "last_slot": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_SLOT", "B"),
+    "last_full_A": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_A") or None,
+    "last_full_B": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_B") or None,
+}
+
+
+def now_local() -> datetime:
+    return datetime.now(ZONE)
+
+
+def parse_time(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp has no timezone: {value!r}")
+    return parsed.astimezone(ZONE)
+
+
+def add_calendar_months(value: datetime, months: int) -> datetime:
+    month_index = value.year * 12 + value.month - 1 + months
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def choose_run(state: dict, now: datetime) -> tuple[str, bool]:
+    """Return next slot and whether that slot needs a quarterly full refresh."""
+    slot = "B" if state["last_slot"] == "A" else "A"
+
+    if slot == "A":
+        last_full_a = (
+            parse_time(state["last_full_A"])
+            if state["last_full_A"] else None
+        )
+        return "A", last_full_a is None or now >= add_calendar_months(
+            last_full_a, FULL_INTERVAL_MONTHS
+        )
+
+    last_full_a = (
+        parse_time(state["last_full_A"])
+        if state["last_full_A"] else None
+    )
+    last_full_b = (
+        parse_time(state["last_full_B"])
+        if state["last_full_B"] else None
+    )
+
+    # B's full refresh is paired five days after each successful full A.
+    b_full_due = last_full_a + BACKUP_INTERVAL if last_full_a else None
+    full_b_due = (
+        b_full_due is not None
+        and now >= b_full_due
+        and (last_full_b is None or last_full_b < b_full_due)
+    )
+    return "B", full_b_due
+
+
+def initial_state() -> dict:
+    return dict(INITIAL_STATE)
+
+
+def validate_state(state: dict) -> None:
+    expected = {"schema", "last_success", "last_slot", "last_full_A", "last_full_B"}
+    if set(state) != expected or state["schema"] != 1:
+        raise RuntimeError("Backup state file has an unsupported structure.")
+    if state["last_slot"] not in {"A", "B"}:
+        raise RuntimeError("Backup state contains an invalid last_slot.")
+    last_success = parse_time(state["last_success"])
+    for key in ("last_full_A", "last_full_B"):
+        if state[key] is not None and parse_time(state[key]) > last_success:
+            raise RuntimeError(f"Backup state timestamp {key} is later than last_success.")
+
+
+def load_state() -> dict:
+    if not STATE_FILE.is_file():
+        raise RuntimeError(
+            "Backup state is not initialized. Run this script once with --initialize."
+        )
+    with STATE_FILE.open(encoding="utf-8") as handle:
+        state = json.load(handle)
+    validate_state(state)
+    return state
+
+
+def save_state(state: dict) -> None:
+    validate_state(state)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    fd, temp_name = tempfile.mkstemp(prefix="state.", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, STATE_FILE)
+        dir_fd = os.open(STATE_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def configure_logging() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = RotatingFileHandler(
+        LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+    root.handlers.clear()
+    root.addHandler(file_handler)
+    root.addHandler(console_handler)
+
+
+def tree_size(path: Path) -> int:
+    """Return regular-file bytes below a generation, without following symlinks."""
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def check_storage(slot: str | None = None, full: bool = False) -> int:
+    # SSD_MOUNT is the UUID-named mount point; BACKUP_ROOT is a child directory.
+    if not SSD_MOUNT.is_mount():
+        raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+    if not BACKUP_ROOT.is_dir():
+        raise RuntimeError(f"Backup root is missing: {BACKUP_ROOT}")
+    if os.stat(SSD_MOUNT).st_dev != os.stat(BACKUP_ROOT).st_dev:
+        raise RuntimeError("Backup root is not on the configured mounted SSD.")
+    for existing_slot in ("A", "B"):
+        directory = BACKUP_ROOT / f"Backup-{existing_slot}"
+        if not directory.is_dir():
+            raise RuntimeError(f"Expected generation directory is missing: {directory}")
+
+    free = shutil.disk_usage(SSD_MOUNT).free
+    if free < MIN_FREE_BYTES:
+        raise RuntimeError(
+            f"Only {free / 1024**3:.1f} GiB free; below 50 GiB. Backup postponed."
+        )
+    if full and slot in {"A", "B"}:
+        existing = tree_size(BACKUP_ROOT / f"Backup-{slot}")
+        required = existing + MIN_FREE_BYTES
+        if free < required:
+            raise RuntimeError(
+                f"Full Backup-{slot} needs staging space: "
+                f"{existing / 1024**3:.1f} GiB estimated existing size "
+                f"plus 50 GiB reserve; only {free / 1024**3:.1f} GiB free."
+            )
+    if free < WARN_FREE_BYTES:
+        logging.warning(
+            "SSD has %.1f GiB free; below the 100 GiB warning threshold.",
+            free / 1024**3,
+        )
+    else:
+        logging.info("SSD free space: %.1f GiB.", free / 1024**3)
+    return free
+
+
+def verify_backup(device_dir: Path) -> int:
+    """Verify completion metadata, encryption, password and readable file manifest."""
+    required = ("Status.plist", "Info.plist", "Manifest.plist", "Manifest.db")
+    missing = [name for name in required if not (device_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"Backup is missing required files: {', '.join(missing)}")
+
+    with (device_dir / "Manifest.plist").open("rb") as handle:
+        manifest = plistlib.load(handle)
+    if manifest.get("IsEncrypted") is not True:
+        raise RuntimeError("Backup manifest does not declare encryption enabled.")
+
+    # Status.plist's SnapshotState is not treated as proof of completion:
+    # pymobiledevice3 creates/initializes it before the transfer starts.
+    secret_result = subprocess.run(
+        keyring_query(), check=True, text=True, capture_output=True
+    )
+    password = secret_result.stdout.rstrip("\r\n")
+    if not password:
+        raise RuntimeError("GNOME Keyring returned an empty backup password.")
+
+    from pyiosbackup import Backup
+
+    backup = Backup.from_path(device_dir, password)
+    file_count = sum(1 for _ in backup.iter_files())
+    if file_count <= 0:
+        raise RuntimeError("Decrypted backup manifest contains no files.")
+    return file_count
+
+
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Stop the backup process and any children it may have started."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    # The CLI may have exited while a descendant remains in its process group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run_command_with_monitoring(command: list[str]) -> None:
+    """Run backup with a hard timeout and periodic SSD-space observations."""
+    started = time.monotonic()
+    next_space_check = started
+    last_band = None
+    # A separate process group lets timeout/low-space handling stop descendants too.
+    process = subprocess.Popen(command, start_new_session=True)
+    try:
+        while True:
+            elapsed = time.monotonic() - started
+            if elapsed >= BACKUP_TIMEOUT_SECONDS:
+                stop_process_group(process)
+                raise subprocess.TimeoutExpired(command, BACKUP_TIMEOUT_SECONDS)
+
+            try:
+                return_code = process.wait(timeout=min(
+                    PROCESS_POLL_SECONDS,
+                    max(0.01, BACKUP_TIMEOUT_SECONDS - elapsed)
+                ))
+                if return_code:
+                    raise subprocess.CalledProcessError(return_code, command)
+                return
+            except subprocess.TimeoutExpired:
+                if time.monotonic() - started >= BACKUP_TIMEOUT_SECONDS:
+                    stop_process_group(process)
+                    raise subprocess.TimeoutExpired(command, BACKUP_TIMEOUT_SECONDS)
+
+            now_mono = time.monotonic()
+            if now_mono >= next_space_check:
+                if not SSD_MOUNT.is_mount():
+                    stop_process_group(process)
+                    raise RuntimeError("Backup SSD became unmounted during backup.")
+                free = shutil.disk_usage(SSD_MOUNT).free
+                band = "critical" if free < MIN_FREE_BYTES else (
+                    "warning" if free < WARN_FREE_BYTES else "normal"
+                )
+                if band != last_band:
+                    if band == "critical":
+                        logging.error(
+                            "Free space fell below 50 GiB during backup (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                        stop_process_group(process)
+                        raise RuntimeError(
+                            "Backup stopped below the 50 GiB reserve; "
+                            "the other A/B generation remains available."
+                        )
+                    elif band == "warning":
+                        logging.warning(
+                            "Free space fell below 100 GiB during backup (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                    else:
+                        logging.info(
+                            "Free space is back above 100 GiB (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                    last_band = band
+                next_space_check = now_mono + PROCESS_POLL_SECONDS
+
+    except BaseException:
+        stop_process_group(process)
+        raise
+
+def full_transaction_paths(slot: str) -> tuple[Path, Path, Path]:
+    if slot not in {"A", "B"}:
+        raise ValueError(f"Invalid backup slot: {slot!r}")
+    target = BACKUP_ROOT / f"Backup-{slot}"
+    staging = BACKUP_ROOT / f".Backup-{slot}.full-staging"
+    previous = BACKUP_ROOT / f".Backup-{slot}.previous"
+    return target, staging, previous
+
+
+def transaction_journal_path(slot: str) -> Path:
+    if slot not in {"A", "B"}:
+        raise ValueError(f"Invalid backup slot: {slot!r}")
+    return STATE_DIR / f"full-transaction-{slot}.json"
+
+
+def fsync_directory(path: Path) -> None:
+    """Persist directory-entry changes on the filesystem containing path."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_backup_root() -> None:
+    """Persist generation directory renames/deletions on the backup SSD."""
+    fsync_directory(BACKUP_ROOT)
+
+
+def ensure_recovery_store() -> None:
+    """Ensure recovery commands operate on the configured, mounted SSD store."""
+    if not SSD_MOUNT.is_mount():
+        raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+    if not BACKUP_ROOT.is_dir():
+        raise RuntimeError(f"Backup root is missing: {BACKUP_ROOT}")
+    if os.stat(SSD_MOUNT).st_dev != os.stat(BACKUP_ROOT).st_dev:
+        raise RuntimeError(
+            "Backup root is not on the configured mounted SSD; recovery refused."
+        )
+
+
+GENERATION_MARKER = ".iphone-backup-generation.json"
+
+
+def ensure_generation_identity(path: Path) -> dict:
+    """Return a persistent generation UUID, creating and syncing its marker once."""
+    if not path.is_dir():
+        raise RuntimeError(f"Generation directory is missing: {path}")
+    marker = path / GENERATION_MARKER
+    if marker.exists():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            generation_id = data["generation_id"]
+            uuid.UUID(generation_id)
+            # A prior attempt may have published this marker but failed to sync
+            # the containing directory. Retry the durability barrier every time
+            # before allowing a transaction journal to rely on this identity.
+            fsync_directory(path)
+            return {"generation_id": generation_id}
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Generation identity marker is invalid: {marker}; preserve this generation."
+            ) from exc
+
+    generation_id = str(uuid.uuid4())
+    payload = {"schema": 1, "generation_id": generation_id}
+    fd, temp_name = tempfile.mkstemp(prefix=f"{GENERATION_MARKER}.", dir=path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, marker)
+        fsync_directory(path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return {"generation_id": generation_id}
+
+
+def generation_identity(path: Path) -> dict:
+    """Read the persistent identity that survives SSD device renumbering."""
+    return ensure_generation_identity(path)
+
+
+def write_transaction_journal(
+    slot: str,
+    phase: str,
+    *,
+    transaction_id: str | None = None,
+    staged_identity: dict | None = None,
+    previous_identity: dict | None = None,
+    completed_at: str | None = None,
+) -> dict:
+    """Atomically persist transaction identity and phase before relying on them."""
+    allowed = {
+        "prepared", "old_moved", "installing", "manual_recovery_required",
+        "installed_pending_state",
+    }
+    if phase not in allowed:
+        raise ValueError(f"Invalid full transaction phase: {phase!r}")
+    current = read_transaction_journal(slot)
+    if transaction_id is None:
+        transaction_id = (
+            current["transaction_id"] if current else str(uuid.uuid4())
+        )
+    if staged_identity is None:
+        if current:
+            staged_identity = current.get("staged_identity")
+        else:
+            _, staging, _ = full_transaction_paths(slot)
+            staged_identity = generation_identity(staging) if staging.exists() else None
+    if previous_identity is None:
+        if current:
+            previous_identity = current.get("previous_identity")
+        else:
+            target, _, previous = full_transaction_paths(slot)
+            source = previous if previous.exists() else target
+            if phase == "prepared" and target.exists():
+                previous_identity = generation_identity(target)
+            elif source.exists() and (phase == "manual_recovery_required"):
+                previous_identity = generation_identity(source)
+    if completed_at is None and current:
+        completed_at = current.get("completed_at")
+    journal = {
+        "schema": 3,
+        "slot": slot,
+        "phase": phase,
+        "transaction_id": transaction_id,
+        "staged_identity": staged_identity,
+        "previous_identity": previous_identity,
+        "completed_at": completed_at,
+    }
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    path = transaction_journal_path(slot)
+    fd, temp_name = tempfile.mkstemp(prefix=f"{path.name}.", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(journal, handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+        fsync_directory(STATE_DIR)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return journal
+
+
+def read_transaction_journal(slot: str) -> dict | None:
+    path = transaction_journal_path(slot)
+    if not path.exists():
+        return None
+    try:
+        with path.open(encoding="utf-8") as handle:
+            journal = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is unreadable; "
+            "preserve all generation directories for operator inspection."
+        ) from exc
+    if (not isinstance(journal, dict) or journal.get("schema") not in {1, 2, 3}
+            or journal.get("slot") != slot
+            or journal.get("phase") not in {
+                "prepared", "old_moved", "installing",
+                "manual_recovery_required", "installed_pending_state"
+            }):
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is invalid; "
+            "preserve all generation directories for operator inspection."
+        )
+    if journal["schema"] >= 2 and (
+            not isinstance(journal.get("transaction_id"), str)
+            or not journal["transaction_id"]):
+        raise RuntimeError(
+            f"Full Backup-{slot} transaction journal is invalid; "
+            "preserve all generation directories for operator inspection."
+        )
+    if journal["schema"] >= 2:
+        try:
+            uuid.UUID(journal["transaction_id"])
+        except (ValueError, AttributeError) as exc:
+            raise RuntimeError(
+                f"Full Backup-{slot} transaction ID is invalid; preserve all candidates."
+            ) from exc
+    for identity_key in ("staged_identity", "previous_identity"):
+        if journal["schema"] == 1:
+            continue
+        identity = journal.get(identity_key)
+        if journal["schema"] == 2:
+            valid_identity = (
+                identity is None or (
+                    isinstance(identity, dict)
+                    and isinstance(identity.get("device"), int)
+                    and isinstance(identity.get("inode"), int)
+                    and identity["device"] >= 0 and identity["inode"] >= 0
+                )
+            )
+        else:
+            valid_identity = (
+                identity is None or (
+                    isinstance(identity, dict)
+                    and isinstance(identity.get("generation_id"), str)
+                )
+            )
+            if valid_identity and identity is not None:
+                try:
+                    uuid.UUID(identity["generation_id"])
+                except (ValueError, AttributeError):
+                    valid_identity = False
+        if not valid_identity:
+            raise RuntimeError(
+                f"Full Backup-{slot} {identity_key} is invalid; "
+                "preserve all generation directories for operator inspection."
+            )
+    completed_at = journal.get("completed_at")
+    if completed_at is not None:
+        try:
+            parse_time(completed_at)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"Full Backup-{slot} completion timestamp is invalid; preserve all candidates."
+            ) from exc
+    return journal
+
+
+def clear_transaction_journal(slot: str) -> None:
+    path = transaction_journal_path(slot)
+    if path.exists():
+        path.unlink()
+        fsync_directory(STATE_DIR)
+
+
+def rejected_generation_path(slot: str, transaction_id: str) -> Path:
+    return BACKUP_ROOT / f".Backup-{slot}.rejected-{transaction_id}"
+
+
+def show_full_recovery(slot: str) -> None:
+    target, staging, previous = full_transaction_paths(slot)
+    journal = read_transaction_journal(slot)
+    rejected = (
+        rejected_generation_path(slot, journal["transaction_id"])
+        if journal and journal.get("transaction_id") else None
+    )
+    previous_already_restored = False
+    if (target.is_dir() and journal and journal.get("previous_identity")):
+        marker = target / GENERATION_MARKER
+        try:
+            marker_data = json.loads(marker.read_text(encoding="utf-8"))
+            previous_already_restored = (
+                marker_data.get("generation_id")
+                == journal["previous_identity"].get("generation_id")
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            previous_already_restored = False
+    print(json.dumps({
+        "slot": slot,
+        "journal": journal,
+        "recovery_id": journal.get("transaction_id") if journal else None,
+        "target_exists": target.exists(),
+        "staging_exists": staging.exists(),
+        "previous_exists": previous.exists(),
+        "rollback_available": previous.exists() or previous_already_restored,
+        "rejected_exists": bool(rejected and rejected.exists()),
+        "target": str(target),
+        "staging": str(staging),
+        "previous": str(previous),
+        "rejected": str(rejected) if rejected else None,
+    }, indent=2))
+
+
+def record_accepted_full_backup(slot: str, journal: dict) -> None:
+    """Persist operator acceptance in scheduler state before releasing the hold."""
+    if not journal.get("completed_at"):
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            transaction_id=journal["transaction_id"],
+            staged_identity=journal.get("staged_identity"),
+            completed_at=now_local().isoformat(timespec="seconds"),
+        )
+    state = load_state()
+    completed = journal["completed_at"]
+    state["last_success"] = completed
+    state["last_slot"] = slot
+    state[f"last_full_{slot}"] = completed
+    save_state(state)
+
+
+def resolve_full_recovery(
+    slot: str, resolution: str, recovery_id: str | None = None
+) -> None:
+    """Resolve only the exact recovery hold displayed to the operator."""
+    target, staging, previous = full_transaction_paths(slot)
+    journal = read_transaction_journal(slot)
+    if journal is None or journal["phase"] != "manual_recovery_required":
+        raise RuntimeError(f"Backup-{slot} has no manual-recovery hold to resolve.")
+    if journal["schema"] != 3:
+        raise RuntimeError(
+            f"Backup-{slot} has a legacy recovery journal (schema "
+            f"{journal['schema']}). Resolve it using its matching older runner before switching versions; "
+            "RC8 will not reinterpret legacy device/inode identities."
+        )
+    if recovery_id is not None and recovery_id != journal["transaction_id"]:
+        raise RuntimeError(
+            "Recovery ID is stale: the active hold has changed since inspection."
+        )
+    if resolution == "restore_previous":
+        if (not previous.exists() and target.exists()
+                and journal.get("previous_identity") is not None
+                and generation_identity(target) == journal["previous_identity"]):
+            # The previous generation is already back at target. Preserve any
+            # still-staged candidate before acknowledging the completed rollback.
+            rejected = rejected_generation_path(slot, journal["transaction_id"])
+            if staging.exists():
+                if (journal.get("staged_identity") is None
+                        or generation_identity(staging) != journal["staged_identity"]
+                        or rejected.exists()):
+                    raise RuntimeError(
+                        "Rollback candidates are ambiguous; preserving all directories."
+                    )
+                os.replace(staging, rejected)
+            sync_backup_root()
+            clear_transaction_journal(slot)
+            logging.warning(
+                "Confirmed previously completed rollback for Backup-%s; "
+                "candidate preserved at %s.", slot, rejected,
+            )
+            return
+        if not previous.exists():
+            raise RuntimeError(
+                "restore_previous requires an existing previous generation or a "
+                "provably restored target with its staged candidate."
+            )
+        if target.exists():
+            rejected = rejected_generation_path(slot, journal["transaction_id"])
+            if rejected.exists():
+                raise RuntimeError(
+                    f"Rejected-candidate path already exists; preserving all data: {rejected}"
+                )
+            os.replace(target, rejected)
+            sync_backup_root()
+        os.replace(previous, target)
+        sync_backup_root()
+        if staging.exists():
+            shutil.rmtree(staging)
+            sync_backup_root()
+    elif resolution == "accept_staging":
+        if target.exists() or not staging.exists():
+            raise RuntimeError(
+                "accept_staging requires an absent target and an existing staging generation."
+            )
+        verify_backup(staging / UDID)
+        os.replace(staging, target)
+        sync_backup_root()
+        try:
+            verify_backup(target / UDID)
+        except Exception:
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"],
+                staged_identity=journal.get("staged_identity"),
+            )
+            raise
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            transaction_id=journal["transaction_id"],
+            staged_identity=generation_identity(target),
+            completed_at=(
+                journal.get("completed_at")
+                or now_local().isoformat(timespec="seconds")
+            ),
+        )
+        if previous.exists():
+            shutil.rmtree(previous)
+            sync_backup_root()
+        record_accepted_full_backup(slot, journal)
+    elif resolution == "accept_installed":
+        if not target.exists():
+            raise RuntimeError("accept_installed requires an existing target generation.")
+        if (journal.get("staged_identity") is not None
+                and generation_identity(target) != journal["staged_identity"]):
+            raise RuntimeError(
+                "Target is not the staged generation recorded by this hold; "
+                "preserve candidates and choose another resolution."
+            )
+        verify_backup(target / UDID)
+        sync_backup_root()
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            transaction_id=journal["transaction_id"],
+            staged_identity=generation_identity(target),
+            # Acceptance may happen long after the backup completed. Preserve
+            # the original completion timestamp captured by the transaction.
+            completed_at=(
+                journal.get("completed_at")
+                or now_local().isoformat(timespec="seconds")
+            ),
+        )
+        if previous.exists():
+            shutil.rmtree(previous)
+            sync_backup_root()
+        if staging.exists():
+            shutil.rmtree(staging)
+            sync_backup_root()
+        record_accepted_full_backup(slot, journal)
+    else:
+        raise ValueError(f"Unknown recovery resolution: {resolution!r}")
+    clear_transaction_journal(slot)
+    logging.warning("Operator explicitly resolved Backup-%s full recovery using %s.",
+                    slot, resolution)
+
+
+def recover_full_transaction(slot: str) -> int | None:
+    """Reconcile a full swap using the staged generation's durable inode identity."""
+    target, staging, previous = full_transaction_paths(slot)
+    journal = read_transaction_journal(slot)
+    phase = journal["phase"] if journal else None
+
+    if journal is not None and journal["schema"] != 3:
+        raise RuntimeError(
+            f"Backup-{slot} has a legacy recovery journal (schema "
+            f"{journal['schema']}). Quiesce the runner and resolve it using the matching older runner "
+            "before allowing RC8 to manage this slot."
+        )
+
+    if phase == "manual_recovery_required":
+        raise RuntimeError(
+            f"Backup-{slot} is held in manual_recovery_required state. "
+            f"Inspect with --show-full-recovery {slot}; resolve explicitly."
+        )
+
+    if phase == "installed_pending_state":
+        if not target.exists() or not journal.get("staged_identity"):
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"],
+                staged_identity=journal.get("staged_identity"),
+            )
+            raise RuntimeError("Installed generation identity is ambiguous; candidates preserved.")
+        if generation_identity(target) != journal["staged_identity"]:
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"],
+                staged_identity=journal.get("staged_identity"),
+            )
+            raise RuntimeError("Installed generation identity changed; candidates preserved.")
+        try:
+            count = verify_backup(target / UDID)
+        except Exception as exc:
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"],
+                staged_identity=journal.get("staged_identity"),
+                previous_identity=journal.get("previous_identity"),
+                completed_at=journal.get("completed_at"),
+            )
+            raise RuntimeError(
+                f"Installed Backup-{slot} candidate failed verification; "
+                "existing candidates are preserved; rollback is available only if "
+                "the previous generation still exists or is already restored."
+            ) from exc
+        if previous.exists():
+            shutil.rmtree(previous)
+        if staging.exists():
+            shutil.rmtree(staging)
+        # Retry even when an earlier attempt removed paths but failed its fsync.
+        sync_backup_root()
+        return count
+
+    if previous.exists() and not target.exists():
+        if phase == "old_moved":
+            os.replace(previous, target)
+            sync_backup_root()
+            if staging.exists():
+                shutil.rmtree(staging)
+                sync_backup_root()
+            clear_transaction_journal(slot)
+            logging.warning("Restored previous Backup-%s before stage installation.", slot)
+            return None
+        write_transaction_journal(
+            slot, "manual_recovery_required",
+            transaction_id=journal["transaction_id"] if journal else None,
+            staged_identity=journal.get("staged_identity") if journal else None,
+        )
+        raise RuntimeError(
+            f"Backup-{slot} recovery is ambiguous; all candidates preserved "
+            "under manual_recovery_required."
+        )
+
+    if target.exists() and phase in {"prepared", "old_moved"}:
+        if staging.exists():
+            shutil.rmtree(staging)
+            sync_backup_root()
+        clear_transaction_journal(slot)
+        return None
+
+    if phase == "installing":
+        staged_identity = journal.get("staged_identity")
+        target_identity = generation_identity(target) if target.exists() else None
+        stage_identity = generation_identity(staging) if staging.exists() else None
+        if staged_identity and target_identity == staged_identity:
+            try:
+                count = verify_backup(target / UDID)
+            except Exception as exc:
+                write_transaction_journal(
+                    slot, "manual_recovery_required",
+                    transaction_id=journal["transaction_id"],
+                    staged_identity=staged_identity,
+                )
+                raise RuntimeError(
+                    f"Installed Backup-{slot} candidate failed verification; "
+                    "all recovery candidates preserved."
+                ) from exc
+            # Persist the installed rename before advancing the journal.
+            sync_backup_root()
+            completed_at = now_local().isoformat(timespec="seconds")
+            journal = write_transaction_journal(
+                slot, "installed_pending_state",
+                transaction_id=journal["transaction_id"],
+                staged_identity=staged_identity,
+                completed_at=completed_at,
+            )
+            if previous.exists():
+                shutil.rmtree(previous)
+                sync_backup_root()
+            if staging.exists():
+                shutil.rmtree(staging)
+                sync_backup_root()
+            return count
+        if (target.exists() and journal.get("previous_identity") is not None
+                and target_identity == journal["previous_identity"]
+                and stage_identity == staged_identity and not previous.exists()):
+            # The old target was restored after a failed install. It is not a full refresh.
+            shutil.rmtree(staging)
+            sync_backup_root()
+            clear_transaction_journal(slot)
+            logging.warning(
+                "Detected completed rollback for Backup-%s; full refresh will be retried.",
+                slot,
+            )
+            return None
+        write_transaction_journal(
+            slot, "manual_recovery_required",
+            transaction_id=journal["transaction_id"],
+            staged_identity=staged_identity,
+            previous_identity=journal.get("previous_identity"),
+        )
+        raise RuntimeError(
+            f"Backup-{slot} generation identity is ambiguous; candidates preserved."
+        )
+
+    if previous.exists() and target.exists():
+        try:
+            count = verify_backup(target / UDID)
+        except Exception as exc:
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"] if journal else None,
+                staged_identity=journal.get("staged_identity") if journal else None,
+            )
+            logging.critical(
+                "Cannot verify installed Backup-%s candidate; preserving all "
+                "remaining candidates for operator recovery.", slot,
+            )
+            raise RuntimeError(
+                f"Backup-{slot} full-swap recovery is ambiguous; existing candidates "
+            "preserved. A previous-generation rollback is available only if the "
+            "previous generation still exists or is already restored."
+            ) from exc
+        if not journal or not journal.get("staged_identity") or (
+            generation_identity(target) != journal["staged_identity"]
+        ):
+            write_transaction_journal(
+                slot, "manual_recovery_required",
+                transaction_id=journal["transaction_id"] if journal else None,
+                staged_identity=journal.get("staged_identity") if journal else None,
+            )
+            raise RuntimeError(
+                f"Backup-{slot} generation identity is ambiguous; candidates preserved."
+            )
+        # The target may be a recovered rename not yet confirmed durable.
+        sync_backup_root()
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            transaction_id=journal["transaction_id"],
+            staged_identity=journal["staged_identity"],
+            completed_at=now_local().isoformat(timespec="seconds"),
+        )
+        shutil.rmtree(previous)
+        sync_backup_root()
+        if staging.exists():
+            shutil.rmtree(staging)
+            sync_backup_root()
+        logging.info("Recovered completed full Backup-%s swap (%d files).", slot, count)
+        return count
+
+    if staging.exists() and not previous.exists() and phase is None:
+        shutil.rmtree(staging)
+        sync_backup_root()
+    elif phase is not None:
+        write_transaction_journal(
+            slot, "manual_recovery_required",
+            transaction_id=journal["transaction_id"],
+            staged_identity=journal.get("staged_identity"),
+        )
+        raise RuntimeError(
+            f"Backup-{slot} transaction layout is ambiguous; candidates preserved."
+        )
+    return None
+
+
+def run_backup(slot: str, full: bool) -> int:
+    target = BACKUP_ROOT / f"Backup-{slot}"
+    destination = target
+
+    if full:
+        recovered_count = recover_full_transaction(slot)
+        if recovered_count is not None:
+            return recovered_count
+        _, destination, _ = full_transaction_paths(slot)
+        destination.mkdir(parents=True, exist_ok=True)
+
+    command = [str(PMD), "backup2", "backup"]
+    if MOBDEV2_HOST:
+        command.extend(["--mobdev2-host", MOBDEV2_HOST])
+    else:
+        command.append("--mobdev2")
+    command.extend(["--udid", UDID])
+    if full:
+        command.append("--full")
+    command.append(str(destination))
+
+    logging.info("Starting Backup-%s (full=%s).", slot, full)
+    # Enforce the 50 GiB floor for incremental and staged full runs alike.
+    run_command_with_monitoring(command)
+    file_count = verify_backup(destination / UDID)
+
+    if full:
+        _, staging, previous = full_transaction_paths(slot)
+        # UUID markers survive remounts where Linux st_dev values can change.
+        staged_identity = ensure_generation_identity(staging)
+        previous_identity = ensure_generation_identity(target)
+        write_transaction_journal(
+            slot, "prepared",
+            staged_identity=staged_identity,
+            previous_identity=previous_identity,
+        )
+        os.replace(target, previous)
+        sync_backup_root()
+        write_transaction_journal(slot, "old_moved")
+        write_transaction_journal(slot, "installing")
+        try:
+            os.replace(staging, target)
+            sync_backup_root()
+        except Exception as swap_error:
+            try:
+                os.replace(previous, target)
+                sync_backup_root()
+            except Exception as rollback_error:
+                try:
+                    write_transaction_journal(slot, "manual_recovery_required")
+                except Exception:
+                    logging.exception("Could not update manual-recovery journal; "
+                                      "durable installing marker remains.")
+                logging.critical(
+                    "Full Backup-%s install and rollback failed. Preserving %s and %s.",
+                    slot, previous, staging,
+                )
+                raise RuntimeError(
+                    f"Backup-{slot} install and rollback failed; manual recovery required."
+                ) from rollback_error
+            # Keep installing + both generation identities until recovery can
+            # positively identify this as a completed rollback on the next run.
+            raise swap_error
+        verify_backup(target / UDID)
+        completed_at = now_local().isoformat(timespec="seconds")
+        journal = write_transaction_journal(
+            slot, "installed_pending_state",
+            staged_identity=staged_identity,
+            previous_identity=previous_identity,
+            completed_at=completed_at,
+        )
+        if previous.exists():
+            shutil.rmtree(previous)
+            sync_backup_root()
+
+    logging.info(
+        "Offline encrypted verification passed: %d files in manifest.", file_count
+    )
+    return file_count
+
+
+def ensure_no_legacy_transactions() -> None:
+    """Enforce the documented quiesce-and-drain boundary before any RC8 run."""
+    for slot in ("A", "B"):
+        journal = read_transaction_journal(slot)
+        if journal is not None and journal["schema"] != 3:
+            raise RuntimeError(
+                f"Legacy Backup-{slot} full-transaction journal schema "
+                f"{journal['schema']} detected. No backup has been started. "
+                "Stop RC8 and resolve the pending transaction using the matching "
+                "older release (RC5 for schema 1; RC6 for schema 2), then retry."
+            )
+
+
+def reconcile_recorded_transactions(state: dict) -> None:
+    """Clear pending journals only when scheduler state already records that exact transaction."""
+    for slot in ("A", "B"):
+        journal = read_transaction_journal(slot)
+        if (journal and journal["schema"] == 3
+                and journal["phase"] == "installed_pending_state"
+                and journal.get("completed_at")
+                and state.get(f"last_full_{slot}") == journal["completed_at"]):
+            # Scheduler state is already durable; clearing this local journal
+            # requires no further access to the SSD.
+            clear_transaction_journal(slot)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the next due A/B iPhone backup.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="check schedule and prerequisites without starting a backup",
+    )
+    parser.add_argument(
+        "--initialize",
+        action="store_true",
+        help="create the one-time state file from the reviewed existing-backup baseline",
+    )
+    parser.add_argument("--show-full-recovery", choices=("A", "B"))
+    parser.add_argument("--resolve-full-recovery", choices=("A", "B"))
+    parser.add_argument(
+        "--resolution",
+        choices=("restore_previous", "accept_staging", "accept_installed"),
+    )
+    parser.add_argument(
+        "--recovery-id",
+        help="transaction ID displayed by --show-full-recovery; required for resolution",
+    )
+    args = parser.parse_args(argv)
+    if args.resolution and not args.resolve_full_recovery:
+        parser.error("--resolution requires --resolve-full-recovery")
+    if args.resolve_full_recovery and not args.resolution:
+        parser.error("--resolve-full-recovery requires --resolution")
+    if args.resolve_full_recovery and not args.recovery_id:
+        parser.error("--resolve-full-recovery requires --recovery-id from the inspection output")
+    if args.recovery_id and not args.resolve_full_recovery:
+        parser.error("--recovery-id requires --resolve-full-recovery")
+
+    os.umask(0o077)
+    configure_logging()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    with LOCK_FILE.open("a", encoding="utf-8") as lock_handle:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logging.info("Another backup process holds the lock; skipping this tick.")
+            return 75 if (args.show_full_recovery or args.resolve_full_recovery) else 0
+
+        if args.show_full_recovery:
+            ensure_recovery_store()
+            show_full_recovery(args.show_full_recovery)
+            return 0
+        if args.resolve_full_recovery:
+            ensure_recovery_store()
+            resolve_full_recovery(
+                args.resolve_full_recovery, args.resolution, args.recovery_id
+            )
+            return 0
+
+        if args.initialize:
+            if STATE_FILE.exists():
+                raise RuntimeError(
+                    f"Backup state already exists; refusing to overwrite it: {STATE_FILE}"
+                )
+            if not SSD_MOUNT.is_mount():
+                raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+            check_storage()
+            baseline_count = verify_backup(BACKUP_ROOT / "Backup-B" / UDID)
+            save_state(initial_state())
+            logging.info(
+                "Backup state initialized from the configured baseline "
+                "after verifying Backup-B (%d manifest files).",
+                baseline_count,
+            )
+            return 0
+
+        state = load_state()
+        # A legacy journal on either slot blocks all RC7 backup activity until
+        # the matching older release has drained it; this also applies to dry runs.
+        ensure_no_legacy_transactions()
+        if not args.dry_run:
+            reconcile_recorded_transactions(state)
+        now = now_local()
+        due_at = parse_time(state["last_success"]) + BACKUP_INTERVAL
+        if now < due_at:
+            logging.info("No backup due yet; next run is due at %s.", due_at.isoformat())
+            return 0
+
+        slot, full = choose_run(state, now)
+        if not SSD_MOUNT.is_mount():
+            raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+
+        # Any pending transaction must be reconciled only against the intended SSD.
+        if full:
+            _, staging_path, previous_path = full_transaction_paths(slot)
+            if (transaction_journal_path(slot).exists()
+                    or staging_path.exists() or previous_path.exists()):
+                ensure_recovery_store()
+
+        # A dry run is read-only, including when a previous full swap needs recovery.
+        if args.dry_run and full:
+            _, staging_path, previous_path = full_transaction_paths(slot)
+            journal_path = transaction_journal_path(slot)
+            if (journal_path.exists() or staging_path.exists()
+                    or previous_path.exists()):
+                logging.info(
+                    "Dry run: Backup-%s has a pending full-swap recovery.",
+                    slot,
+                )
+                return 0
+
+        # Recover an interrupted full-generation swap before checking that both
+        # visible A/B directories exist.
+        recovered_count = recover_full_transaction(slot) if full else None
+        check_storage(slot=slot, full=full and recovered_count is None)
+        if not PMD.is_file() and recovered_count is None:
+            raise RuntimeError(f"pymobiledevice3 executable is missing: {PMD}")
+
+        logging.info("Selected Backup-%s; full refresh=%s.", slot, full)
+        if args.dry_run:
+            logging.info("Dry run passed; no backup started.")
+            return 0
+
+        # A recovered, already-verified swap counts as the completed backup.
+        # Otherwise run the backup now. State advances only after verification.
+        if recovered_count is None:
+            run_backup(slot, full)
+        else:
+            logging.info(
+                "Recovered Backup-%s already verified (%d manifest files).",
+                slot, recovered_count,
+            )
+        pending_journal = read_transaction_journal(slot) if full else None
+        completed = (
+            pending_journal.get("completed_at")
+            if pending_journal and pending_journal.get("phase") == "installed_pending_state"
+            else now_local().isoformat(timespec="seconds")
+        )
+        state["last_success"] = completed
+        state["last_slot"] = slot
+        if full:
+            state[f"last_full_{slot}"] = completed
+        save_state(state)
+        if pending_journal and pending_journal.get("phase") == "installed_pending_state":
+            clear_transaction_journal(slot)
+        logging.info(
+            "Backup-%s completed and verified. Five-day interval starts now.",
+            slot,
+        )
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.TimeoutExpired:
+        logging.exception("Backup exceeded the eight-hour timeout.")
+        raise SystemExit(1)
+    except subprocess.CalledProcessError as error:
+        logging.error("Backup command failed with exit status %s.", error.returncode)
+        raise SystemExit(error.returncode or 1)
+    except Exception as error:
+        logging.exception("Backup run failed: %s", error)
+        raise SystemExit(1)
+
+===== END FILE: iphone-backup.py =====
+
+===== BEGIN FILE: test_iphone_backup.py =====
+# SPDX-License-Identifier: GPL-3.0-or-later
+import importlib.util
+import json
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+from zoneinfo import ZoneInfo
+
+SCRIPT = Path(__file__).with_name("iphone-backup.py")
+spec = importlib.util.spec_from_file_location("iphone_backup", SCRIPT)
+app = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(app)
+ZONE = ZoneInfo("Europe/Brussels")
+
+
+def dt(value):
+    return datetime.fromisoformat(value).astimezone(ZONE)
+
+
+class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {
+            "schema": 1,
+            "last_success": "2026-12-10T21:20:00+01:00",
+            "last_slot": "B",
+            "last_full_A": None,
+            "last_full_B": "2026-12-10T21:20:00+01:00",
+        }
+
+    def test_first_a_replacement_is_full(self):
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-15T21:21:00+01:00")), ("A", True))
+
+    def test_b_full_five_days_after_a(self):
+        self.state.update(last_slot="A", last_full_A="2026-12-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-20T22:01:00+01:00")), ("B", True))
+
+    def test_regular_a_is_incremental(self):
+        self.state.update(last_slot="B", last_full_A="2026-12-15T22:00:00+01:00",
+                          last_full_B="2026-12-20T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-25T22:01:00+01:00")), ("A", False))
+
+    def test_quarterly_a_refresh(self):
+        self.state.update(last_slot="B", last_full_A="2026-12-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-15T22:01:00+01:00")), ("A", True))
+
+    def test_quarterly_b_five_days_after_a(self):
+        self.state.update(last_slot="A", last_full_A="2027-03-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-20T22:01:00+01:00")), ("B", True))
+
+    def test_b_not_full_before_five_day_stagger(self):
+        self.state.update(last_slot="A", last_full_A="2027-03-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-19T22:00:00+01:00")), ("B", False))
+
+    def test_calendar_month_end_clamps(self):
+        jan31 = dt("2027-01-31T12:00:00+01:00")
+        self.assertEqual(app.add_calendar_months(jan31, 1).date().isoformat(), "2027-02-28")
+
+    def test_leap_year_month_end(self):
+        nov30 = dt("2027-11-30T12:00:00+01:00")
+        self.assertEqual(app.add_calendar_months(nov30, 3).date().isoformat(), "2028-02-29")
+
+
+class StateTests(unittest.TestCase):
+    def test_state_roundtrip_atomic(self):
+        with tempfile.TemporaryDirectory() as td:
+            app.STATE_DIR = Path(td)
+            app.STATE_FILE = Path(td) / "state.json"
+            state = app.initial_state()
+            app.save_state(state)
+            self.assertEqual(json.loads(app.STATE_FILE.read_text()), state)
+            self.assertEqual(app.STATE_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_state_rejected(self):
+        with self.assertRaises(RuntimeError):
+            app.validate_state({"schema": 1, "last_slot": "C"})
+
+    def test_naive_timestamp_rejected(self):
+        with self.assertRaises(ValueError):
+            app.parse_time("2026-12-10T21:20:00")
+
+    def test_full_backup_timestamp_cannot_be_later_than_last_success(self):
+        state = app.initial_state()
+        state["last_full_A"] = "2026-12-11T00:00:00+00:00"
+        state["last_success"] = "2026-12-10T21:20:00+00:00"
+        with self.assertRaisesRegex(RuntimeError, "later than last_success"):
+            app.validate_state(state)
+
+
+class InitializeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.configure_logging = lambda: None
+
+    @patch.object(app, "verify_backup", return_value=15794)
+    @patch.object(app, "check_storage", return_value=500 * 1024**3)
+    def test_initialize_checks_mounted_disk_and_verified_b_before_state(self, storage_mock, verify_mock):
+        with patch.object(Path, "is_mount", return_value=True):
+            self.assertEqual(app.main(["--initialize"]), 0)
+        storage_mock.assert_called_once_with()
+        verify_mock.assert_called_once_with(app.BACKUP_ROOT / "Backup-B" / app.UDID)
+        self.assertEqual(json.loads(app.STATE_FILE.read_text()), app.initial_state())
+
+    @patch.object(app, "check_storage")
+    @patch.object(app, "verify_backup")
+    def test_initialize_refuses_unmounted_disk(self, verify_mock, storage_mock):
+        with patch.object(Path, "is_mount", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                app.main(["--initialize"])
+        storage_mock.assert_not_called()
+        verify_mock.assert_not_called()
+        self.assertFalse(app.STATE_FILE.exists())
+
+    @patch.object(app, "verify_backup")
+    def test_initialize_refuses_to_overwrite_existing_state(self, verify_mock):
+        app.save_state(app.initial_state())
+        with self.assertRaisesRegex(RuntimeError, "already exists"):
+            app.main(["--initialize"])
+        verify_mock.assert_not_called()
+
+
+class VerificationTests(unittest.TestCase):
+    def _make_backup(self, root):
+        root.mkdir(exist_ok=True)
+        (root / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+        (root / "Info.plist").write_bytes(plistlib.dumps({"Device Name": "Test iPhone"}))
+        (root / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))
+        (root / "Manifest.db").write_bytes(b"fake manifest db")
+
+    @patch("subprocess.run")
+    def test_valid_encrypted_backup(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "device"
+            self._make_backup(folder)
+            run_mock.return_value = MagicMock(stdout="test-secret\n")
+            fake_backup = MagicMock()
+            fake_backup.iter_files.return_value = iter([1, 2, 3])
+            with patch.dict("sys.modules", {"pyiosbackup": MagicMock(Backup=MagicMock(from_path=MagicMock(return_value=fake_backup)))}):
+                self.assertEqual(app.verify_backup(folder), 3)
+
+    def test_missing_manifest_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+            with self.assertRaises(RuntimeError):
+                app.verify_backup(folder)
+
+    @patch("subprocess.run")
+    def test_unencrypted_backup_rejected(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._make_backup(folder)
+            (folder / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": False}))
+            with self.assertRaises(RuntimeError):
+                app.verify_backup(folder)
+            run_mock.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_empty_manifest_file_list_rejected(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._make_backup(folder)
+            run_mock.return_value = MagicMock(stdout="test-secret\n")
+            fake_backup = MagicMock()
+            fake_backup.iter_files.return_value = iter([])
+            with patch.dict("sys.modules", {"pyiosbackup": MagicMock(Backup=MagicMock(from_path=MagicMock(return_value=fake_backup)))}):
+                with self.assertRaises(RuntimeError):
+                    app.verify_backup(folder)
+
+
+class CommandTests(unittest.TestCase):
+    def test_keyring_query_uses_current_configuration(self):
+        with patch.object(app, "SECRET_TOOL", Path("/custom/secret-tool")), \
+             patch.object(app, "KEYRING_SERVICE", "review-service"), \
+             patch.object(app, "UDID", "test-device-id"):
+            self.assertEqual(
+                app.keyring_query(),
+                ["/custom/secret-tool", "lookup", "service",
+                 "review-service", "device", "test-device-id"],
+            )
+
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_incremental_command_has_no_full_or_password(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            untouched_a = Path(td) / "Backup-A"
+            untouched_a.mkdir()
+            (untouched_a / "fallback-marker").write_text("keep")
+            (Path(td) / "Backup-B").mkdir()
+            app.run_backup("B", False)
+            command = run_mock.call_args.args[0]
+            self.assertTrue((untouched_a / "fallback-marker").exists())
+            self.assertIn("--mobdev2", command)
+            self.assertIn("--udid", command)
+            self.assertNotIn("--full", command)
+            self.assertNotIn("--password", command)
+            self.assertEqual(verify_mock.call_args.args[0], Path(td) / "Backup-B" / app.UDID)
+
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_incremental_command_uses_configured_mobdev2_host(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            (Path(td) / "Backup-A").mkdir()
+            (Path(td) / "Backup-B").mkdir()
+            with patch.object(app, "MOBDEV2_HOST", "192.0.2.20"):
+                app.run_backup("B", False)
+            command = run_mock.call_args.args[0]
+            self.assertIn("--mobdev2-host", command)
+            self.assertIn("192.0.2.20", command)
+            self.assertNotIn("--mobdev2", command)
+
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_full_command_stages_and_replaces_old_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(app, "STATE_DIR", Path(td) / "state"):
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old-usb-backup-marker").write_text("old")
+            other = Path(td) / "Backup-B"
+            other.mkdir()
+            (other / "fallback-marker").write_text("preserve")
+
+            def fake_backup(command):
+                staged_device = Path(command[-1]) / app.UDID
+                staged_device.mkdir(parents=True)
+                (staged_device / "new-full-marker").write_text("new")
+
+            run_mock.side_effect = fake_backup
+            app.run_backup("A", True)
+            command = run_mock.call_args.args[0]
+            self.assertIn("--full", command)
+            self.assertFalse((target / "old-usb-backup-marker").exists())
+            self.assertFalse((Path(td) / ".Backup-A.full-staging").exists())
+            self.assertFalse((Path(td) / ".Backup-A.previous").exists())
+            self.assertTrue((other / "fallback-marker").exists())
+            self.assertTrue((target / app.UDID / "new-full-marker").exists())
+            self.assertEqual(verify_mock.call_args_list[0].args[0],
+                             Path(td) / ".Backup-A.full-staging" / app.UDID)
+
+
+class MainFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOG_FILE = app.STATE_DIR / "backup.log"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.configure_logging = lambda: None
+        mount_patcher = patch.object(Path, "is_mount", return_value=True)
+        mount_patcher.start()
+        self.addCleanup(mount_patcher.stop)
+        app.PMD = base / "fake-pmd"
+        app.PMD.write_text("#!/bin/sh\nexit 0\n")
+        app.PMD.chmod(0o755)
+        self.state = app.initial_state()
+        self.state["last_success"] = "2026-12-10T21:20:00+01:00"
+        app.save_state(self.state)
+        self.now = dt("2026-12-15T22:00:00+01:00")
+
+    @patch.object(app, "now_local")
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", return_value=10)
+    def test_success_advances_to_a_and_sets_full_date(self, backup_mock, storage_mock, now_mock):
+        now_mock.side_effect = [self.now, dt("2026-12-15T22:05:00+01:00")]
+        self.assertEqual(app.main([]), 0)
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "A")
+        self.assertEqual(state["last_full_A"], "2026-12-15T22:05:00+01:00")
+        backup_mock.assert_called_once_with("A", True)
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", side_effect=subprocess.CalledProcessError(1, ["fake"]))
+    def test_failure_does_not_advance_state(self, backup_mock, storage_mock, now_mock):
+        with self.assertRaises(subprocess.CalledProcessError):
+            app.main([])
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "B")
+        self.assertIsNone(state["last_full_A"])
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-14T21:20:00+01:00"))
+    @patch.object(app, "check_storage")
+    def test_not_due_does_not_check_disk_or_run_backup(self, storage_mock, now_mock):
+        self.assertEqual(app.main([]), 0)
+        storage_mock.assert_not_called()
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", side_effect=RuntimeError("below 50 GiB"))
+    @patch.object(app, "run_backup")
+    def test_low_disk_postpones_without_state_change(self, backup_mock, storage_mock, now_mock):
+        with self.assertRaises(RuntimeError):
+            app.main([])
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "B")
+        backup_mock.assert_not_called()
+
+
+    @patch.object(app, "now_local")
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", side_effect=[subprocess.CalledProcessError(1, ["fake"]), 20])
+    def test_retry_after_failure_retries_same_slot(self, backup_mock, storage_mock, now_mock):
+        now_mock.side_effect = [
+            dt("2026-12-15T22:00:00+01:00"),
+            dt("2026-12-15T22:10:00+01:00"),
+            dt("2026-12-15T22:11:00+01:00"),
+        ]
+        with self.assertRaises(subprocess.CalledProcessError):
+            app.main([])
+        self.assertEqual(app.main([]), 0)
+        self.assertEqual(backup_mock.call_args_list[0].args, ("A", True))
+        self.assertEqual(backup_mock.call_args_list[1].args, ("A", True))
+
+    @patch.object(app, "now_local", side_effect=[
+        dt("2026-12-15T22:00:00+01:00"), dt("2026-12-15T22:05:00+01:00")
+    ])
+    @patch.object(app, "check_storage", return_value=80 * 1024**3)
+    @patch.object(app, "run_backup", return_value=100)
+    def test_warning_band_allows_real_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main([]), 0)
+        backup_mock.assert_called_once_with("A", True)
+
+    @patch.object(app, "run_backup")
+    def test_legacy_journal_on_either_slot_blocks_all_rc7_backup_activity(self, backup_mock):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        app.transaction_journal_path("B").write_text(json.dumps({
+            "schema": 2, "slot": "B", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main([])
+        with self.assertRaisesRegex(RuntimeError, "No backup has been started"):
+            app.main(["--dry-run"])
+        backup_mock.assert_not_called()
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup")
+    def test_dry_run_never_starts_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main(["--dry-run"]), 0)
+        backup_mock.assert_not_called()
+
+
+    def test_dry_run_does_not_consume_journal_only_completion_marker(self):
+        app.SSD_MOUNT = Path(self.temp.name)
+        app.BACKUP_ROOT = app.SSD_MOUNT / "backup-root"
+        app.BACKUP_ROOT.mkdir()
+        (app.BACKUP_ROOT / "Backup-A").mkdir()
+        (app.BACKUP_ROOT / "Backup-B").mkdir()
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=app.generation_identity(app.BACKUP_ROOT / "Backup-A"),
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        before_state = app.STATE_FILE.read_text()
+        with patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00")):
+            self.assertEqual(app.main(["--dry-run"]), 0)
+        self.assertEqual(app.read_transaction_journal("A"), journal)
+        self.assertEqual(app.STATE_FILE.read_text(), before_state)
+
+
+
+class FullRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        app.BACKUP_ROOT = Path(self.temp.name)
+        app.STATE_DIR = Path(self.temp.name) / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        self.target, self.staging, self.previous = app.full_transaction_paths("A")
+
+    def test_recovery_inspection_does_not_promise_missing_rollback(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+        )
+        with patch("builtins.print") as print_mock:
+            app.show_full_recovery("A")
+        report = json.loads(print_mock.call_args.args[0])
+        self.assertFalse(report["previous_exists"])
+        self.assertFalse(report["rollback_available"])
+
+    def test_interrupted_before_stage_install_restores_old_generation(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "partial").write_text("partial")
+        app.write_transaction_journal("A", "old_moved")
+        result = app.recover_full_transaction("A")
+        self.assertIsNone(result)
+        self.assertTrue((self.target / "old").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.previous.exists())
+
+    @patch.object(app, "verify_backup", return_value=17)
+    def test_interrupted_after_stage_install_finishes_commit(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        app.write_transaction_journal(
+            "A", "installing", staged_identity=app.generation_identity(self.target)
+        )
+        result = app.recover_full_transaction("A")
+        self.assertEqual(result, 17)
+        self.assertFalse(self.previous.exists())
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "installed_pending_state")
+        verify_mock.assert_called_once()
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
+    def test_verification_error_preserves_both_generations_for_manual_recovery(self, verify_mock):
+        self.target.mkdir()
+        (self.target / "partial-new").write_text("new")
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        with self.assertRaisesRegex(RuntimeError, "candidates preserved"):
+            app.recover_full_transaction("A")
+        self.assertTrue((self.target / "partial-new").exists())
+        self.assertTrue((self.previous / "old").exists())
+
+
+    def test_double_failure_sets_manual_hold_and_retry_preserves_every_candidate(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3):
+            real_replace = app.os.replace
+            def fail_install_and_rollback(src, dst):
+                if (Path(src), Path(dst)) in {
+                    (staging, target), (previous, target)
+                }:
+                    raise OSError("simulated rename failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
+                    app.run_backup("A", True)
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        with self.assertRaisesRegex(RuntimeError, "manual_recovery_required"):
+            app.recover_full_transaction("A")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        self.assertFalse(target.exists())
+
+    def test_failed_manual_journal_update_leaves_installing_marker_for_safe_retry(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        original_writer = app.write_transaction_journal
+        def fail_manual_write(slot, phase, **kwargs):
+            if phase == "manual_recovery_required":
+                raise OSError("simulated journal update interruption")
+            return original_writer(slot, phase, **kwargs)
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3), \
+             patch.object(app, "write_transaction_journal", side_effect=fail_manual_write):
+            real_replace = app.os.replace
+            def fail_install_and_rollback(src, dst):
+                if (Path(src), Path(dst)) in {
+                    (staging, target), (previous, target)
+                }:
+                    raise OSError("simulated rename failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
+                    app.run_backup("A", True)
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+            app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((previous / "old").exists())
+        self.assertTrue((staging / app.UDID / "new").exists())
+        self.assertFalse(target.exists())
+
+    def test_installing_journal_with_absent_target_becomes_manual_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "new").write_text("new")
+        app.write_transaction_journal("A", "installing")
+        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+            app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"],
+                         "manual_recovery_required")
+        self.assertTrue((self.previous / "old").exists())
+        self.assertTrue((self.staging / "new").exists())
+
+    def test_interrupted_journal_replace_preserves_previous_valid_record(self):
+        app.write_transaction_journal("A", "prepared")
+        real_replace = app.os.replace
+        def fail_journal_replace(src, dst):
+            if Path(dst) == app.transaction_journal_path("A"):
+                raise OSError("simulated journal replace interruption")
+            return real_replace(src, dst)
+        with patch.object(app.os, "replace", side_effect=fail_journal_replace):
+            with self.assertRaisesRegex(OSError, "journal replace interruption"):
+                app.write_transaction_journal("A", "installing")
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "prepared")
+
+    def test_explicit_restore_previous_resolution_clears_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "new").write_text("new")
+        app.write_transaction_journal("A", "manual_recovery_required")
+        journal = app.read_transaction_journal("A")
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
+        self.assertTrue((self.target / "old").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=4)
+    def test_explicit_accept_staging_resolution_verifies_and_installs(self, verify_mock):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        app.write_transaction_journal("A", "manual_recovery_required")
+        app.save_state(app.initial_state())
+        journal = app.read_transaction_journal("A")
+        app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        self.assertTrue((self.target / app.UDID).is_dir())
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+        self.assertEqual(verify_mock.call_count, 2)
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_swap_failure_restores_previous_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_stage_install(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_stage_install):
+                with self.assertRaisesRegex(OSError, "simulated stage install failure"):
+                    app.run_backup("A", True)
+            self.assertTrue((target / "old").exists())
+            self.assertTrue(staging.exists())
+            self.assertFalse(previous.exists())
+            self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+            self.assertIsNone(app.recover_full_transaction("A"))
+            self.assertTrue((target / "old").exists())
+            self.assertFalse(staging.exists())
+            self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_failed_swap_and_failed_rollback_preserve_previous_directory(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_install_and_rollback(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                if Path(src) == previous and Path(dst) == target:
+                    raise OSError("simulated rollback failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
+                    app.run_backup("A", True)
+            self.assertFalse(target.exists())
+            self.assertTrue((previous / "old").exists())
+            self.assertTrue(staging.exists())
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("bad staged manifest"))
+    @patch.object(app, "run_command_with_monitoring")
+    def test_failed_staged_full_preserves_old_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            marker = target / "old-usb-generation"
+            marker.write_text("old remains safe")
+
+            def create_incomplete_stage(command):
+                staged = Path(command[-1]) / app.UDID
+                staged.mkdir(parents=True)
+                (staged / "partial").write_text("partial")
+
+            run_mock.side_effect = create_incomplete_stage
+            with self.assertRaisesRegex(RuntimeError, "bad staged manifest"):
+                app.run_backup("A", True)
+            self.assertTrue(marker.exists())
+            self.assertTrue((Path(td) / ".Backup-A.full-staging").exists())
+            self.assertFalse((Path(td) / ".Backup-A.previous").exists())
+            # Next retry discards only the failed stage and keeps the old generation.
+            self.assertIsNone(app.recover_full_transaction("A"))
+            self.assertTrue(marker.exists())
+            self.assertFalse((Path(td) / ".Backup-A.full-staging").exists())
+
+
+    def test_rollback_identity_is_not_credited_as_full_completion(self):
+        target, staging, previous = self.target, self.staging, self.previous
+        target.mkdir()
+        (target / "old").write_text("old")
+        def create_stage(command):
+            device = staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        with patch.object(app, "run_command_with_monitoring", side_effect=create_stage), \
+             patch.object(app, "verify_backup", return_value=3):
+            real_replace = app.os.replace
+            def fail_install_then_allow_rollback(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage installation failure")
+                return real_replace(src, dst)
+            with patch.object(app.os, "replace", side_effect=fail_install_then_allow_rollback):
+                with self.assertRaisesRegex(OSError, "stage installation failure"):
+                    app.run_backup("A", True)
+        journal = app.read_transaction_journal("A")
+        self.assertEqual(journal["phase"], "installing")
+        self.assertTrue((target / "old").exists())
+        self.assertTrue(staging.exists())
+        self.assertFalse(previous.exists())
+        self.assertIsNone(app.recover_full_transaction("A"))
+        self.assertTrue((target / "old").exists())
+        self.assertFalse(staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+
+    def test_restore_previous_accepts_proven_rollback_and_preserves_stage(self):
+        self.target.mkdir()
+        (self.target / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "candidate").write_text("candidate")
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        # Simulate rollback already restoring target before the hold was recorded.
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            transaction_id=journal["transaction_id"],
+            staged_identity=app.generation_identity(self.staging),
+        )
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
+        rejected = app.rejected_generation_path("A", journal["transaction_id"])
+        self.assertTrue((self.target / "old").exists())
+        self.assertTrue((rejected / "candidate").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    def test_recorded_completion_reconciles_journal_without_rewinding_state(self):
+        state = app.initial_state()
+        state["last_success"] = "2026-12-20T22:00:00+01:00"
+        state["last_slot"] = "B"
+        state["last_full_A"] = "2026-12-15T22:00:00+01:00"
+        app.save_state(state)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity={"generation_id": "11111111-2222-4333-8444-555555555555"},
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with patch.object(app, "ensure_recovery_store"):
+            app.reconcile_recorded_transactions(state)
+        self.assertIsNone(app.read_transaction_journal("A"))
+        self.assertEqual(app.load_state()["last_success"], "2026-12-20T22:00:00+01:00")
+
+
+    def test_stale_recovery_id_cannot_resolve_replacement_hold(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "candidate").write_text("candidate")
+        first = app.write_transaction_journal("A", "manual_recovery_required")
+        old_id = first["transaction_id"]
+        app.write_transaction_journal(
+            "A", "manual_recovery_required", transaction_id="11111111-2222-4333-8444-555555555555"
+        )
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            app.resolve_full_recovery("A", "restore_previous", old_id)
+        self.assertTrue((self.previous / "old").exists())
+        self.assertFalse(self.target.exists())
+
+    @patch.object(app, "verify_backup", side_effect=[4, RuntimeError("invalid after rename")])
+    def test_failed_accept_staging_can_restore_previous_and_preserve_invalid_target(self, verify_mock):
+        self.previous.mkdir()
+        (self.previous / "known-good").write_text("good")
+        self.staging.mkdir()
+        (self.staging / app.UDID).mkdir()
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        with self.assertRaisesRegex(RuntimeError, "invalid after rename"):
+            app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+        app.resolve_full_recovery("A", "restore_previous", journal["transaction_id"])
+        rejected = app.rejected_generation_path("A", journal["transaction_id"])
+        self.assertTrue((self.target / "known-good").exists())
+        self.assertTrue((rejected / app.UDID).exists())
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=8)
+    def test_accept_installed_records_full_completion_in_scheduler(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "fallback").write_text("old")
+        app.save_state(app.initial_state())
+        completed_at = "2026-12-15T22:00:00+01:00"
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required", completed_at=completed_at
+        )
+        with patch.object(app, "now_local", return_value=dt("2026-12-18T09:00:00+01:00")):
+            app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
+        state = app.load_state()
+        self.assertEqual(state["last_slot"], "A")
+        self.assertEqual(state["last_full_A"], completed_at)
+        self.assertEqual(state["last_success"], completed_at)
+        self.assertFalse(self.previous.exists())
+        self.assertIsNone(app.read_transaction_journal("A"))
+
+    @patch.object(app, "verify_backup", return_value=5)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_generation_directory_is_synced_after_swap_renames(self, run_mock, verify_mock):
+        self.target.mkdir()
+        (self.target / "old").write_text("old")
+        def create_stage(command):
+            device = self.staging / app.UDID
+            device.mkdir(parents=True)
+            (device / "new").write_text("new")
+        run_mock.side_effect = create_stage
+        with patch.object(app, "sync_backup_root", wraps=app.sync_backup_root) as sync_mock:
+            app.run_backup("A", True)
+        self.assertGreaterEqual(sync_mock.call_count, 3)
+        self.assertTrue((self.target / app.UDID / "new").exists())
+
+
+
+
+    def test_existing_generation_marker_retries_directory_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            with patch.object(app, "fsync_directory", side_effect=OSError("sync failed")) as sync_mock:
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    app.ensure_generation_identity(generation)
+                sync_mock.assert_called_once_with(generation)
+            with patch.object(app, "fsync_directory") as retry_sync:
+                second = app.ensure_generation_identity(generation)
+                retry_sync.assert_called_once_with(generation)
+            self.assertEqual(second, first)
+
+    def test_generation_identity_survives_device_number_change(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            generation = Path(td) / "Backup-A"
+            generation.mkdir()
+            first = app.ensure_generation_identity(generation)
+            original_stat = Path.stat
+
+            def renumbered_stat(path, *args, **kwargs):
+                info = original_stat(path, *args, **kwargs)
+                if path == generation:
+                    return SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_dev=info.st_dev + 100,
+                        st_ino=info.st_ino + 200,
+                    )
+                return info
+
+            with patch.object(Path, "stat", new=renumbered_stat):
+                self.assertEqual(app.generation_identity(generation), first)
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("manifest unreadable"))
+    def test_installed_pending_verification_failure_creates_manual_hold(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with self.assertRaisesRegex(RuntimeError, "failed verification"):
+            app.recover_full_transaction("A")
+        held = app.read_transaction_journal("A")
+        self.assertEqual(held["phase"], "manual_recovery_required")
+        self.assertEqual(held["staged_identity"], staged_id)
+        self.assertEqual(held["previous_identity"], previous_id)
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
+    def test_recovered_install_sync_precedes_installed_pending_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        staged_id = app.generation_identity(self.target)
+        previous_id = app.generation_identity(self.previous)
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=staged_id,
+            previous_identity=previous_id,
+        )
+        events = []
+        original_writer = app.write_transaction_journal
+
+        def record_writer(slot, phase, **kwargs):
+            if phase == "installed_pending_state":
+                events.append("journal")
+            return original_writer(slot, phase, **kwargs)
+
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root", side_effect=lambda: events.append("sync")), \
+             patch.object(app, "write_transaction_journal", side_effect=record_writer):
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        self.assertLess(events.index("sync"), events.index("journal"))
+
+    def test_recovered_install_sync_failure_does_not_advance_journal(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        app.write_transaction_journal(
+            "A", "installing",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity=app.generation_identity(self.previous),
+        )
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root", side_effect=OSError("fsync failed")):
+            with self.assertRaisesRegex(OSError, "fsync failed"):
+                app.recover_full_transaction("A")
+        self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
+        self.assertTrue(self.target.exists())
+        self.assertTrue(self.previous.exists())
+
+    def test_installed_pending_retries_backup_root_sync_when_cleanup_paths_absent(self):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        staged_id = app.generation_identity(self.target)
+        journal = app.write_transaction_journal(
+            "A", "installed_pending_state",
+            staged_identity=staged_id,
+            completed_at="2026-12-15T22:00:00+01:00",
+        )
+        with patch.object(app, "verify_backup", return_value=7), \
+             patch.object(app, "sync_backup_root") as sync_mock:
+            self.assertEqual(app.recover_full_transaction("A"), 7)
+        sync_mock.assert_called_once_with()
+
+    def test_legacy_rc5_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 1, "slot": "A", "phase": "manual_recovery_required"
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 1)
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
+            app.recover_full_transaction("A")
+
+    def test_legacy_rc6_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 2, "slot": "A", "phase": "manual_recovery_required",
+            "transaction_id": "11111111-2222-4333-8444-555555555555",
+            "staged_identity": {"device": 1, "inode": 2},
+            "previous_identity": {"device": 1, "inode": 3},
+            "completed_at": None,
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 2)
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
+            app.resolve_full_recovery(
+                "A", "restore_previous", "11111111-2222-4333-8444-555555555555"
+            )
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        app.SSD_MOUNT = Path(self.temp.name)
+        app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+        app.BACKUP_ROOT.mkdir()
+        for slot in ("A", "B"):
+            (app.BACKUP_ROOT / f"Backup-{slot}").mkdir()
+        self.mount_patcher = patch.object(Path, "is_mount", return_value=True)
+        self.mount_patcher.start()
+        self.addCleanup(self.mount_patcher.stop)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_below_50_gib_postpones(self, disk_mock):
+        disk_mock.return_value = type("Usage", (), {"free": 49 * 1024**3})()
+        with self.assertRaisesRegex(RuntimeError, "below 50 GiB"):
+            app.check_storage()
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_50_to_100_gib_is_warning_band_not_postponed(self, disk_mock):
+        disk_mock.return_value = type("Usage", (), {"free": 75 * 1024**3})()
+        self.assertEqual(app.check_storage(), 75 * 1024**3)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_full_backup_requires_existing_generation_size_plus_reserve(self, disk_mock):
+        target = app.BACKUP_ROOT / "Backup-A"
+        (target / "old.data").write_bytes(b"x" * (2 * 1024**2))
+        disk_mock.return_value = type("Usage", (), {"free": 50 * 1024**3 + 1024})()
+        with self.assertRaisesRegex(RuntimeError, "staging space"):
+            app.check_storage(slot="A", full=True)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_full_backup_passes_when_staging_reserve_is_available(self, disk_mock):
+        target = app.BACKUP_ROOT / "Backup-A"
+        (target / "old.data").write_bytes(b"x" * (2 * 1024**2))
+        disk_mock.return_value = type("Usage", (), {"free": 60 * 1024**3})()
+        self.assertEqual(app.check_storage(slot="A", full=True), 60 * 1024**3)
+
+
+class ProcessSimulationTests(unittest.TestCase):
+    def _executable(self, directory, body):
+        path = Path(directory) / "fake-device-command"
+        path.write_text("#!/usr/bin/python3 -S\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def test_device_unavailable_or_transfer_interrupted_returns_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import sys; sys.exit(7)\n")
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                app.run_command_with_monitoring([str(fake)])
+            self.assertEqual(caught.exception.returncode, 7)
+
+    def test_backup_timeout_terminates_process(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(5)\n")
+            old_timeout = app.BACKUP_TIMEOUT_SECONDS
+            app.BACKUP_TIMEOUT_SECONDS = 0.05
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                app.BACKUP_TIMEOUT_SECONDS = old_timeout
+
+    def test_full_staging_stops_if_free_space_falls_below_50_gib(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(2)\n")
+            old_mount = app.SSD_MOUNT
+            old_poll = app.PROCESS_POLL_SECONDS
+            app.SSD_MOUNT = Path(td)
+            app.PROCESS_POLL_SECONDS = 0.01
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 49 * 1024**3})()
+            )
+            mount_patcher.start()
+            usage_patcher.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "stopped below"):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                usage_patcher.stop()
+                mount_patcher.stop()
+                app.SSD_MOUNT = old_mount
+                app.PROCESS_POLL_SECONDS = old_poll
+
+    def test_incremental_process_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import sys; sys.exit(3)\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                app.run_command_with_monitoring([str(fake)])
+
+    def test_incremental_backup_also_stops_below_50_gib(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(2)\n")
+            old_mount = app.SSD_MOUNT
+            old_poll = app.PROCESS_POLL_SECONDS
+            app.SSD_MOUNT = Path(td)
+            app.PROCESS_POLL_SECONDS = 0.01
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 49 * 1024**3})()
+            )
+            mount_patcher.start()
+            usage_patcher.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "stopped below"):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                usage_patcher.stop()
+                mount_patcher.stop()
+                app.SSD_MOUNT = old_mount
+                app.PROCESS_POLL_SECONDS = old_poll
+
+
+class RecoveryCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.SSD_MOUNT = base / "ssd"
+        app.SSD_MOUNT.mkdir()
+        app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+        app.BACKUP_ROOT.mkdir()
+        app.configure_logging = lambda: None
+
+    def test_cli_requires_recovery_id_for_resolution(self):
+        with self.assertRaises(SystemExit) as caught:
+            app.main(["--resolve-full-recovery", "A", "--resolution", "restore_previous"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_recovery_commands_return_nonzero_when_lock_is_held(self):
+        import fcntl
+        app.save_state(app.initial_state())
+        with app.LOCK_FILE.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(app.main(["--show-full-recovery", "A"]), 75)
+
+    def test_recovery_store_rejects_unmounted_ssd(self):
+        with patch.object(Path, "is_mount", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                app.ensure_recovery_store()
+
+    def test_show_recovery_displays_transaction_id(self):
+        (app.BACKUP_ROOT / "Backup-A").mkdir()
+        journal = app.write_transaction_journal("A", "manual_recovery_required")
+        with patch.object(app, "ensure_recovery_store"):
+            self.assertEqual(app.main(["--show-full-recovery", "A"]), 0)
+        self.assertEqual(journal["transaction_id"], app.read_transaction_journal("A")["transaction_id"])
+
+
+
+class LockTests(unittest.TestCase):
+    def test_second_invocation_skips_when_lock_is_held(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as td:
+            app.STATE_DIR = Path(td)
+            app.STATE_FILE = Path(td) / "state.json"
+            app.LOCK_FILE = Path(td) / "backup.lock"
+            app.configure_logging = lambda: None
+            app.save_state(app.initial_state())
+            with app.LOCK_FILE.open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(app.main([]), 0)
+
+class EndToEndSimulationTests(unittest.TestCase):
+    def test_three_run_ab_cycle_with_fake_device_cli(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app.STATE_DIR = base / "state"
+            app.STATE_FILE = app.STATE_DIR / "state.json"
+            app.LOG_FILE = app.STATE_DIR / "backup.log"
+            app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+            app.SSD_MOUNT = base / "ssd"
+            app.SSD_MOUNT.mkdir()
+            app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+            app.BACKUP_ROOT.mkdir()
+            a = app.BACKUP_ROOT / "Backup-A"
+            b = app.BACKUP_ROOT / "Backup-B"
+            a.mkdir()
+            b.mkdir()
+            (a / "old-usb-generation").write_text("old A")
+            (b / "existing-b-generation").write_text("old B")
+            app.configure_logging = lambda: None
+
+            call_log = base / "fake-device-calls.jsonl"
+            fake_pmd = base / "pymobiledevice3"
+            fake_pmd.write_text(
+                "#!/usr/bin/python3 -S\n"
+                "import json, os, pathlib, plistlib, sys\n"
+                f"udid = {app.UDID!r}\n"
+                "args = sys.argv[1:]\n"
+                "destination = pathlib.Path(args[-1])\n"
+                "device = destination / udid\n"
+                "device.mkdir(parents=True, exist_ok=True)\n"
+                "for name, data in {\n"
+                " 'Status.plist': {'SnapshotState': 'finished'},\n"
+                " 'Info.plist': {'Device Name': 'SIMULATED iPhone'},\n"
+                " 'Manifest.plist': {'IsEncrypted': True},\n"
+                "}.items():\n"
+                " (device / name).write_bytes(plistlib.dumps(data))\n"
+                " (device / 'Manifest.db').write_bytes(b'simulated')\n"
+                " (device / 'fake-payload').write_text('simulated payload')\n"
+                "with open(os.environ['FAKE_CALL_LOG'], 'a') as f:\n"
+                " f.write(json.dumps(args) + '\\n')\n"
+            )
+            fake_pmd.chmod(0o755)
+            app.PMD = fake_pmd
+
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 500 * 1024**3})()
+            )
+            verify_patcher = patch.object(app, "verify_backup", return_value=123)
+            mount_patcher.start()
+            usage_patcher.start()
+            verify_patcher.start()
+            self.addCleanup(mount_patcher.stop)
+            self.addCleanup(usage_patcher.stop)
+            self.addCleanup(verify_patcher.stop)
+
+            with patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # Dec 15: first Wi-Fi replacement of A must be full.
+                app.save_state(app.initial_state())
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-15T22:00:00+01:00"),
+                    dt("2026-12-15T22:04:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+                self.assertFalse((a / "old-usb-generation").exists())
+                self.assertTrue((b / "existing-b-generation").exists())
+
+                # Dec 20: B gets its staggered quarterly full refresh.
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-20T22:05:00+01:00"),
+                    dt("2026-12-20T22:09:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+                self.assertFalse((b / "existing-b-generation").exists())
+
+                # Dec 25: A is incremental; the full flag must be absent.
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-25T22:10:00+01:00"),
+                    dt("2026-12-25T22:13:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+
+            calls = [json.loads(line) for line in call_log.read_text().splitlines()]
+            self.assertEqual(len(calls), 3)
+            self.assertIn("--full", calls[0])
+            self.assertIn("--full", calls[1])
+            self.assertNotIn("--full", calls[2])
+            self.assertIn(".Backup-A.full-staging", calls[0][-1])
+            self.assertIn(".Backup-B.full-staging", calls[1][-1])
+            self.assertTrue((a / app.UDID / "fake-payload").exists())
+            self.assertTrue((b / app.UDID / "fake-payload").exists())
+            state = json.loads(app.STATE_FILE.read_text())
+            self.assertEqual(state["last_slot"], "A")
+            self.assertEqual(state["last_full_A"], "2026-12-15T22:04:00+01:00")
+            self.assertEqual(state["last_full_B"], "2026-12-20T22:09:00+01:00")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+===== END FILE: test_iphone_backup.py =====
