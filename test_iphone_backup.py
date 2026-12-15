@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, call
 from zoneinfo import ZoneInfo
 
 SCRIPT = Path(__file__).with_name("iphone-backup.py")
