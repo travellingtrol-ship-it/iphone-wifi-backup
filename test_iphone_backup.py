@@ -670,7 +670,7 @@ class FullRecoveryTests(unittest.TestCase):
     def test_recorded_completion_reconciles_journal_without_rewinding_state(self):
         state = app.initial_state()
         state["last_success"] = "2026-12-20T22:00:00+01:00"
-        state["last_slot"] = "A"
+        state["last_slot"] = "B"
         state["last_full_A"] = "2026-12-15T22:00:00+01:00"
         app.save_state(state)
         journal = app.write_transaction_journal(
