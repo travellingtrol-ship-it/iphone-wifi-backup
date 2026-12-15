@@ -810,6 +810,16 @@ class FullRecoveryTests(unittest.TestCase):
             self.assertEqual(app.recover_full_transaction("A"), 7)
         sync_mock.assert_called_once_with()
 
+    def test_legacy_rc5_journal_is_inspectable_but_not_automatically_reinterpreted(self):
+        app.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = app.transaction_journal_path("A")
+        path.write_text(json.dumps({
+            "schema": 1, "slot": "A", "phase": "manual_recovery_required"
+        }))
+        self.assertEqual(app.read_transaction_journal("A")["schema"], 1)
+        with self.assertRaisesRegex(RuntimeError, "legacy recovery journal"):
+            app.recover_full_transaction("A")
+
     def test_legacy_rc6_journal_is_inspectable_but_not_automatically_reinterpreted(self):
         app.STATE_DIR.mkdir(parents=True, exist_ok=True)
         path = app.transaction_journal_path("A")
