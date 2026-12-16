@@ -40,7 +40,11 @@ def filter_settings_inventory(entries: Mapping[str, str]) -> dict[str, str]:
         path = raw_path.replace("\\", "/").lstrip("/")
         if ".." in Path(path).parts:
             raise SettingsAuditError("settings inventory path traversal rejected")
-        if not path.startswith(_ALLOWED_PREFIXES):
+        app_preferences = (
+            (path.startswith("AppDomain-") or path.startswith("AppDomainGroup-"))
+            and "/Library/Preferences/" in path
+        )
+        if not path.startswith(_ALLOWED_PREFIXES) and not app_preferences:
             continue
         if not _SHA256.fullmatch(digest):
             raise SettingsAuditError(f"invalid SHA-256 digest for {path}")
