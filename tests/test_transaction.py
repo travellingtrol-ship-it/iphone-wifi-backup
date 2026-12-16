@@ -136,6 +136,7 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     scheduler = store.load().scheduler
     assert scheduler.last_success_at is not None
     assert scheduler.last_full_a_at is not None
+    assert scheduler.last_slot is Slot.A
     assert scheduler.pending_slot is None
 
 
