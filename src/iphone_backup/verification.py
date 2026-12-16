@@ -111,7 +111,10 @@ class EncryptedBackupVerifier:
         manifest = self._load_plist(backup_directory / "Manifest.plist")
         if manifest.get("IsEncrypted") is not True:
             raise VerificationError("backup manifest does not declare encryption enabled")
-        self._load_plist(backup_directory / "Info.plist")
+        info = self._load_plist(backup_directory / "Info.plist")
+        backup_udid = info.get("Unique Identifier") or info.get("Target Identifier")
+        if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
+            raise VerificationError("backup Info.plist does not identify the expected iPhone")
         self._load_plist(backup_directory / "Status.plist")
 
         password = self._password()
