@@ -22,6 +22,10 @@ def sample_state() -> PersistentState:
         slot=Slot.A,
         phase=TransactionPhase.CANDIDATE_READY,
         candidate_path="/mnt/backup/.staging/tx-1",
+        active_path="/mnt/backup/Backup-A",
+        rollback_path="/mnt/backup/.rollback/tx-1",
+        rejected_path="/mnt/backup/.rejected/tx-1",
+        quarantine_path="/mnt/backup/.quarantine/tx-1",
         candidate_uuid=str(uuid4()),
         previous_uuid=str(uuid4()),
         created_at=now,
@@ -83,6 +87,10 @@ def test_transaction_path_must_be_absolute() -> None:
             slot=Slot.A,
             phase=TransactionPhase.PREPARING,
             candidate_path="relative/candidate",
+            active_path="/mnt/backup/Backup-A",
+            rollback_path="/mnt/backup/.rollback/tx",
+            rejected_path="/mnt/backup/.rejected/tx",
+            quarantine_path="/mnt/backup/.quarantine/tx",
             candidate_uuid=str(uuid4()),
         )
 
