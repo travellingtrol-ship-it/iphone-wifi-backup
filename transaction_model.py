@@ -174,7 +174,15 @@ class Transaction:
             Phase.CANDIDATE_REJECTED.value, Phase.PREVIOUS_RESTORE_INTENT.value,
         }:
             raise RuntimeError("candidate has not been rejected")
-        if self.s.paths.get(self.ROLLBACK) != self.previous:
+        # A crash can occur after rollback->active rename but before the
+        # PREVIOUS_RESTORED journal write. Recognize only the exact expected
+        # identity at active with rollback absent.
+        if (self.s.paths.get(self.ACTIVE) == self.previous
+                and self.ROLLBACK not in self.s.paths):
+            self._record(Phase.PREVIOUS_RESTORED)
+            return
+        if (self.s.paths.get(self.ROLLBACK) != self.previous
+                or self.ACTIVE in self.s.paths):
             self._record(Phase.NEEDS_OPERATOR)
             raise RuntimeError("previous generation identity ambiguous")
         self._record(Phase.PREVIOUS_RESTORE_INTENT)
