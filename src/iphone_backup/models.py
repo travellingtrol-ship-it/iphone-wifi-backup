@@ -126,6 +126,43 @@ class VerificationEvidence:
                    count, data.get("manifest_ok", False), details)
 
 
+
+@dataclass(frozen=True)
+class DurabilityEvidence:
+    method: str
+    filesystem_type: str
+    regular_files: int
+    completed_at: datetime
+
+    def __post_init__(self) -> None:
+        if not self.method or not self.filesystem_type:
+            raise ModelError("durability method and filesystem type are required")
+        if not isinstance(self.regular_files, int) or isinstance(self.regular_files, bool) or self.regular_files < 0:
+            raise ModelError("durability regular_files must be a non-negative integer")
+        if not isinstance(self.completed_at, datetime) or self.completed_at.tzinfo is None or self.completed_at.utcoffset() is None:
+            raise ModelError("durability completed_at must be timezone-aware")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "method": self.method,
+            "filesystem_type": self.filesystem_type,
+            "regular_files": self.regular_files,
+            "completed_at": self.completed_at.astimezone(timezone.utc).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DurabilityEvidence":
+        _keys(data, {"method", "filesystem_type", "regular_files", "completed_at"}, "durability")
+        count = data.get("regular_files")
+        if not isinstance(count, int) or isinstance(count, bool):
+            raise ModelError("durability regular_files must be an integer")
+        method = data.get("method")
+        fs_type = data.get("filesystem_type")
+        if not isinstance(method, str) or not isinstance(fs_type, str):
+            raise ModelError("durability method and filesystem type must be text")
+        return cls(method, fs_type, count, _aware_datetime(data.get("completed_at"), "durability.completed_at"))
+
+
 @dataclass(frozen=True)
 class TransactionRecord:
     transaction_id: str
@@ -137,9 +174,11 @@ class TransactionRecord:
     rejected_path: str
     quarantine_path: str
     candidate_uuid: str
+    device_udid: str
     full_backup: bool
     previous_uuid: str | None = None
     recovery_note: str | None = None
+    durability: DurabilityEvidence | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
 
@@ -147,6 +186,8 @@ class TransactionRecord:
         _uuid(self.transaction_id, "transaction_id")
         _uuid(self.candidate_uuid, "candidate_uuid")
         _uuid(self.previous_uuid, "previous_uuid", optional=True)
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise ModelError("device_udid is required")
         if not isinstance(self.full_backup, bool):
             raise ModelError("full_backup must be boolean")
         if self.recovery_note is not None and not isinstance(self.recovery_note, str):
@@ -171,9 +212,11 @@ class TransactionRecord:
             "rejected_path": self.rejected_path,
             "quarantine_path": self.quarantine_path,
             "candidate_uuid": str(UUID(self.candidate_uuid)),
+            "device_udid": self.device_udid,
             "full_backup": self.full_backup,
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
             "recovery_note": self.recovery_note,
+            "durability": self.durability.to_dict() if self.durability else None,
             "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
             "verification": self.verification.to_dict(),
         }
@@ -182,7 +225,8 @@ class TransactionRecord:
     def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
-                     "full_backup", "previous_uuid", "recovery_note", "created_at", "verification"}, "transaction")
+                     "device_udid", "full_backup", "previous_uuid", "recovery_note", "durability",
+                     "created_at", "verification"}, "transaction")
         try:
             return cls(
                 transaction_id=data["transaction_id"],
@@ -194,9 +238,11 @@ class TransactionRecord:
                 rejected_path=data["rejected_path"],
                 quarantine_path=data["quarantine_path"],
                 candidate_uuid=data["candidate_uuid"],
+                device_udid=data["device_udid"],
                 full_backup=data["full_backup"],
                 previous_uuid=data.get("previous_uuid"),
                 recovery_note=data.get("recovery_note"),
+                durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
                 created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
                 verification=VerificationEvidence.from_dict(data.get("verification", {})),
             )
