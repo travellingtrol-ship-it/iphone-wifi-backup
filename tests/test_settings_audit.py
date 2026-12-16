@@ -77,3 +77,16 @@ def test_capture_rejects_naive_timestamp(tmp_path: Path) -> None:
     audit = SettingsAudit(tmp_path)
     with pytest.raises(SettingsAuditError, match="timezone-aware"):
         audit.capture({}, generation_uuid=str(uuid4()), captured_at=datetime(2026, 12, 16))
+
+
+def test_capture_is_idempotent_for_same_generation_after_interrupted_snapshot(
+    tmp_path: Path,
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    path = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({path: "a" * 64}, generation_uuid=generation, captured_at=now)
+    audit.capture({path: "a" * 64}, generation_uuid=generation, captured_at=now)
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert len(records) == 1
