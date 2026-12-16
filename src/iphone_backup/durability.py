@@ -148,13 +148,17 @@ def sync_filesystem(path: Path) -> None:
         os.close(fd)
 
 
-def durable_candidate(root: Path) -> dict[str, int | str]:
-    """Apply file/directory fsync followed by syncfs; return recorded evidence."""
+def durable_candidate(root: Path, *, filesystem_type: str) -> dict[str, int | str]:
+    """Apply file/directory fsync followed by syncfs; return recorded evidence.
+    
+    filesystem_type must come from the validated mount identity, not caller guesswork.
+    """
     root = Path(root)
     count = fsync_tree(root)
     sync_filesystem(root)
     return {
         "method": "fsync-files-and-directories+syncfs",
+        "filesystem_type": filesystem_type,
         "regular_files": count,
         "completed_unix_ns": __import__("time").time_ns(),
     }
