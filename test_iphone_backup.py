@@ -895,7 +895,10 @@ class FullRecoveryTests(unittest.TestCase):
         app.save_state(app.initial_state())
         completed_at = "2026-12-15T22:00:00+01:00"
         journal = app.write_transaction_journal(
-            "A", "manual_recovery_required", completed_at=completed_at
+            "A", "manual_recovery_required",
+            staged_identity=app.generation_identity(self.target),
+            previous_identity=app.generation_identity(self.previous),
+            completed_at=completed_at,
         )
         with patch.object(app, "now_local", return_value=dt("2026-12-18T09:00:00+01:00")):
             app.resolve_full_recovery("A", "accept_installed", journal["transaction_id"])
