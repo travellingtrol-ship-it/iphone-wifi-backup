@@ -1,0 +1,179 @@
+"""Generation identity markers stored inside candidate backup directories."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from .durability import DurabilityError, atomic_write_json
+from .models import Slot, VerificationEvidence
+
+
+MARKER_NAME = ".iphone-backup-generation.json"
+MARKER_SCHEMA_VERSION = 1
+MAX_MARKER_BYTES = 64 * 1024
+
+
+class GenerationError(RuntimeError):
+    """Generation identity is missing, malformed or does not match intent."""
+
+
+@dataclass(frozen=True)
+class GenerationMarker:
+    generation_uuid: str
+    transaction_id: str
+    slot: Slot
+    device_udid: str
+    backup_format: str
+    tool_version: str
+    created_at: datetime
+    full_backup: bool
+    parent_uuid: str | None
+    verification: VerificationEvidence
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.generation_uuid)
+            UUID(self.transaction_id)
+            if self.parent_uuid is not None:
+                UUID(self.parent_uuid)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise GenerationError("generation and transaction identities must be UUIDs") from exc
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise GenerationError("device_udid is required")
+        if not isinstance(self.backup_format, str) or not self.backup_format.strip():
+            raise GenerationError("backup_format is required")
+        if not isinstance(self.tool_version, str) or not self.tool_version.strip():
+            raise GenerationError("tool_version is required")
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise GenerationError("created_at must be timezone-aware")
+        if not isinstance(self.full_backup, bool):
+            raise GenerationError("full_backup must be boolean")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": MARKER_SCHEMA_VERSION,
+            "generation_uuid": str(UUID(self.generation_uuid)),
+            "transaction_id": str(UUID(self.transaction_id)),
+            "slot": self.slot.value,
+            "device_udid": self.device_udid,
+            "backup_format": self.backup_format,
+            "tool_version": self.tool_version,
+            "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
+            "full_backup": self.full_backup,
+            "parent_uuid": str(UUID(self.parent_uuid)) if self.parent_uuid else None,
+            "verification": self.verification.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GenerationMarker":
+        allowed = {
+            "schema_version", "generation_uuid", "transaction_id", "slot", "device_udid",
+            "backup_format", "tool_version", "created_at", "full_backup", "parent_uuid",
+            "verification",
+        }
+        if not isinstance(data, dict) or set(data) - allowed:
+            raise GenerationError("generation marker has an invalid document shape")
+        if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != MARKER_SCHEMA_VERSION:
+            raise GenerationError("unsupported generation marker schema")
+        try:
+            created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+            if created.tzinfo is None or created.utcoffset() is None:
+                raise GenerationError("created_at must include a timezone")
+            verification_data = data["verification"]
+            if not isinstance(verification_data, dict):
+                raise GenerationError("verification must be an object")
+            return cls(
+                generation_uuid=data["generation_uuid"],
+                transaction_id=data["transaction_id"],
+                slot=Slot(data["slot"]),
+                device_udid=data["device_udid"],
+                backup_format=data["backup_format"],
+                tool_version=data["tool_version"],
+                created_at=created.astimezone(timezone.utc),
+                full_backup=data["full_backup"],
+                parent_uuid=data.get("parent_uuid"),
+                verification=VerificationEvidence.from_dict(verification_data),
+            )
+        except GenerationError:
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise GenerationError(f"invalid generation marker: {exc}") from exc
+
+
+def write_marker(root: Path, marker: GenerationMarker) -> Path:
+    """Create a marker once; never overwrite an existing identity."""
+    root = Path(root)
+    try:
+        root_info = root.lstat()
+    except OSError as exc:
+        raise GenerationError(f"cannot inspect generation root: {exc}") from exc
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise GenerationError("generation root must be a real directory")
+    path = root / MARKER_NAME
+    if path.exists() or path.is_symlink():
+        raise GenerationError("generation marker already exists")
+    try:
+        atomic_write_json(path, marker.to_dict(), mode=0o600)
+    except (OSError, DurabilityError) as exc:
+        raise GenerationError(f"cannot durably write generation marker: {exc}") from exc
+    final = root.lstat()
+    if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
+        raise GenerationError("generation root changed while writing marker")
+    return path
+
+
+def read_marker(root: Path) -> GenerationMarker:
+    """Read marker without following symlinks and reject replacement races."""
+    root = Path(root)
+    try:
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise GenerationError("generation root must be a real directory")
+        path = root / MARKER_NAME
+        marker_info = path.lstat()
+        if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_nlink != 1:
+            raise GenerationError("generation marker must be a single-link regular file")
+        if marker_info.st_size > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (marker_info.st_dev, marker_info.st_ino):
+                raise GenerationError("generation marker changed while opening")
+            raw = stream.read(MAX_MARKER_BYTES + 1)
+        if len(raw) > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
+        data = json.loads(raw)
+        marker = GenerationMarker.from_dict(data)
+        final = root.lstat()
+        if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root changed while reading marker")
+        return marker
+    except GenerationError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GenerationError(f"cannot read generation marker: {exc}") from exc
+
+
+def require_generation(
+    root: Path,
+    *,
+    generation_uuid: str,
+    transaction_id: str,
+    slot: Slot,
+) -> GenerationMarker:
+    marker = read_marker(root)
+    if marker.generation_uuid != str(UUID(generation_uuid)):
+        raise GenerationError("generation UUID does not match transaction intent")
+    if marker.transaction_id != str(UUID(transaction_id)):
+        raise GenerationError("generation transaction ID does not match transaction intent")
+    if marker.slot is not slot:
+        raise GenerationError("generation slot does not match transaction intent")
+    return marker
