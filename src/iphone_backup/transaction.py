@@ -1,0 +1,524 @@
+"""Restartable filesystem generation promotion, rollback and retirement engine.
+
+The caller must hold the one ExclusiveRunLock for the entire backup/recovery
+workflow. The engine revalidates the external SSD identity before every public
+operation and before each destructive namespace step.
+"""
+from __future__ import annotations
+
+import os
+import stat
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from .durability import fsync_directory
+from .generation import GenerationError, GenerationMarker, read_marker
+from .models import (
+    PersistentState,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationLevel,
+)
+from .state_store import StateStore, StateStoreError
+from .storage import (
+    StorageGuard,
+    StorageIdentityError,
+    StorageOperationError,
+    durable_rename,
+    ensure_directory,
+    path_under_root,
+)
+
+
+class TransactionError(RuntimeError):
+    """A transaction could not safely advance."""
+
+
+class NeedsOperatorError(TransactionError):
+    """Observed filesystem identities do not permit an unambiguous recovery."""
+
+
+_VERIFIED_LEVELS = {
+    VerificationLevel.ENCRYPTED_MANIFEST,
+    VerificationLevel.PAYLOAD_AUDIT,
+    VerificationLevel.PHYSICAL_RESTORE,
+}
+
+
+class TransactionManager:
+    """Filesystem transaction engine driven by persisted phase and UUID evidence."""
+
+    def __init__(self, root: Path, state_store: StateStore, storage_guard: StorageGuard):
+        self.root = Path(root)
+        self.state_store = state_store
+        self.storage_guard = storage_guard
+
+    def _validate_storage(self) -> None:
+        self.storage_guard.validate()
+        try:
+            root_info = self.root.lstat()
+        except OSError as exc:
+            raise StorageIdentityError(f"backup root is unavailable: {exc}") from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise StorageIdentityError("backup root must be a real directory")
+
+    def _tx(self) -> TransactionRecord:
+        tx = self.state_store.load().transaction
+        if tx is None:
+            raise TransactionError("there is no active transaction")
+        return tx
+
+    def _path(self, value: str, *, must_exist: bool = False) -> Path:
+        return path_under_root(self.root, Path(value), allow_missing=not must_exist)
+
+    def _exists(self, value: str) -> bool:
+        path = self._path(value)
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect transaction path {path}: {exc}") from exc
+
+    def _marker(self, path_value: str) -> GenerationMarker:
+        path = self._path(path_value, must_exist=True)
+        try:
+            return read_marker(path)
+        except GenerationError as exc:
+            raise NeedsOperatorError(f"generation identity cannot be verified at {path}: {exc}") from exc
+
+    def _assert_candidate(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
+        marker = self._marker(path_value)
+        if marker.generation_uuid != tx.candidate_uuid:
+            raise NeedsOperatorError(f"candidate UUID mismatch at {path_value}")
+        if marker.transaction_id != tx.transaction_id or marker.slot is not tx.slot:
+            raise NeedsOperatorError(f"candidate transaction or slot mismatch at {path_value}")
+        evidence = marker.verification
+        if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
+            raise NeedsOperatorError(f"candidate lacks encrypted-manifest verification at {path_value}")
+        return marker
+
+    def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
+        if tx.previous_uuid is None:
+            raise NeedsOperatorError("transaction has no previous generation identity")
+        marker = self._marker(path_value)
+        if marker.generation_uuid != tx.previous_uuid or marker.slot is not tx.slot:
+            raise NeedsOperatorError(f"previous generation identity mismatch at {path_value}")
+        if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
+            raise NeedsOperatorError(f"previous generation lacks required verification at {path_value}")
+        return marker
+
+    def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
+        def transform(state: PersistentState) -> PersistentState:
+            if state.transaction is None or state.transaction.transaction_id != tx.transaction_id:
+                raise TransactionError("persisted transaction identity changed unexpectedly")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=scheduler if scheduler is not None else state.scheduler,
+                transaction=tx,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+            )
+        try:
+            self.state_store.update(transform)
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot persist transaction phase {tx.phase.value}: {exc}") from exc
+
+    def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
+        updated = replace(tx, phase=phase, recovery_note=None)
+        self._persist(updated)
+        return updated
+
+    def _operator(self, tx: TransactionRecord, reason: str) -> None:
+        updated = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, recovery_note=reason[:1000])
+        try:
+            self._persist(updated)
+        except TransactionError:
+            pass
+        raise NeedsOperatorError(reason)
+
+    def register_candidate(self, tx: TransactionRecord) -> None:
+        """Register a closed, marked and verified candidate before any slot rename."""
+        self._validate_storage()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("new candidate must enter as PREPARING")
+        if self.state_store.load().transaction is not None:
+            raise TransactionError("another transaction is already active")
+        for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
+                      tx.rejected_path, tx.quarantine_path):
+            self._path(value)
+        self._assert_candidate(tx, tx.candidate_path)
+        if self._exists(tx.active_path):
+            if tx.previous_uuid is None:
+                raise TransactionError("active generation exists but transaction has no previous UUID")
+            self._assert_previous(tx, tx.active_path)
+        elif tx.previous_uuid is not None:
+            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
+            if self._exists(value):
+                raise TransactionError(f"transaction destination already exists: {value}")
+        ready = replace(tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=None)
+        try:
+            self.state_store.update(
+                lambda state: PersistentState(
+                    revision=state.revision,
+                    scheduler=state.scheduler,
+                    transaction=ready,
+                    last_storage_alert_at=state.last_storage_alert_at,
+                    last_full_backup_alert_at=state.last_full_backup_alert_at,
+                )
+            )
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot register candidate: {exc}") from exc
+
+    def promote(self) -> str:
+        """Promote a registered candidate, commit scheduler credit, then retire old data."""
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is TransactionPhase.CANDIDATE_READY:
+            tx = self._phase(tx, TransactionPhase.SWAP_INTENT)
+        return self._continue_forward(tx)
+
+    def recover(self) -> str:
+        """Resume the one persisted transaction from observed UUIDs and its phase."""
+        self._validate_storage()
+        tx = self.state_store.load().transaction
+        if tx is None:
+            return "idle"
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+        if tx.phase in {
+            TransactionPhase.CANDIDATE_READY,
+            TransactionPhase.SWAP_INTENT,
+            TransactionPhase.OLD_PARKED,
+            TransactionPhase.NEW_INSTALLED,
+            TransactionPhase.INSTALLED_VERIFIED,
+        }:
+            if tx.phase is TransactionPhase.CANDIDATE_READY:
+                tx = self._phase(tx, TransactionPhase.SWAP_INTENT)
+            return self._continue_forward(tx)
+        if tx.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+        }:
+            return self._continue_retirement(tx)
+        if tx.phase in {
+            TransactionPhase.ROLLBACK_INTENT,
+            TransactionPhase.CANDIDATE_REJECT_INTENT,
+            TransactionPhase.CANDIDATE_REJECTED,
+            TransactionPhase.PREVIOUS_RESTORE_INTENT,
+            TransactionPhase.PREVIOUS_RESTORED,
+            TransactionPhase.ROLLED_BACK,
+        }:
+            return self._continue_rollback(tx)
+        if tx.phase in {TransactionPhase.PREPARING, TransactionPhase.DONE}:
+            return self._continue_rollback(tx) if tx.phase is TransactionPhase.PREPARING else self._clear_done(tx)
+        raise TransactionError(f"unsupported transaction phase: {tx.phase.value}")
+
+    def rollback(self) -> str:
+        """Begin explicit pre-commit rollback; committed transactions cannot roll back."""
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }:
+            raise TransactionError("a committed transaction cannot be rolled back")
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+        if tx.phase is not TransactionPhase.ROLLBACK_INTENT:
+            tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+        return self._continue_rollback(tx)
+
+    def _continue_forward(self, tx: TransactionRecord) -> str:
+        while True:
+            if tx.phase is TransactionPhase.SWAP_INTENT:
+                active = self._exists(tx.active_path)
+                staged = self._exists(tx.candidate_path)
+                parked = self._exists(tx.rollback_path)
+                if tx.previous_uuid is not None:
+                    if active and not parked and staged:
+                        self._assert_previous(tx, tx.active_path)
+                        ensure_directory(self.root, Path(tx.rollback_path).parent)
+                        durable_rename(self.root, Path(tx.active_path), Path(tx.rollback_path))
+                        self._assert_previous(tx, tx.rollback_path)
+                        parked = True
+                    elif not active and parked and staged:
+                        self._assert_previous(tx, tx.rollback_path)
+                    elif active and parked and not staged:
+                        self._assert_candidate(tx, tx.active_path)
+                        self._assert_previous(tx, tx.rollback_path)
+                        tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                        continue
+                    else:
+                        self._operator(tx, "ambiguous paths at SWAP_INTENT")
+                elif active or parked:
+                    if active and not staged:
+                        self._assert_candidate(tx, tx.active_path)
+                        tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                        continue
+                    self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
+                tx = self._phase(tx, TransactionPhase.OLD_PARKED)
+                continue
+
+            if tx.phase is TransactionPhase.OLD_PARKED:
+                active = self._exists(tx.active_path)
+                staged = self._exists(tx.candidate_path)
+                if active and not staged:
+                    self._assert_candidate(tx, tx.active_path)
+                elif not active and staged:
+                    self._assert_candidate(tx, tx.candidate_path)
+                    ensure_directory(self.root, Path(tx.active_path).parent)
+                    durable_rename(self.root, Path(tx.candidate_path), Path(tx.active_path))
+                else:
+                    self._operator(tx, "ambiguous paths at OLD_PARKED")
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
+
+            if tx.phase is TransactionPhase.NEW_INSTALLED:
+                self._assert_candidate(tx, tx.active_path)
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                elif self._exists(tx.rollback_path):
+                    self._operator(tx, "unexpected rollback generation for first backup")
+                tx = self._phase(tx, TransactionPhase.INSTALLED_VERIFIED)
+                continue
+
+            if tx.phase is TransactionPhase.INSTALLED_VERIFIED:
+                self._assert_candidate(tx, tx.active_path)
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                now = datetime.now(timezone.utc)
+
+                def commit(state: PersistentState) -> PersistentState:
+                    current = state.transaction
+                    if current is None or current.transaction_id != tx.transaction_id:
+                        raise TransactionError("transaction changed before logical commit")
+                    if current.phase is not TransactionPhase.INSTALLED_VERIFIED:
+                        raise TransactionError("transaction phase changed before logical commit")
+                    scheduler = state.scheduler
+                    scheduler = replace(
+                        scheduler,
+                        last_success_at=now,
+                        last_full_a_at=now if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at,
+                        last_full_b_at=now if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at,
+                        pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
+                    )
+                    return PersistentState(
+                        revision=state.revision,
+                        scheduler=scheduler,
+                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
+                        last_storage_alert_at=state.last_storage_alert_at,
+                        last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    )
+                self.state_store.update(commit)
+                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None)
+                return self._continue_retirement(tx)
+
+            if tx.phase in {
+                TransactionPhase.COMMITTED,
+                TransactionPhase.RETIRE_INTENT,
+                TransactionPhase.RETIRING,
+            }:
+                return self._continue_retirement(tx)
+            if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+                raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+            raise TransactionError(f"cannot advance forward from {tx.phase.value}")
+
+    def _continue_retirement(self, tx: TransactionRecord) -> str:
+        while True:
+            self._validate_storage()
+            self._assert_candidate(tx, tx.active_path)
+            if tx.phase is TransactionPhase.COMMITTED:
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                tx = self._phase(tx, TransactionPhase.RETIRE_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.RETIRE_INTENT:
+                if tx.previous_uuid is None:
+                    tx = self._phase(tx, TransactionPhase.DONE)
+                    continue
+                quarantine_exists = self._exists(tx.quarantine_path)
+                rollback_exists = self._exists(tx.rollback_path)
+                if quarantine_exists and not rollback_exists:
+                    self._assert_previous(tx, tx.quarantine_path)
+                elif rollback_exists and not quarantine_exists:
+                    self._assert_previous(tx, tx.rollback_path)
+                    ensure_directory(self.root, Path(tx.quarantine_path).parent)
+                    durable_rename(self.root, Path(tx.rollback_path), Path(tx.quarantine_path))
+                    self._assert_previous(tx, tx.quarantine_path)
+                else:
+                    self._operator(tx, "ambiguous rollback/quarantine paths at RETIRE_INTENT")
+                tx = self._phase(tx, TransactionPhase.RETIRING)
+                continue
+
+            if tx.phase is TransactionPhase.RETIRING:
+                if tx.previous_uuid is not None:
+                    self._retire_quarantine(tx)
+                tx = self._phase(tx, TransactionPhase.DONE)
+                continue
+
+            if tx.phase is TransactionPhase.DONE:
+                return self._clear_done(tx)
+            raise TransactionError(f"cannot retire from {tx.phase.value}")
+
+    def _retire_quarantine(self, tx: TransactionRecord) -> None:
+        path = self._path(tx.quarantine_path)
+        if not self._exists(tx.quarantine_path):
+            fsync_directory(path.parent)
+            return
+        if self._exists(tx.rollback_path):
+            self._operator(tx, "both rollback and quarantine paths exist during retirement")
+        self._assert_previous(tx, tx.quarantine_path)
+        self._delete_generation_tree(path, tx.previous_uuid or "", tx.slot)
+
+    def _delete_generation_tree(self, root: Path, expected_uuid: str, slot: Slot) -> None:
+        """Delete a retired generation resumably, preserving its identity marker until last."""
+        root = self._path(str(root), must_exist=True)
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise NeedsOperatorError("quarantine is not a real directory")
+        marker_path = root / ".iphone-backup-generation.json"
+        if marker_path.exists():
+            marker = self._marker(str(root))
+            if marker.generation_uuid != expected_uuid or marker.slot is not slot:
+                raise NeedsOperatorError("quarantine identity changed during deletion")
+        else:
+            if any(os.scandir(root)):
+                raise NeedsOperatorError("quarantine marker is missing but data remains")
+            os.rmdir(root)
+            fsync_directory(root.parent)
+            return
+
+        def remove_contents(directory: Path) -> None:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+            for entry in entries:
+                child = Path(entry.path)
+                if child == marker_path:
+                    continue
+                info = child.lstat()
+                if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
+                    raise NeedsOperatorError(f"unsafe entry in quarantine: {child}")
+                if stat.S_ISDIR(info.st_mode):
+                    remove_contents(child)
+                    os.rmdir(child)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    os.unlink(child)
+                else:
+                    raise NeedsOperatorError(f"unsupported entry in quarantine: {child}")
+                fsync_directory(directory)
+
+        remove_contents(root)
+        marker = self._marker(str(root))
+        if marker.generation_uuid != expected_uuid or marker.slot is not slot:
+            raise NeedsOperatorError("quarantine identity changed before final marker removal")
+        os.unlink(marker_path)
+        fsync_directory(root)
+        os.rmdir(root)
+        fsync_directory(root.parent)
+
+    def _continue_rollback(self, tx: TransactionRecord) -> str:
+        while True:
+            self._validate_storage()
+            if tx.phase is TransactionPhase.PREPARING:
+                tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+                continue
+            if tx.phase is TransactionPhase.ROLLBACK_INTENT:
+                tx = self._phase(tx, TransactionPhase.CANDIDATE_REJECT_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.CANDIDATE_REJECT_INTENT:
+                rejected = self._exists(tx.rejected_path)
+                sources: list[str] = []
+                for value in (tx.active_path, tx.candidate_path):
+                    if self._exists(value):
+                        try:
+                            marker = self._marker(value)
+                        except NeedsOperatorError:
+                            if value == tx.active_path and tx.previous_uuid is not None:
+                                continue
+                            raise
+                        if marker.generation_uuid == tx.candidate_uuid and marker.transaction_id == tx.transaction_id:
+                            sources.append(value)
+                if rejected:
+                    self._assert_candidate(tx, tx.rejected_path)
+                    if sources:
+                        self._operator(tx, "candidate exists at both rejected and source paths")
+                else:
+                    if len(sources) != 1:
+                        self._operator(tx, "candidate is missing or duplicated during rollback")
+                    ensure_directory(self.root, Path(tx.rejected_path).parent)
+                    durable_rename(self.root, Path(sources[0]), Path(tx.rejected_path))
+                    self._assert_candidate(tx, tx.rejected_path)
+                tx = self._phase(tx, TransactionPhase.CANDIDATE_REJECTED)
+                continue
+
+            if tx.phase is TransactionPhase.CANDIDATE_REJECTED:
+                tx = self._phase(tx, TransactionPhase.PREVIOUS_RESTORE_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.PREVIOUS_RESTORE_INTENT:
+                if tx.previous_uuid is not None:
+                    active = self._exists(tx.active_path)
+                    parked = self._exists(tx.rollback_path)
+                    if active and not parked:
+                        self._assert_previous(tx, tx.active_path)
+                    elif not active and parked:
+                        self._assert_previous(tx, tx.rollback_path)
+                        ensure_directory(self.root, Path(tx.active_path).parent)
+                        durable_rename(self.root, Path(tx.rollback_path), Path(tx.active_path))
+                        self._assert_previous(tx, tx.active_path)
+                    else:
+                        self._operator(tx, "ambiguous paths while restoring previous generation")
+                elif self._exists(tx.active_path) or self._exists(tx.rollback_path):
+                    self._operator(tx, "unexpected generation path during first-backup rollback")
+                tx = self._phase(tx, TransactionPhase.PREVIOUS_RESTORED)
+                continue
+
+            if tx.phase is TransactionPhase.PREVIOUS_RESTORED:
+                def finish_rollback(state: PersistentState) -> PersistentState:
+                    current = state.transaction
+                    if current is None or current.transaction_id != tx.transaction_id:
+                        raise TransactionError("transaction changed during rollback")
+                    return PersistentState(
+                        revision=state.revision,
+                        scheduler=replace(state.scheduler, pending_slot=tx.slot),
+                        transaction=replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None),
+                        last_storage_alert_at=state.last_storage_alert_at,
+                        last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    )
+                self.state_store.update(finish_rollback)
+                tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
+                continue
+
+            if tx.phase is TransactionPhase.ROLLED_BACK:
+                return self._clear_done(tx)
+            if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+                raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+            raise TransactionError(f"cannot continue rollback from {tx.phase.value}")
+
+    def _clear_done(self, tx: TransactionRecord) -> str:
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.transaction
+            if current is not None and current.transaction_id != tx.transaction_id:
+                raise TransactionError("refusing to clear a different transaction")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=state.scheduler,
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+            )
+        self.state_store.update(clear)
+        return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"
