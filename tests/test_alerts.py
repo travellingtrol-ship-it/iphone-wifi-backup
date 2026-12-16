@@ -32,7 +32,7 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
     assert store.load().last_storage_alert_at == now
 
 
-def test_full_backup_alert_uses_its_own_daily_throttle(tmp_path: Path) -> None:
+def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.json")
     now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -49,3 +49,30 @@ def test_full_backup_alert_uses_its_own_daily_throttle(tmp_path: Path) -> None:
     assert alerts.full_backup_age_alert(now) == []
     assert len(dispatcher.sent) == 1
     assert store.load().last_full_backup_alert_at == now
+
+
+def test_storage_and_full_backup_conditions_share_one_daily_notification(
+    tmp_path: Path,
+) -> None:
+    store = StateStore(tmp_path / "state.json")
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=old,
+            last_full_a_at=old,
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    sent = alerts.daily_alert(75 * 1024**3, now)
+
+    assert len(sent) == 2
+    assert len(dispatcher.sent) == 1
+    assert "Storage:" in dispatcher.sent[0].body
+    assert "Full backup:" in dispatcher.sent[0].body
+    assert store.load().last_storage_alert_at == now
+    assert store.load().last_full_backup_alert_at == now
+    assert alerts.storage_alert(70 * 1024**3, now) == []
+    assert alerts.full_backup_age_alert(now) == []
