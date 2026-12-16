@@ -1,9 +1,8 @@
-Release candidate: 0.2.0-rc10
-Python syntax compilation: PASSED (GitHub Actions, Python 3.12)
-Unit test suite: PASSED (81 tests)
-Tested code commit: 8ec4f0174e8f02ae7b73bbeb812fe4cd2aa22b65
-CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748
-CI operating system: Ubuntu 26.04.1
+Release candidate: 0.2.0-rc11
+RC11 Python syntax compilation: PENDING (GitHub Actions)
+RC11 unit test suite: PENDING (GitHub Actions)
+RC11 tested code commit: pending
+RC11 CI run: pending
 Execution mode: automated unit/simulation tests; temporary directories and mocks only
 Physical iPhone / keyring / backup SSD: NOT USED
 SSD power-loss durability test: NOT RUN
@@ -13,12 +12,26 @@ Incremental interruption on physical device: NOT TESTED
 Unattended systemd operation: NOT TESTED
 License: GPL-3.0-or-later
 
+## RC10 result — failed candidate
 
-## RC10 review corrections (2026-12-15)
+- Python syntax compilation: PASSED.
+- Unit-test workflow: FAILED (GitHub Actions run 49656011142).
+- Failure was independently identified by Qodo and CodeRabbit: a patch decorator was displaced from the test requiring its mock argument and attached to a test that did not accept it.
+- Additional review findings included an overly broad exception assertion in the timezone test, an inaccurate RC10 test-results label, and recovery inspection aborting before emitting the recovery ID on a target-marker I/O error.
+- RC10 is superseded by RC11 and was not merged or installed.
 
-- Recovery inspection now reads generation markers without creating them; missing/malformed markers make eligibility unavailable, while filesystem I/O errors remain distinguishable and propagate.
-- Rollback availability is limited to schema-3 manual-recovery holds and requires the same previous/staging layout the resolver can act on; an already-restored target is considered only when the previous path is absent.
-- Recovery validates the configured timezone before any mutating resolution, preventing accept-staging from renaming a candidate before timestamp creation fails.
-- Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
+## Earlier RC9 baseline (not RC10/RC11 validation)
 
-RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+- 81 automated tests passed on commit 8ec4f0174e8f02ae7b73bbeb812fe4cd2aa22b65.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748
+- Python 3.12 syntax compilation passed on Ubuntu 26.04.1.
+- Temporary directories and mocks only; no physical iPhone, keyring or backup SSD was used.
+
+## RC11 changes
+
+- Corrected the displaced verify_backup patch decorator.
+- The invalid-timezone test expects ZoneInfoNotFoundError, verifies the verifier is not called, and checks that staging and the recovery journal remain intact.
+- Recovery inspection preserves the transaction ID when the installed target marker is unreadable, reports the affected restored-target check as indeterminate, and continues independent rollback eligibility assessment.
+- Timezone validation is restricted to acceptance paths that need a new timestamp and happens before verification or filesystem mutation; restore_previous is timezone-independent.
+
+RC11's own test count, tested commit, and CI result will be entered only after its workflow completes. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
