@@ -106,6 +106,13 @@ def make_config(tmp_path: Path) -> BackupConfig:
     )
 
 
+def make_runner(config: BackupConfig) -> BackupRunner:
+    runner = make_runner(config)
+    runner.notifications_configured = True
+    runner.alerts.daily_alert = lambda free, now: []
+    return runner
+
+
 def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeBackupTool.calls = []
     FakeWorkingCopyBuilder.calls = []
@@ -188,3 +195,15 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
     assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+
+
+def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    assert runner.run_once(now) == "notifications-not-configured"
+    assert FakeBackupTool.calls == []
