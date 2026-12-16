@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc10 — peer-review candidate  
+**Version:** 0.2.0-rc12 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -216,3 +216,8 @@ RC10 is a review candidate only. CI and independent review status are tracked in
 ## RC11 review corrections
 
 RC11 corrects the RC10 test decorator placement and strengthens the timezone regression assertion so it checks the exact configuration error before verification. Recovery inspection retains its transaction ID when a target marker read fails, reports the affected check as indeterminate, and continues independent previous-generation eligibility checks. Timezone preflight is required only when an acceptance path needs to generate a new completion timestamp; rollback remains timezone-independent. RC10's CI failure and RC11's own pending validation are documented separately.
+
+
+## RC12 review corrections
+
+RC12 addresses the independent RC11 review findings: accurate release version reporting; timezone-independent validation of stored offset-aware timestamps; mandatory staged-generation identity for installed acceptance; identity checks before deleting recovery candidates; scheduler state is saved before retiring the rollback copy; retryable rollback cleanup and pre-install interruption recovery; mutually exclusive recovery CLI modes; and least-privilege CI permissions with reduced duplicate workflow triggers. A missing original completion timestamp is explicitly replaced with the acceptance time, which becomes the scheduler baseline. RC12 remains subject to its own CI and independent review.
