@@ -1,4 +1,4 @@
-Release candidate: 0.2.0-rc11
+Release candidate: 0.2.0-rc12
 Python syntax compilation: PASSED (GitHub Actions, Python 3.12)
 Unit test suite: PASSED (85 tests)
 Tested code commit: 893c3931974daf6c44cb2ffcba28392e9ebc0cc6
@@ -44,3 +44,12 @@ License: GPL-3.0-or-later
 - This is simulation/unit-test evidence only; it does not validate physical device, SSD, unattended, interruption/resume, or restore behaviour.
 
 Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+
+
+## RC12 validation status
+
+- Source, test expectation, workflow and documentation corrections have been published on branch fix/rc12-review-findings.
+- GitHub Actions validation: PENDING at publication time.
+- Fresh CodeRabbit and Qodo reviews: REQUESTED after PR creation; completion not yet established.
+- No local test run is claimed for this commit.
+- No physical iPhone, keyring, backup SSD, power-loss, restore, Wi-Fi interruption/resume, or unattended systemd test has been performed.
