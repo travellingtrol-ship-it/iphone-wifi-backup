@@ -151,8 +151,7 @@ class BackupRunner:
             free = available_bytes(self.config.storage_mountpoint)
             storage = assess_storage(free, state, now, self.config.timezone_name)
             if self.notifications_configured:
-                self.alerts.storage_alert(free, now)
-                self.alerts.full_backup_age_alert(now)
+                self.alerts.daily_alert(free, now)
             else:
                 self.logger.warning("email and iPhone alert channels are not both configured")
             if not storage.proceed:
