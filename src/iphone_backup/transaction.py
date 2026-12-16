@@ -162,7 +162,7 @@ class TransactionManager:
 
     def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
         if tx.previous_uuid is None:
-            raise NeedsOperatorError("transaction has no previous generation identity")
+            self._operator(tx, "transaction has no previous generation identity")
         try:
             marker = self._marker(path_value)
         except NeedsOperatorError as exc:
