@@ -36,6 +36,8 @@ def test_verifier_decrypts_manifest_and_returns_limited_assurance(
         return SimpleNamespace(stdout="test-secret\n")
 
     class FakeBackup:
+        target_identifier = "device-1"
+
         @classmethod
         def from_path(cls, path, password):
             assert path == backup_path
