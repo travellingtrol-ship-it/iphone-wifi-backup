@@ -1,0 +1,51 @@
+from datetime import datetime, timezone
+from pathlib import Path
+
+from iphone_backup.alerts import AlertService
+from iphone_backup.models import PersistentState
+from iphone_backup.notifications import ChannelResult
+from iphone_backup.state_store import StateStore
+
+
+class FakeDispatcher:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, notification):
+        self.sent.append(notification)
+        return [ChannelResult("email", True), ChannelResult("iphone", True)]
+
+
+def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    first = alerts.storage_alert(75 * 1024**3, now)
+    second = alerts.storage_alert(70 * 1024**3, now)
+
+    assert len(first) == 2
+    assert second == []
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_storage_alert_at == now
+
+
+def test_full_backup_alert_uses_its_own_daily_throttle(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=__import__("iphone_backup.models", fromlist=["SchedulerState"]).SchedulerState(
+            last_success_at=old,
+            last_full_a_at=old,
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    assert len(alerts.full_backup_age_alert(now)) == 2
+    assert alerts.full_backup_age_alert(now) == []
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_full_backup_alert_at == now
