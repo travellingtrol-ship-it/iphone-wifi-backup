@@ -7,7 +7,7 @@ state; a systemd timer retries the same pending slot later.
 """
 from __future__ import annotations
 
-VERSION = "0.2.0-rc8"
+VERSION = "0.2.0-rc12"
 
 import argparse
 import calendar
@@ -82,7 +82,7 @@ def parse_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         raise ValueError(f"Timestamp has no timezone: {value!r}")
-    return parsed.astimezone(configured_zone())
+    return parsed
 
 
 def add_calendar_months(value: datetime, months: int) -> datetime:
@@ -853,8 +853,8 @@ def resolve_full_recovery(
     elif resolution == "accept_installed":
         if not target.exists():
             raise RuntimeError("accept_installed requires an existing target generation.")
-        if (journal.get("staged_identity") is not None
-                and generation_identity(target) != journal["staged_identity"]):
+        if (not isinstance(journal.get("staged_identity"), dict)
+                or generation_identity(target) != journal["staged_identity"]):
             raise RuntimeError(
                 "Target is not the staged generation recorded by this hold; "
                 "preserve candidates and choose another resolution."
@@ -974,6 +974,19 @@ def recover_full_transaction(slot: str) -> int | None:
         staged_identity = journal.get("staged_identity")
         target_identity = generation_identity(target) if target.exists() else None
         stage_identity = generation_identity(staging) if staging.exists() else None
+        if (not target.exists() and previous.is_dir() and staging.is_dir()
+                and isinstance(journal.get("previous_identity"), dict)
+                and generation_identity(previous) == journal["previous_identity"]
+                and isinstance(staged_identity, dict) and stage_identity == staged_identity):
+            os.replace(previous, target)
+            sync_backup_root()
+            if generation_identity(staging) != staged_identity:
+                raise RuntimeError("Staging identity changed during interrupted-swap recovery.")
+            shutil.rmtree(staging)
+            sync_backup_root()
+            clear_transaction_journal(slot)
+            logging.warning("Restored previous Backup-%s after interrupted pre-install swap.", slot)
+            return None
         if staged_identity and target_identity == staged_identity:
             try:
                 count = verify_backup(target / UDID)
@@ -1005,9 +1018,11 @@ def recover_full_transaction(slot: str) -> int | None:
             return count
         if (target.exists() and journal.get("previous_identity") is not None
                 and target_identity == journal["previous_identity"]
-                and stage_identity == staged_identity and not previous.exists()):
+                and (stage_identity is None or stage_identity == staged_identity)
+                and not previous.exists()):
             # The old target was restored after a failed install. It is not a full refresh.
-            shutil.rmtree(staging)
+            if staging.exists():
+                shutil.rmtree(staging)
             sync_backup_root()
             clear_transaction_journal(slot)
             logging.warning(
@@ -1224,6 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--resolve-full-recovery requires --recovery-id from the inspection output")
     if args.recovery_id and not args.resolve_full_recovery:
         parser.error("--recovery-id requires --resolve-full-recovery")
+    if args.resolve_full_recovery and (args.dry_run or args.show_full_recovery):
+        parser.error("--resolve-full-recovery cannot be combined with --dry-run or --show-full-recovery")
 
     os.umask(0o077)
     configure_logging()
