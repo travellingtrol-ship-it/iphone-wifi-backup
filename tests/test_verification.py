@@ -113,3 +113,23 @@ def test_verifier_rejects_symlinked_manifest_metadata(tmp_path: Path) -> None:
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
     with pytest.raises(VerificationError, match="not a regular file"):
         verifier.verify(backup_path)
+
+
+def test_verifier_rejects_backup_from_different_iphone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    (backup_path / "Info.plist").write_bytes(plistlib.dumps({
+        "Unique Identifier": "other-device",
+        "Target Identifier": "other-device",
+    }))
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("wrong-device backup must fail before keyring lookup"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1",
+        secret_tool="/usr/bin/secret-tool",
+    ))
+    with pytest.raises(VerificationError, match="does not identify the expected iPhone"):
+        verifier.verify(backup_path)
