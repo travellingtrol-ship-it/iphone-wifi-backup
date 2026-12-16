@@ -2,10 +2,12 @@ name: Python tests
 
 on:
   push:
-    branches:
-      - "**"
+    branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   unit-tests:
