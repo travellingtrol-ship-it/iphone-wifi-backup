@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .durability import fsync_directory, fsync_tree
 from .generation import MARKER_NAME
-from .storage import StorageOperationError, available_bytes, path_under_root
+from .storage import available_bytes, path_under_root
 
 
 class WorkingCopyError(RuntimeError):
@@ -53,13 +53,14 @@ class WorkingCopyBuilder:
                 f"working-copy operation stopped below 50 GiB reserve ({free} bytes free)"
             )
 
-    def estimate_bytes(self, source: Path) -> int:
+    def _measure_source(self, source: Path) -> tuple[int, int]:
         source = path_under_root(self.backup_root, source, allow_missing=False)
         try:
             root_info = source.lstat()
             if not stat.S_ISDIR(root_info.st_mode):
                 raise WorkingCopyError("incremental source must be a real directory")
             total = 0
+            regular_files = 0
             stack = [source]
             while stack:
                 current = stack.pop()
@@ -77,13 +78,17 @@ class WorkingCopyBuilder:
                             raise WorkingCopyError(f"hard-linked source file: {path}")
                         if path.name != MARKER_NAME:
                             total += info.st_size
+                            regular_files += 1
                     else:
                         raise WorkingCopyError(f"unsupported source file type: {path}")
-            return total
+            return total, regular_files
         except WorkingCopyError:
             raise
         except OSError as exc:
             raise WorkingCopyError(f"cannot estimate incremental source size: {exc}") from exc
+
+    def estimate_bytes(self, source: Path) -> int:
+        return self._measure_source(source)[0]
 
     def build(self, source: Path, destination: Path) -> WorkingCopyResult:
         source = path_under_root(self.backup_root, source, allow_missing=False)
@@ -100,7 +105,7 @@ class WorkingCopyBuilder:
         except OSError as exc:
             raise WorkingCopyError(f"cannot inspect working-copy paths: {exc}") from exc
 
-        estimated = self.estimate_bytes(source)
+        estimated, expected_files = self._measure_source(source)
         self._check_space()
         free = self.free_space_probe(self.storage_mount)
         if free - estimated < self.min_free_bytes:
@@ -122,15 +127,24 @@ class WorkingCopyBuilder:
                 if os.listxattr(src_fd):
                     raise WorkingCopyError("extended attributes in incremental source are not supported")
                 count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev)
+                source_after = os.fstat(src_fd)
+                if (
+                    source_after.st_mtime_ns != src_opened.st_mtime_ns
+                    or source_after.st_ctime_ns != src_opened.st_ctime_ns
+                ):
+                    raise WorkingCopyError("incremental source directory changed during copy")
                 os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
                 os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                 os.fsync(dst_fd)
             finally:
                 os.close(src_fd)
                 os.close(dst_fd)
-            if copied != estimated:
+            final_size, final_files = self._measure_source(source)
+            if copied != estimated or count != expected_files or (final_size, final_files) != (estimated, expected_files):
                 raise WorkingCopyError(
-                    f"incremental source changed during copy (estimated {estimated}, copied {copied})"
+                    "incremental source inventory changed during copy "
+                    f"(expected {expected_files} files/{estimated} bytes, copied {count} files/{copied} bytes, "
+                    f"final {final_files} files/{final_size} bytes)"
                 )
             self._check_space()
             fsync_tree(destination)
@@ -175,6 +189,12 @@ class WorkingCopyBuilder:
                     if os.listxattr(child_source):
                         raise WorkingCopyError(f"extended attributes are unsupported: {name}")
                     sub_count, sub_bytes = self._copy_directory(child_source, child_destination, root_device)
+                    source_after = os.fstat(child_source)
+                    if (
+                        source_after.st_mtime_ns != opened.st_mtime_ns
+                        or source_after.st_ctime_ns != opened.st_ctime_ns
+                    ):
+                        raise WorkingCopyError(f"source directory changed during copy: {name}")
                     os.fchmod(child_destination, stat.S_IMODE(source_info.st_mode))
                     os.utime(child_destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                     os.fsync(child_destination)
