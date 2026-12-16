@@ -81,7 +81,7 @@ def test_verifier_rejects_empty_keyring_result(tmp_path: Path, monkeypatch: pyte
         "iphone_backup.verification.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(stdout="\n"),
     )
-    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
     with pytest.raises(VerificationError, match="empty backup password"):
         verifier.verify(backup_path)
 
