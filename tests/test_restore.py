@@ -131,7 +131,7 @@ def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
             calls["restore_args"] = kwargs
 
     lockdown_module.create_using_mobdev2 = create_using_mobdev2
-    backup_module.MobileBackup2Service = Service
+    backup_module.Mobilebackup2Service = Service
     package.lockdown = lockdown_module
     package.services = services_module
     services_module.mobilebackup2 = backup_module
