@@ -194,9 +194,8 @@ class TransactionManager:
         self._validate_storage()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("new transaction must begin in PREPARING")
-        current = self.state_store.load().transaction
-        if current is None or current.transaction_id != tx.transaction_id or current.phase is not TransactionPhase.PREPARING:
-            raise TransactionError("candidate registration requires its persisted PREPARING transaction")
+        if self.state_store.load().transaction is not None:
+            raise TransactionError("another transaction is already active")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
@@ -254,8 +253,9 @@ class TransactionManager:
         self._validate_storage()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("new candidate must enter as PREPARING")
-        if self.state_store.load().transaction is not None:
-            raise TransactionError("another transaction is already active")
+        current = self.state_store.load().transaction
+        if current is None or current.transaction_id != tx.transaction_id or current.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("candidate registration requires its persisted PREPARING transaction")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
