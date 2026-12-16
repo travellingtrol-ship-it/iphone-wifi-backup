@@ -83,14 +83,6 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
     rollback_path = root / ".rollback" / txid
     rejected_path = root / ".rejected" / txid
     quarantine_path = root / ".quarantine" / txid
-    candidate_path.parent.mkdir()
-    make_generation(
-        candidate_path,
-        generation_uuid=candidate_uuid,
-        transaction_id=txid,
-        full_backup=full_backup,
-        parent_uuid=previous_uuid if not full_backup else None,
-    )
     if previous_uuid:
         make_generation(
             active_path,
@@ -116,6 +108,15 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
         device_udid="test-device",
         full_backup=full_backup,
         previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=full_backup,
+        parent_uuid=previous_uuid if not full_backup else None,
     )
     manager.register_candidate(tx)
     return manager, store, root, tx
