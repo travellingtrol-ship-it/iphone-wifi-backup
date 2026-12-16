@@ -8,6 +8,7 @@ from typing import Callable
 from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
+from .locking import ExclusiveRunLock, LockBusyError
 from .models import Slot
 from .storage import StorageGuard
 from .verification import EncryptedBackupVerifier, VerificationError
@@ -33,6 +34,7 @@ class BackupRestorer:
             config.filesystem_uuid,
         )
         self.discovery_factory = discovery_factory
+        self.lock = ExclusiveRunLock(config.lock_path)
 
     def restore(
         self,
@@ -44,7 +46,17 @@ class BackupRestorer:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
         try:
-            self.storage_guard.validate()
+            self.lock.acquire()
+        except LockBusyError as exc:
+            raise RestoreError("another backup or restore operation currently holds the lock") from exc
+        try:
+            self._restore_locked(slot, target_udid)
+        finally:
+            self.lock.release()
+
+    def _restore_locked(self, slot: Slot, target_udid: str) -> None:
+        try:
+            filesystem_type = self.storage_guard.validate()
         except Exception as exc:
             raise RestoreError("external backup SSD identity check failed") from exc
 
@@ -59,6 +71,8 @@ class BackupRestorer:
             raise RestoreError("selected generation marker does not match the requested backup")
         if marker.durability is None:
             raise RestoreError("selected backup has no recorded filesystem durability evidence")
+        if marker.durability.filesystem_type != filesystem_type:
+            raise RestoreError("selected backup durability evidence is for a different filesystem type")
         try:
             self.verifier.verify(backup_path, source_udid)
         except VerificationError as exc:
