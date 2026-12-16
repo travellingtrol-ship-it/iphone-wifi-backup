@@ -151,7 +151,10 @@ class BackupRunner:
             free = available_bytes(self.config.storage_mountpoint)
             storage = assess_storage(free, state, now, self.config.timezone_name)
             if self.notifications_configured:
-                self.alerts.daily_alert(free, now)
+                alert_results = self.alerts.daily_alert(free, now)
+                for channel_result in alert_results:
+                    if not channel_result.success:
+                        self.logger.error("alert delivery failed for channel %s", channel_result.channel)
             else:
                 self.logger.warning("email and iPhone alert channels are not both configured")
             if not storage.proceed:
