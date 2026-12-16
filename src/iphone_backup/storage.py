@@ -52,7 +52,7 @@ class StorageGuard:
         try:
             with open("/proc/self/mountinfo", encoding="utf-8") as stream:
                 for line in stream:
-                    fields = line.rstrip("\\n").split()
+                    fields = line.split()
                     if len(fields) < 10 or "-" not in fields:
                         continue
                     mounted_path = fields[4].replace("\\\\040", " ").replace("\\\\011", "\\t").replace("\\\\134", "\\\\")
