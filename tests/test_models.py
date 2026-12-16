@@ -85,3 +85,24 @@ def test_transaction_path_must_be_absolute() -> None:
             candidate_path="relative/candidate",
             candidate_uuid=str(uuid4()),
         )
+
+
+def test_missing_transaction_timestamp_is_rejected_as_model_error() -> None:
+    data = sample_state().to_dict()
+    data["transaction"]["created_at"] = None
+    with pytest.raises(ModelError, match="created_at must be a timezone-aware datetime"):
+        PersistentState.from_dict(data)
+
+
+def test_boolean_schema_version_is_not_accepted_as_integer_one() -> None:
+    data = sample_state().to_dict()
+    data["schema_version"] = True
+    with pytest.raises(ModelError, match="unsupported state schema"):
+        PersistentState.from_dict(data)
+
+
+def test_boolean_revision_is_rejected() -> None:
+    data = sample_state().to_dict()
+    data["revision"] = True
+    with pytest.raises(ModelError, match="revision must be an integer"):
+        PersistentState.from_dict(data)
