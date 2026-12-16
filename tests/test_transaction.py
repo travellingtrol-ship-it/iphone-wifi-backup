@@ -392,3 +392,14 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
     assert store.load().transaction is None
     assert active_path.is_dir()
     assert candidate_path.is_dir()
+
+
+def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, device_udid: VerificationEvidence()
+    with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
+        manager.promote()
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
