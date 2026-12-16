@@ -1,0 +1,289 @@
+"""Single-run orchestration for discovery, staging, verification and A/B commit."""
+from __future__ import annotations
+
+import importlib.metadata
+import logging
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from .adoption import LegacyGenerationAdopter
+from .alerts import AlertService
+from .backup_tool import (
+    BackupToolConfig,
+    BackupToolError,
+    LowSpaceError,
+    PymobiledeviceBackupTool,
+    ShutdownIncompleteError,
+)
+from .config import BackupConfig
+from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
+from .generation import GenerationMarker, write_marker
+from .locking import ExclusiveRunLock, LockBusyError
+from .models import PersistentState, Slot, TransactionPhase, TransactionRecord
+from .monitor import assess_storage
+from .notifications import (
+    EmailNotifier,
+    NotificationDispatcher,
+    NtfyNotifier,
+    SecretToolTokenProvider,
+)
+from .scheduler import plan_next_backup, set_pending_slot
+from .state_store import StateStore
+from .storage import StorageGuard, available_bytes, ensure_directory
+from .transaction import NeedsOperatorError, TransactionError, TransactionManager
+from .verification import EncryptedBackupVerifier, VerificationError
+from .working_copy import WorkingCopyBuilder, WorkingCopyError
+
+
+class BackupRunner:
+    def __init__(self, config: BackupConfig, *, logger: logging.Logger | None = None):
+        self.config = config
+        self.logger = logger or logging.getLogger("iphone_backup")
+        self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+        self.state_store = StateStore(config.state_directory / "state.json")
+        self.lock = ExclusiveRunLock(config.lock_path)
+        self.verifier = EncryptedBackupVerifier(
+            __import__("iphone_backup.verification", fromlist=["VerificationConfig"]).VerificationConfig(
+                device_udid=config.device_udid,
+                keyring_service=config.keyring_service,
+                secret_tool=config.secret_tool,
+            )
+        )
+        self.discovery = BonjourDeviceDiscovery(
+            config.device_udid,
+            timeout_seconds=config.discovery_timeout_seconds,
+        )
+        self.adopter = LegacyGenerationAdopter(
+            config.backup_root,
+            self.storage_guard,
+            self.verifier.verify,
+        )
+        self.working_copy = WorkingCopyBuilder(
+            config.backup_root,
+            config.storage_mountpoint,
+            min_free_bytes=config.min_free_bytes,
+        )
+        email = None
+        if config.notifications.email_sender and config.notifications.email_recipient:
+            email = EmailNotifier(
+                config.notifications.sendmail or "/usr/bin/msmtp",
+                config.notifications.email_sender,
+                config.notifications.email_recipient,
+            )
+        iphone = None
+        if config.notifications.ntfy_server and config.notifications.ntfy_topic:
+            token_provider = SecretToolTokenProvider(
+                config.notifications.ntfy_token_service,
+                config.notifications.ntfy_token_key,
+                config.secret_tool,
+            )
+            iphone = NtfyNotifier(
+                config.notifications.ntfy_server,
+                config.notifications.ntfy_topic,
+                token_provider,
+            )
+        self.dispatcher = NotificationDispatcher(email=email, iphone=iphone)
+        self.notifications_configured = email is not None and iphone is not None
+        self.alerts = AlertService(
+            self.state_store,
+            self.dispatcher,
+            timezone_name=config.timezone_name,
+        )
+        self.transaction_manager = TransactionManager(
+            config.backup_root,
+            self.state_store,
+            self.storage_guard,
+            verification_runner=self.verifier.verify,
+        )
+
+    def _tool_version(self) -> str:
+        try:
+            return importlib.metadata.version("pymobiledevice3")
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
+
+    def _path_exists(self, path: Path) -> bool:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def _update_pending_slot(self, slot: Slot) -> None:
+        self.state_store.update(
+            lambda state: PersistentState(
+                revision=state.revision,
+                scheduler=set_pending_slot(state.scheduler, slot),
+                transaction=state.transaction,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+            )
+        )
+
+    def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
+        current = self.state_store.load().transaction
+        if current is not None and current.phase is TransactionPhase.PREPARING and writer_stopped:
+            self.transaction_manager.abort_preparing(writer_stopped=True)
+
+    def run_once(self, now: datetime | None = None) -> str:
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("run time must be timezone-aware")
+        try:
+            self.lock.acquire()
+        except LockBusyError:
+            return "busy"
+
+        transaction_started = False
+        writer_stopped = True
+        try:
+            filesystem_type = self.storage_guard.validate()
+            ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            recovery = self.transaction_manager.recover()
+            if recovery != "idle":
+                self.logger.info("recovery completed: %s", recovery)
+                return f"recovered:{recovery}"
+
+            state = self.state_store.load()
+            free = available_bytes(self.config.storage_mountpoint)
+            storage = assess_storage(free, state, now, self.config.timezone_name)
+            if self.notifications_configured:
+                self.alerts.storage_alert(free, now)
+                self.alerts.full_backup_age_alert(now)
+            else:
+                self.logger.warning("email and iPhone alert channels are not both configured")
+            if not storage.proceed:
+                self.logger.warning("backup postponed: %s", storage.reason)
+                return "postponed-low-space"
+
+            plan = plan_next_backup(state.scheduler, now)
+            if not plan.due:
+                return "not-due"
+            self._update_pending_slot(plan.slot)
+
+            device = self.discovery.discover()
+            if device is None:
+                self.logger.info("paired iPhone is not currently discoverable; slot remains pending")
+                return "device-unavailable"
+            if device.udid != self.config.device_udid:
+                raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
+
+            slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
+            ensure_directory(self.config.backup_root, slot_root)
+            active_path = slot_root / device.udid
+            previous_uuid = None
+            if self._path_exists(active_path):
+                previous_marker = self.adopter.adopt(
+                    active_path,
+                    slot=plan.slot,
+                    device_udid=device.udid,
+                )
+                previous_uuid = previous_marker.generation_uuid
+
+            full = plan.full or previous_uuid is None
+            transaction_id = str(uuid4())
+            candidate_uuid = str(uuid4())
+            candidate_parent = self.config.backup_root / ".staging" / transaction_id
+            candidate_path = candidate_parent / device.udid
+            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device.udid
+            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device.udid
+            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device.udid
+
+            tx = TransactionRecord(
+                transaction_id=transaction_id,
+                slot=plan.slot,
+                phase=TransactionPhase.PREPARING,
+                candidate_path=str(candidate_path),
+                active_path=str(active_path),
+                rollback_path=str(rollback_path),
+                rejected_path=str(rejected_path),
+                quarantine_path=str(quarantine_path),
+                candidate_uuid=candidate_uuid,
+                device_udid=device.udid,
+                full_backup=full,
+                previous_uuid=previous_uuid,
+            )
+            self.transaction_manager.begin_preparing(tx)
+            transaction_started = True
+            ensure_directory(self.config.backup_root, candidate_parent)
+
+            if not full:
+                self.working_copy.build(active_path, candidate_path)
+
+            tool_config = BackupToolConfig(
+                executable=self.config.pymobiledevice3,
+                device_udid=device.udid,
+                mobdev2_host=device.host,
+                timeout_seconds=self.config.backup_timeout_seconds,
+                space_check_interval_seconds=self.config.space_check_interval_seconds,
+                graceful_stop_seconds=self.config.graceful_stop_seconds,
+                terminate_seconds=self.config.terminate_seconds,
+                kill_reap_seconds=self.config.kill_reap_seconds,
+                min_free_bytes=self.config.min_free_bytes,
+            )
+            backup_tool = PymobiledeviceBackupTool(tool_config)
+            writer_stopped = False
+            try:
+                backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
+                writer_stopped = True
+            except ShutdownIncompleteError:
+                writer_stopped = False
+                raise
+            except BackupToolError:
+                writer_stopped = True
+                raise
+
+            if not self._path_exists(candidate_path) or candidate_path.is_symlink() or not candidate_path.is_dir():
+                raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+
+            evidence = self.verifier.verify(candidate_path, device.udid)
+            marker = GenerationMarker(
+                generation_uuid=candidate_uuid,
+                transaction_id=transaction_id,
+                slot=plan.slot,
+                device_udid=device.udid,
+                backup_format="mobilebackup2",
+                tool_version=self._tool_version(),
+                created_at=now.astimezone(timezone.utc),
+                full_backup=full,
+                parent_uuid=previous_uuid if not full else None,
+                verification=evidence,
+            )
+            write_marker(candidate_path, marker)
+            self.transaction_manager.register_candidate(tx)
+            result = self.transaction_manager.promote()
+            self.logger.info(
+                "backup committed: slot=%s mode=%s device=%s host=%s",
+                plan.slot.value,
+                "full" if full else "incremental",
+                device.udid,
+                device.host,
+            )
+            return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
+
+        except ShutdownIncompleteError as exc:
+            self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
+            return "needs-operator:writer-shutdown"
+        except NeedsOperatorError as exc:
+            self.logger.critical("transaction requires operator resolution: %s", exc)
+            return "needs-operator"
+        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError) as exc:
+            if transaction_started and writer_stopped:
+                try:
+                    self._abort_preparing_if_safe(writer_stopped)
+                except Exception as cleanup_error:
+                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
+            self.logger.error("backup attempt failed: %s", exc)
+            return "failed"
+        except Exception:
+            if transaction_started and writer_stopped:
+                try:
+                    self._abort_preparing_if_safe(writer_stopped)
+                except Exception as cleanup_error:
+                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
+            self.logger.exception("unexpected backup runner failure")
+            return "error"
+        finally:
+            self.lock.release()
