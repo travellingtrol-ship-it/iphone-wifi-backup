@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .adoption import LegacyGenerationAdopter
+from .adoption import AdoptionError, LegacyGenerationAdopter
 from .alerts import AlertService
 from .backup_tool import (
     BackupToolConfig,
@@ -33,7 +32,7 @@ from .scheduler import plan_next_backup, set_pending_slot
 from .state_store import StateStore
 from .storage import StorageGuard, available_bytes, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
-from .verification import EncryptedBackupVerifier, VerificationError
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
 
 
@@ -44,13 +43,11 @@ class BackupRunner:
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
         self.lock = ExclusiveRunLock(config.lock_path)
-        self.verifier = EncryptedBackupVerifier(
-            __import__("iphone_backup.verification", fromlist=["VerificationConfig"]).VerificationConfig(
-                device_udid=config.device_udid,
-                keyring_service=config.keyring_service,
-                secret_tool=config.secret_tool,
-            )
-        )
+        self.verifier = EncryptedBackupVerifier(VerificationConfig(
+            device_udid=config.device_udid,
+            keyring_service=config.keyring_service,
+            secret_tool=config.secret_tool,
+        ))
         self.discovery = BonjourDeviceDiscovery(
             config.device_udid,
             timeout_seconds=config.discovery_timeout_seconds,
@@ -139,7 +136,7 @@ class BackupRunner:
         transaction_started = False
         writer_stopped = True
         try:
-            filesystem_type = self.storage_guard.validate()
+            self.storage_guard.validate()
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
@@ -269,6 +266,12 @@ class BackupRunner:
         except NeedsOperatorError as exc:
             self.logger.critical("transaction requires operator resolution: %s", exc)
             return "needs-operator"
+        except DeviceDiscoveryError as exc:
+            self.logger.warning("paired iPhone discovery failed: %s", exc)
+            return "device-unavailable"
+        except AdoptionError as exc:
+            self.logger.error("existing generation could not be adopted: %s", exc)
+            return "legacy-adoption-failed"
         except (BackupToolError, WorkingCopyError, VerificationError, TransactionError) as exc:
             if transaction_started and writer_stopped:
                 try:
