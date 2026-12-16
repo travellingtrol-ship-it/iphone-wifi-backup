@@ -55,7 +55,10 @@ def test_config_rejects_state_on_external_backup_disk(tmp_path: Path) -> None:
 
 def test_config_rejects_unknown_key(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
-    path.write_text(config_text(tmp_path) + "\n[device]\nextra = true\n")
+    path.write_text(config_text(tmp_path).replace(
+        'udid = "00008150-000A23663C80201C"',
+        'udid = "00008150-000A23663C80201C"\nextra = true',
+    ))
     with pytest.raises(ConfigurationError, match="unknown"):
         BackupConfig.load(path)
 
