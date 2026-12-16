@@ -140,7 +140,7 @@ class TransactionRecord:
     full_backup: bool
     previous_uuid: str | None = None
     recovery_note: str | None = None
-    created_at datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
 
     def __post_init__(self) -> None:
