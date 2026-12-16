@@ -48,6 +48,7 @@ def make_generation(
     slot: Slot = Slot.A,
     full_backup: bool = True,
     payload: bool = True,
+    parent_uuid: str | None = None,
 ) -> None:
     path.mkdir(parents=True)
     if payload:
@@ -64,13 +65,13 @@ def make_generation(
             tool_version="test-tool",
             created_at=datetime.now(timezone.utc),
             full_backup=full_backup,
-            parent_uuid=None,
+            parent_uuid=parent_uuid,
             verification=evidence(),
         ),
     )
 
 
-def setup_transaction(tmp_path: Path, *, with_previous: bool = True):
+def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True):
     root = tmp_path / "ssd"
     root.mkdir()
     slot = Slot.A
@@ -87,7 +88,8 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True):
         candidate_path,
         generation_uuid=candidate_uuid,
         transaction_id=txid,
-        full_backup=True,
+        full_backup=full_backup,
+        parent_uuid=previous_uuid if not full_backup else None,
     )
     if previous_uuid:
         make_generation(
@@ -109,7 +111,7 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True):
         quarantine_path=str(quarantine_path),
         candidate_uuid=candidate_uuid,
         device_udid="test-device",
-        full_backup=True,
+        full_backup=full_backup,
         previous_uuid=previous_uuid,
     )
     manager.register_candidate(tx)
@@ -332,3 +334,55 @@ def test_recovery_after_previous_restore_rename_before_phase_write(tmp_path: Pat
     assert Path(tx.active_path).is_dir()
     assert Path(tx.rejected_path).is_dir()
     assert store.load().transaction is None
+
+
+def test_incremental_candidate_requires_matching_parent_and_does_not_advance_full_clock(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, full_backup=False)
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_a_at is None
+
+
+def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    txid = str(uuid4())
+    previous_uuid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate_path = root / ".staging" / txid
+    candidate_path.parent.mkdir()
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=False,
+        parent_uuid=str(uuid4()),
+    )
+    active_path = root / "Backup-A"
+    make_generation(
+        active_path,
+        generation_uuid=previous_uuid,
+        transaction_id=str(uuid4()),
+    )
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(root, store, FakeStorageGuard(root))
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=False,
+        previous_uuid=previous_uuid,
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.register_candidate(tx)
+    assert store.load().transaction is None
+    assert active_path.is_dir()
+    assert candidate_path.is_dir()
