@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import time
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -26,6 +27,10 @@ class BackupTimeoutError(BackupToolError):
 
 class ShutdownIncompleteError(BackupToolError):
     """The backup process group could not be proven stopped and reaped."""
+
+
+class BackupInterruptedError(BackupToolError):
+    """The backup was interrupted by a controlled service or operator signal."""
 
 
 @dataclass(frozen=True)
@@ -163,6 +168,21 @@ class PymobiledeviceBackupTool:
 
         started = self.monotonic()
         next_space_check = started
+        previous_handlers: dict[int, object] = {}
+
+        def handle_signal(signum, frame):
+            stop_process_group(
+                process,
+                graceful_seconds=self.config.graceful_stop_seconds,
+                terminate_seconds=self.config.terminate_seconds,
+                kill_reap_seconds=self.config.kill_reap_seconds,
+            )
+            raise BackupInterruptedError(f"backup interrupted by signal {signum}")
+
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers[signum] = signal.getsignal(signum)
+                signal.signal(signum, handle_signal)
         try:
             while True:
                 return_code = process.poll()
@@ -222,3 +242,6 @@ class PymobiledeviceBackupTool:
                     kill_reap_seconds=self.config.kill_reap_seconds,
                 )
             raise
+        finally:
+            for signum, previous_handler in previous_handlers.items():
+                signal.signal(signum, previous_handler)
