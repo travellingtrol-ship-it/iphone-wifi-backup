@@ -62,11 +62,13 @@ class TransactionManager:
         state_store: StateStore,
         storage_guard: StorageGuard,
         verification_runner: Callable[[Path, str], object],
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ):
         self.root = Path(root)
         self.state_store = state_store
         self.storage_guard = storage_guard
         self.verification_runner = verification_runner
+        self.clock = clock
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -456,7 +458,9 @@ class TransactionManager:
                 self._verify_candidate(tx, tx.active_path)
                 if tx.previous_uuid is not None:
                     self._assert_previous(tx, tx.rollback_path)
-                now = datetime.now(timezone.utc)
+                now = self.clock()
+                if now.tzinfo is None or now.utcoffset() is None:
+                    raise TransactionError("transaction clock must return a timezone-aware timestamp")
 
                 def commit(state: PersistentState) -> PersistentState:
                     current = state.transaction
