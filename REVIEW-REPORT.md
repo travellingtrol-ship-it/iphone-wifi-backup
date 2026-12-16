@@ -1,4 +1,4 @@
-# Technical review report — 0.2.0-rc10
+# Technical review report — 0.2.0-rc11
 
 Updated: 15 December 2026
 
@@ -91,3 +91,17 @@ The two architectural limitations remain: incremental backups modify their activ
 - Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
 
 RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+
+
+## RC11 corrections from independent RC10 reviews (2026-12-16)
+
+RC10 was not a passing candidate. Its Python syntax compilation passed, but the GitHub Actions unit-test job failed (run 49656011142). Qodo and CodeRabbit independently identified a displaced `verify_backup` patch decorator in `test_iphone_backup.py`; the decorator had been attached to the new inspection test instead of the verification-failure test. RC11 moves it back to the intended test.
+
+Additional RC10 review corrections:
+
+1. The invalid-timezone regression test now expects `ZoneInfoNotFoundError`, mocks verification to succeed if reached, and asserts verification is not called before timezone validation. This prevents an unrelated verification error from satisfying the test.
+2. Recovery inspection now preserves and emits the transaction/recovery ID if reading the installed target's marker raises an I/O error. The affected `previous_already_restored` check is reported as indeterminate (`null`) with a diagnostic; independent rollback eligibility can still be evaluated against the recorded previous generation. If the previous/staging identity check itself encounters an I/O error, rollback eligibility is reported as indeterminate rather than aborting the inspection output.
+3. Timezone validation is now limited to acceptance operations that actually need to create a new completion timestamp, and that timestamp is computed before verification or filesystem mutation. `restore_previous` remains timezone-independent.
+4. The test-results record distinguishes the failed RC10 CI run from the earlier RC9 81-test baseline. RC11 results are recorded only after CI completes.
+
+RC11 validation status is pending its own GitHub Actions run. Tests use synthetic directories and mocks; no physical iPhone, backup SSD, power-loss, unattended service, interrupted Wi-Fi transfer, or restore test is performed by CI.
