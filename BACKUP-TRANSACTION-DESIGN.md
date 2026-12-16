@@ -100,3 +100,74 @@ The RC12 test that asserts previous is deleted by run_backup before main saves s
 6. Obtain Gemini and Claude architecture reviews only if authenticated integrations are available; record unavailable channels honestly.
 7. Only after the final reviewed candidate exists, create HANDOVER.txt and a standalone script byte-identical to the reviewed source.
 8. Keep the branch unmerged and the system uninstalled until the user separately approves the next stage.
+
+## 11. Architecture review amendment — 2026-12-16
+
+Review evidence on the original RFC commit `0358c123402c62b3b900abba61642d04d3b25a84`:
+- CodeRabbit completed an architecture review (review submitted 2026-12-16 08:52:53 UTC; four unresolved inline findings: three Major, one Minor). Its summary rated architecture risk Low, but that aggregate label does not override the concrete crash-consistency findings below.
+- Qodo completed a review on the same commit (comment 2026-12-16 08:48:11 UTC): zero bugs, rule violations or requirement gaps reported.
+- Qodo's clean result is independent evidence, not proof that the RFC is correct. CodeRabbit's four actionable findings are accepted into this amendment. No implementation has been changed.
+
+### 11.1 Candidate durability is a commit prerequisite
+The earlier parent-directory fsync requirement is insufficient. A directory fsync persists namespace changes; it does not necessarily flush every candidate file's data or every nested directory entry.
+
+Before COMMITTED, perform a candidate durability barrier on the mounted target filesystem:
+1. Walk the complete candidate without following symlinks; reject unexpected file types, path escapes, missing entries and identity changes.
+2. Open and fsync every regular payload file after the backup writer has closed it; fsync directories bottom-up, including the candidate root and relevant parent directories.
+3. Request the filesystem-wide durability operation available on the supported Linux/filesystem combination (for example syncfs) and fail closed on any error.
+4. Re-read and validate candidate identity and required verification evidence after the barrier.
+5. Record the barrier method, filesystem type, completion time and result in the transaction evidence before allowing COMMITTED.
+
+This is an operating-system/filesystem durability barrier, not a guarantee against every SSD firmware or power-loss-protection failure. Supported filesystems and mount options must be explicit; unsupported or unverifiable configurations cannot pass the production gate. The previous generation remains intact if any barrier step fails.
+
+### 11.2 Revalidate after COMMITTED, before every retirement attempt
+COMMITTED means the scheduler credit and candidate generation identity have been atomically recorded internally. It does not authorise blind deletion.
+
+On every initial or resumed retirement attempt:
+- Validate the expected SSD mount/filesystem identity.
+- Validate that active is the exact committed candidate UUID and transaction ID.
+- Re-run the required verification level and confirm its recorded evidence corresponds to that candidate.
+- If the active candidate is missing, mismatched, unreadable or fails verification, preserve the rollback generation/quarantine and enter NEEDS_OPERATOR. Do not automatically roll back and do not delete anything.
+- Only after these checks may the rollback generation be atomically renamed into a transaction-specific quarantine. Once quarantined it is logically retired and never rollback-eligible.
+
+The check and the retirement rename occur under the same exclusive lock. The protocol must still handle external removal or I/O failure between operations by stopping and retaining transaction evidence.
+
+### 11.3 Explicit durable rollback sub-state machine
+Replace the single implicit rollback operation with recorded, restartable phases:
+- ROLLBACK_INTENT: record transaction ID, expected candidate UUID, expected previous UUID and exact paths.
+- CANDIDATE_REJECT_INTENT: persist intent before moving active candidate to rejected.
+- CANDIDATE_REJECTED: after rename, fsync SSD parent and record observed UUID/path.
+- PREVIOUS_RESTORE_INTENT: persist intent before moving previous back to active.
+- PREVIOUS_RESTORED: after rename, fsync SSD parent and record observed UUID/path.
+- ROLLED_BACK: atomically persist final rollback result and scheduler state that leaves the failed full refresh pending.
+
+On restart, reconcile each cut from both journal and observed paths:
+- If candidate is already at rejected and previous remains at rollback path, validate both UUIDs and continue restore.
+- If previous is active and candidate is rejected, validate active previous UUID and candidate rejected UUID, then record ROLLED_BACK.
+- If a rename happened but its phase write did not, infer progress only when the exact expected UUIDs and unique paths make the state unambiguous; fsync the parent before recording the inferred phase.
+- If identities are absent, duplicated, mismatched or paths conflict, preserve every extant path and enter NEEDS_OPERATOR. Never guess based on directory names alone.
+
+Each rename is preceded by a durable intent and followed by a parent-directory fsync before advancing the journal. Tests must inject crashes immediately before and after each rename and each phase write.
+
+### 11.4 Storage reserve is monitored during transfer
+Preserve the preflight reserve check and monitor free space throughout both full and incremental transfers. If available space crosses below 50 GiB during a transfer:
+- Request a controlled stop from the backup subprocess and wait for it to exit; escalate only through the defined process-group shutdown protocol.
+- Mark the candidate incomplete and never promote it.
+- Preserve the existing active and previous generations; retain or quarantine partial staging under an identifiable incomplete transaction for later cleanup.
+- Record the interruption and alert through the shared once-daily alert throttle.
+- Recheck free space before any retry.
+
+At 50–100 GiB, transfers may proceed under the existing warning policy, with monitoring continuing. The 100 GiB alert threshold and once-per-day combined email/iPhone alert remain unchanged.
+
+### 11.5 Revised commit and recovery invariants
+1. No candidate becomes COMMITTED until payload and directory durability barriers and the required verification have succeeded.
+2. Before COMMITTED, the previous known-good generation remains untouched and independently recoverable.
+3. After COMMITTED, scheduler credit remains; retirement is conditional on revalidating the exact active candidate each time.
+4. A failed post-commit validation preserves the previous generation and requires operator resolution; it never triggers automatic rollback.
+5. Quarantine is never a rollback source; partial deletion is resumable garbage collection only.
+6. Every rollback namespace mutation has a durable intent, identity validation, parent fsync and restart rule.
+7. Below 50 GiB during transfer, stop safely and preserve all known-good data.
+8. Any ambiguous cross-domain state fails closed: no destructive SSD mutation.
+
+### 11.6 Revised design gate
+This amendment materially changes the RFC. Request a fresh architecture-only review from both CodeRabbit and Qodo against the new head. Implementation must wait until those reviews are complete and their valid findings are incorporated. The implementation must provide evidence that the actual backup tool's file-close semantics and the selected filesystem permit the specified durability barrier; otherwise the design must use a different verified mechanism or explicitly narrow its assurance claim.
