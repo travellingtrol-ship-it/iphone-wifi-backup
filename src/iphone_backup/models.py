@@ -43,8 +43,11 @@ class TransactionPhase(StrEnum):
     RETIRING = "RETIRING"
     DONE = "DONE"
     ROLLBACK_INTENT = "ROLLBACK_INTENT"
-    ROLLBACK_CANDIDATE_PARKED = "ROLLBACK_CANDIDATE_PARKED"
-    ROLLBACK_PREVIOUS_RESTORED = "ROLLBACK_PREVIOUS_RESTORED"
+    CANDIDATE_REJECT_INTENT = "CANDIDATE_REJECT_INTENT"
+    CANDIDATE_REJECTED = "CANDIDATE_REJECTED"
+    PREVIOUS_RESTORE_INTENT = "PREVIOUS_RESTORE_INTENT"
+    PREVIOUS_RESTORED = "PREVIOUS_RESTORED"
+    ROLLED_BACK = "ROLLED_BACK"
     NEEDS_OPERATOR = "NEEDS_OPERATOR"
 
 
@@ -129,9 +132,12 @@ class TransactionRecord:
     slot: Slot
     phase: TransactionPhase
     candidate_path: str
+    active_path: str
+    rollback_path: str
+    rejected_path: str
+    quarantine_path: str
     candidate_uuid: str
     previous_uuid: str | None = None
-    rejected_path: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
 
@@ -139,10 +145,12 @@ class TransactionRecord:
         _uuid(self.transaction_id, "transaction_id")
         _uuid(self.candidate_uuid, "candidate_uuid")
         _uuid(self.previous_uuid, "previous_uuid", optional=True)
-        if not self.candidate_path or not self.candidate_path.startswith("/"):
-            raise ModelError("candidate_path must be an absolute path")
-        if self.rejected_path is not None and not self.rejected_path.startswith("/"):
-            raise ModelError("rejected_path must be an absolute path")
+        paths = (self.candidate_path, self.active_path, self.rollback_path,
+                 self.rejected_path, self.quarantine_path)
+        if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
+            raise ModelError("all transaction paths must be absolute paths")
+        if len(set(paths)) != len(paths):
+            raise ModelError("transaction paths must be distinct")
         if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise ModelError("created_at must be a timezone-aware datetime")
 
@@ -152,26 +160,33 @@ class TransactionRecord:
             "slot": self.slot.value,
             "phase": self.phase.value,
             "candidate_path": self.candidate_path,
+            "active_path": self.active_path,
+            "rollback_path": self.rollback_path,
+            "rejected_path": self.rejected_path,
+            "quarantine_path": self.quarantine_path,
             "candidate_uuid": str(UUID(self.candidate_uuid)),
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
-            "rejected_path": self.rejected_path,
             "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
             "verification": self.verification.to_dict(),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
-        _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "candidate_uuid",
-                     "previous_uuid", "rejected_path", "created_at", "verification"}, "transaction")
+        _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
+                     "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
+                     "previous_uuid", "created_at", "verification"}, "transaction")
         try:
             return cls(
                 transaction_id=data["transaction_id"],
                 slot=Slot(data["slot"]),
                 phase=TransactionPhase(data["phase"]),
                 candidate_path=data["candidate_path"],
+                active_path=data["active_path"],
+                rollback_path=data["rollback_path"],
+                rejected_path=data["rejected_path"],
+                quarantine_path=data["quarantine_path"],
                 candidate_uuid=data["candidate_uuid"],
                 previous_uuid=data.get("previous_uuid"),
-                rejected_path=data.get("rejected_path"),
                 created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
                 verification=VerificationEvidence.from_dict(data.get("verification", {})),
             )
