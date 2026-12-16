@@ -111,6 +111,8 @@ class WorkingCopyBuilder:
                 src_opened = os.fstat(src_fd)
                 if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                     raise WorkingCopyError("incremental source changed while opening")
+                if os.listxattr(src_fd):
+                    raise WorkingCopyError("extended attributes in incremental source are not supported")
                 count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev)
                 os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
                 os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
@@ -162,6 +164,8 @@ class WorkingCopyBuilder:
                     opened = os.fstat(child_source)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                         raise WorkingCopyError(f"source directory changed during copy: {name}")
+                    if os.listxattr(child_source):
+                        raise WorkingCopyError(f"extended attributes are unsupported: {name}")
                     sub_count, sub_bytes = self._copy_directory(child_source, child_destination, root_device)
                     os.fchmod(child_destination, stat.S_IMODE(source_info.st_mode))
                     os.utime(child_destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
@@ -188,6 +192,8 @@ class WorkingCopyBuilder:
                     opened = os.fstat(src_file)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino) or opened.st_nlink != 1:
                         raise WorkingCopyError(f"source file changed during copy: {name}")
+                    if os.listxattr(src_file):
+                        raise WorkingCopyError(f"extended attributes are unsupported: {name}")
                     while True:
                         block = os.read(src_file, 1024 * 1024)
                         if not block:
@@ -203,6 +209,7 @@ class WorkingCopyBuilder:
                     if (
                         after.st_size != source_info.st_size
                         or after.st_mtime_ns != source_info.st_mtime_ns
+                        or after.st_ctime_ns != source_info.st_ctime_ns
                         or copied_file != source_info.st_size
                     ):
                         raise WorkingCopyError(f"source file changed while copying: {name}")
@@ -212,6 +219,18 @@ class WorkingCopyBuilder:
                 finally:
                     os.close(src_file)
                     os.close(dst_file)
+                verify_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=destination_fd)
+                try:
+                    copied_digest = hashlib.sha256()
+                    while True:
+                        block = os.read(verify_fd, 1024 * 1024)
+                        if not block:
+                            break
+                        copied_digest.update(block)
+                finally:
+                    os.close(verify_fd)
+                if copied_digest.digest() != digest.digest():
+                    raise WorkingCopyError(f"destination content hash mismatch: {name}")
                 file_count += 1
                 byte_count += copied_file
             else:
