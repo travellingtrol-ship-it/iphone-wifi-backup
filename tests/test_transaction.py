@@ -248,10 +248,20 @@ def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path
     ))
     marker_path = Path(tx.active_path) / ".iphone-backup-generation.json"
     marker_path.unlink()
-    make_generation(
+    write_marker(
         Path(tx.active_path),
-        generation_uuid=str(uuid4()),
-        transaction_id=str(uuid4()),
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid="test-device",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=evidence(),
+        ),
     )
     with pytest.raises(NeedsOperatorError):
         manager.recover()
