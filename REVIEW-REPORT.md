@@ -105,3 +105,8 @@ Additional RC10 review corrections:
 4. The test-results record distinguishes the failed RC10 CI run from the earlier RC9 81-test baseline. RC11 results are recorded only after CI completes.
 
 RC11 validation status is pending its own GitHub Actions run. Tests use synthetic directories and mocks; no physical iPhone, backup SSD, power-loss, unattended service, interrupted Wi-Fi transfer, or restore test is performed by CI.
+
+
+## RC11 automated validation result
+
+On 16 December 2026, GitHub Actions completed Python syntax compilation and all 85 automated unit tests successfully on commit `893c3931974daf6c44cb2ffcba28392e9ebc0cc6` (run 49734215894, Ubuntu 26.04.1, Python 3.12). The workflow uses temporary directories and mocks only. It does not validate physical iPhone, keyring, SSD power-loss, unattended service, interrupted Wi-Fi transfer, or restore behaviour. The report's RC11 review corrections above remain subject to fresh independent review.
