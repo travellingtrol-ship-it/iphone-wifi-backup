@@ -120,18 +120,29 @@ class TransactionManager:
     def _assert_candidate(
         self, tx: TransactionRecord, path_value: str, *, require_durability: bool = True
     ) -> GenerationMarker:
-        marker = self._marker(path_value)
+        try:
+            marker = self._marker(path_value)
+        except NeedsOperatorError as exc:
+            self._operator(tx, str(exc))
         if marker.generation_uuid != tx.candidate_uuid:
-            raise NeedsOperatorError(f"candidate UUID mismatch at {path_value}")
+            self._operator(tx, f"candidate UUID mismatch at {path_value}")
         if marker.transaction_id != tx.transaction_id or marker.slot is not tx.slot:
-            raise NeedsOperatorError(f"candidate transaction or slot mismatch at {path_value}")
+            self._operator(tx, f"candidate transaction or slot mismatch at {path_value}")
         if marker.device_udid != tx.device_udid or marker.full_backup != tx.full_backup:
-            raise NeedsOperatorError(f"candidate device identity or backup mode mismatch at {path_value}")
+            self._operator(tx, f"candidate device identity or backup mode mismatch at {path_value}")
+        if tx.full_backup and marker.parent_uuid is not None:
+            self._operator(tx, f"full candidate unexpectedly declares an incremental parent at {path_value}")
+        if not tx.full_backup and marker.parent_uuid != tx.previous_uuid:
+            self._operator(tx, f"incremental candidate lineage does not match previous generation at {path_value}")
         if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
-            raise NeedsOperatorError(f"candidate verification evidence changed at {path_value}")
+            self._operator(tx, f"candidate verification evidence changed at {path_value}")
         evidence = marker.verification
         if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
-            raise NeedsOperatorError(f"candidate lacks encrypted-manifest verification at {path_value}")
+            self._operator(tx, f"candidate lacks encrypted-manifest verification at {path_value}")
+        if require_durability and marker.durability is None:
+            self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
+        if tx.durability is not None and marker.durability != tx.durability:
+            self._operator(tx, f"candidate durability evidence changed at {path_value}")
         return marker
 
     def _verify_candidate(self, tx: TransactionRecord, path_value: str) -> None:
