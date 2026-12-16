@@ -179,11 +179,11 @@ class PymobiledeviceBackupTool:
             )
             raise BackupInterruptedError(f"backup interrupted by signal {signum}")
 
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGTERM, signal.SIGINT):
-                previous_handlers[signum] = signal.getsignal(signum)
-                signal.signal(signum, handle_signal)
         try:
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    previous_handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, handle_signal)
             while True:
                 return_code = process.poll()
                 if return_code is not None:
