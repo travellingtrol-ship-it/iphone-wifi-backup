@@ -33,13 +33,21 @@ class WorkingCopyResult:
 
 
 class WorkingCopyBuilder:
-    def __init__(self, backup_root: Path, storage_mount: Path, *, min_free_bytes: int = 50 * 1024**3):
+    def __init__(
+        self,
+        backup_root: Path,
+        storage_mount: Path,
+        *,
+        min_free_bytes: int = 50 * 1024**3,
+        free_space_probe=available_bytes,
+    ):
         self.backup_root = Path(backup_root)
         self.storage_mount = Path(storage_mount)
         self.min_free_bytes = min_free_bytes
+        self.free_space_probe = free_space_probe
 
     def _check_space(self) -> None:
-        free = available_bytes(self.storage_mount)
+        free = self.free_space_probe(self.storage_mount)
         if free < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
                 f"working-copy operation stopped below 50 GiB reserve ({free} bytes free)"
@@ -94,7 +102,7 @@ class WorkingCopyBuilder:
 
         estimated = self.estimate_bytes(source)
         self._check_space()
-        free = available_bytes(self.storage_mount)
+        free = self.free_space_probe(self.storage_mount)
         if free - estimated < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
                 f"insufficient reserve for independent copy: need {estimated} bytes plus 50 GiB"
