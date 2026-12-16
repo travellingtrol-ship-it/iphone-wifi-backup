@@ -15,8 +15,11 @@ from iphone_backup.verification import (
 
 def make_backup(path: Path, *, encrypted: bool = True) -> Path:
     path.mkdir()
-    for name in ("Status.plist", "Info.plist"):
-        (path / name).write_bytes(plistlib.dumps({"State": "Complete"}))
+    (path / "Status.plist").write_bytes(plistlib.dumps({"State": "Complete"}))
+    (path / "Info.plist").write_bytes(plistlib.dumps({
+        "Unique Identifier": "device-1",
+        "Target Identifier": "device-1",
+    }))
     (path / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": encrypted}))
     (path / "Manifest.db").write_bytes(b"encrypted database placeholder")
     return path
