@@ -82,7 +82,7 @@ def test_none_verification_cannot_claim_manifest_success() -> None:
 
 
 def test_transaction_path_must_be_absolute() -> None:
-    with pytest.raises(ModelError, match="absolute path"):
+    with pytest.raises(ModelError, match="all transaction paths must be absolute"):
         TransactionRecord(
             transaction_id=str(uuid4()),
             slot=Slot.A,
