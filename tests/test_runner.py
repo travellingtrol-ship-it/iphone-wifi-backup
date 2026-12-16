@@ -33,6 +33,10 @@ class FakeVerifier:
     def __init__(self, config):
         self.config = config
 
+    def open_backup(self, path, device_udid=None):
+        assert device_udid == self.config.device_udid
+        return SimpleNamespace(iter_files=lambda: iter(()))
+
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return VerificationEvidence(
