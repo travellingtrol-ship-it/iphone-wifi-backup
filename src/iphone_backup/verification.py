@@ -84,8 +84,8 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
-    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
-        """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""
+    def open_backup(self, backup_directory: Path, device_udid: str | None = None):
+        """Open a device-matched encrypted backup using the keyring password."""
         backup_directory = Path(backup_directory)
         expected_udid = device_udid or self.config.device_udid
         if expected_udid != self.config.device_udid:
@@ -121,10 +121,22 @@ class EncryptedBackupVerifier:
         try:
             from pyiosbackup import Backup
             backup = Backup.from_path(backup_directory, password)
-            file_count = sum(1 for _ in backup.iter_files())
+            if backup.target_identifier.casefold() != expected_udid.casefold():
+                raise VerificationError("decrypted backup manifest identifies a different iPhone")
+            return backup
+        except VerificationError:
+            raise
         except Exception as exc:
             # Avoid propagating library exception text that might include sensitive metadata.
             raise VerificationError(f"encrypted manifest could not be decrypted ({type(exc).__name__})") from exc
+
+    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
+        """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""
+        backup = self.open_backup(backup_directory, device_udid)
+        try:
+            file_count = sum(1 for _ in backup.iter_files())
+        except Exception as exc:
+            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
         if file_count <= 0:
             raise VerificationError("decrypted backup manifest contains no files")
 
