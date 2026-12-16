@@ -377,6 +377,7 @@ class TransactionManager:
                     scheduler = replace(
                         scheduler,
                         last_success_at=now,
+                        last_slot=tx.slot,
                         last_full_a_at=now if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at,
                         last_full_b_at=now if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at,
                         pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
