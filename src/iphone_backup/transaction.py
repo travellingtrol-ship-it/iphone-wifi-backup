@@ -380,7 +380,9 @@ class TransactionManager:
             return
         if self._exists(tx.rollback_path):
             self._operator(tx, "both rollback and quarantine paths exist during retirement")
-        self._assert_previous(tx, tx.quarantine_path)
+        marker_path = path / ".iphone-backup-generation.json"
+        if marker_path.exists() or marker_path.is_symlink():
+            self._assert_previous(tx, tx.quarantine_path)
         self._delete_generation_tree(path, tx.previous_uuid or "", tx.slot)
 
     def _delete_generation_tree(self, root: Path, expected_uuid: str, slot: Slot) -> None:
