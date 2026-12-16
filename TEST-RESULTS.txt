@@ -1,8 +1,9 @@
 Release candidate: 0.2.0-rc11
-RC11 Python syntax compilation: PENDING (GitHub Actions)
-RC11 unit test suite: PENDING (GitHub Actions)
-RC11 tested code commit: pending
-RC11 CI run: pending
+Python syntax compilation: PASSED (GitHub Actions, Python 3.12)
+Unit test suite: PASSED (85 tests)
+Tested code commit: 893c3931974daf6c44cb2ffcba28392e9ebc0cc6
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49734215894
+CI operating system: Ubuntu 26.04.1
 Execution mode: automated unit/simulation tests; temporary directories and mocks only
 Physical iPhone / keyring / backup SSD: NOT USED
 SSD power-loss durability test: NOT RUN
@@ -34,4 +35,12 @@ License: GPL-3.0-or-later
 - Recovery inspection preserves the transaction ID when the installed target marker is unreadable, reports the affected restored-target check as indeterminate, and continues independent rollback eligibility assessment.
 - Timezone validation is restricted to acceptance paths that need a new timestamp and happens before verification or filesystem mutation; restore_previous is timezone-independent.
 
-RC11's own test count, tested commit, and CI result will be entered only after its workflow completes. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+## RC11 validation
+
+- Python syntax compilation passed.
+- All 85 automated unit tests passed.
+- Tested commit: 893c3931974daf6c44cb2ffcba28392e9ebc0cc6.
+- GitHub Actions run: 49734215894.
+- This is simulation/unit-test evidence only; it does not validate physical device, SSD, unattended, interruption/resume, or restore behaviour.
+
+Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
