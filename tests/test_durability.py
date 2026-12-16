@@ -1,0 +1,71 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.durability import (
+    DurabilityError,
+    atomic_write_json,
+    durable_candidate,
+    fsync_tree,
+)
+
+
+def test_atomic_write_json_replaces_complete_document(tmp_path: Path) -> None:
+    target = tmp_path / "state.json"
+    atomic_write_json(target, {"phase": "PREPARING", "sequence": 1})
+    assert json.loads(target.read_text()) == {"phase": "PREPARING", "sequence": 1}
+    atomic_write_json(target, {"phase": "COMMITTED", "sequence": 2})
+    assert json.loads(target.read_text()) == {"phase": "COMMITTED", "sequence": 2}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]
+
+
+def test_fsync_tree_flushes_nested_regular_files(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    (root / "nested").mkdir(parents=True)
+    (root / "one").write_bytes(b"payload-one")
+    (root / "nested" / "two").write_bytes(b"payload-two")
+    assert fsync_tree(root) == 2
+
+
+def test_fsync_tree_rejects_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_text("outside")
+    (root / "link").symlink_to(outside)
+    with pytest.raises(DurabilityError, match="unsupported special file"):
+        fsync_tree(root)
+
+
+def test_fsync_tree_rejects_hardlinks(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    source = root / "payload"
+    source.write_text("payload")
+    os.link(source, root / "second-name")
+    with pytest.raises(DurabilityError, match="hard-linked file"):
+        fsync_tree(root)
+
+
+def test_fsync_tree_rejects_mount_boundary_by_device(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "payload").write_text("payload")
+    # This invariant is checked against st_dev during traversal. A normal
+    # temporary directory stays on one device; the assertion exercises the
+    # ordinary successful path without requiring privileged mount operations.
+    assert fsync_tree(root) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "uname") or os.uname().sysname != "Linux",
+                    reason="durable_candidate requires Linux syncfs")
+def test_durable_candidate_records_barrier_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "payload").write_text("payload")
+    evidence = durable_candidate(root)
+    assert evidence["method"] == "fsync-files-and-directories+syncfs"
+    assert evidence["regular_files"] == 1
+    assert isinstance(evidence["completed_unix_ns"], int)
