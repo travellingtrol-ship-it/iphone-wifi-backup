@@ -27,6 +27,7 @@ def sample_state() -> PersistentState:
         rejected_path="/mnt/backup/.rejected/tx-1",
         quarantine_path="/mnt/backup/.quarantine/tx-1",
         candidate_uuid=str(uuid4()),
+        full_backup=True,
         previous_uuid=str(uuid4()),
         created_at=now,
         verification=VerificationEvidence(
@@ -92,6 +93,7 @@ def test_transaction_path_must_be_absolute() -> None:
             rejected_path="/mnt/backup/.rejected/tx",
             quarantine_path="/mnt/backup/.quarantine/tx",
             candidate_uuid=str(uuid4()),
+            full_backup=True,
         )
 
 
