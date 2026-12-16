@@ -273,3 +273,4 @@ def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path
         manager.recover()
     assert Path(tx.rollback_path).is_dir()
     assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
