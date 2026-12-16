@@ -356,14 +356,6 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
     previous_uuid = str(uuid4())
     candidate_uuid = str(uuid4())
     candidate_path = root / ".staging" / txid
-    candidate_path.parent.mkdir()
-    make_generation(
-        candidate_path,
-        generation_uuid=candidate_uuid,
-        transaction_id=txid,
-        full_backup=False,
-        parent_uuid=str(uuid4()),
-    )
     active_path = root / "Backup-A"
     make_generation(
         active_path,
@@ -389,9 +381,19 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
         full_backup=False,
         previous_uuid=previous_uuid,
     )
+    manager.begin_preparing(tx)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=False,
+        parent_uuid=str(uuid4()),
+    )
     with pytest.raises(NeedsOperatorError):
         manager.register_candidate(tx)
-    assert store.load().transaction is None
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
     assert active_path.is_dir()
     assert candidate_path.is_dir()
 
