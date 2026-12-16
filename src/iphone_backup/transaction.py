@@ -53,10 +53,17 @@ _VERIFIED_LEVELS = {
 class TransactionManager:
     """Filesystem transaction engine driven by persisted phase and UUID evidence."""
 
-    def __init__(self, root: Path, state_store: StateStore, storage_guard: StorageGuard):
+    def __init__(
+        self,
+        root: Path,
+        state_store: StateStore,
+        storage_guard: StorageGuard,
+        verification_runner: Callable[[Path, str], object],
+    ):
         self.root = Path(root)
         self.state_store = state_store
         self.storage_guard = storage_guard
+        self.verification_runner = verification_runner
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -120,6 +127,21 @@ class TransactionManager:
             raise NeedsOperatorError(f"candidate lacks encrypted-manifest verification at {path_value}")
         return marker
 
+    def _verify_candidate(self, tx: TransactionRecord, path_value: str) -> None:
+        marker = self._assert_candidate(tx, path_value)
+        try:
+            actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
+        if not hasattr(actual, "level") or not hasattr(actual, "manifest_ok") or not hasattr(actual, "file_count"):
+            self._operator(tx, "verification runner returned an invalid evidence object")
+        if actual.level not in _VERIFIED_LEVELS or not actual.manifest_ok:
+            self._operator(tx, "fresh encrypted-manifest verification failed")
+        if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
+            self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
+        if actual.level != marker.verification.level:
+            self._operator(tx, "fresh verification assurance level differs from recorded candidate evidence")
+
     def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
         if tx.previous_uuid is None:
             raise NeedsOperatorError("transaction has no previous generation identity")
@@ -175,6 +197,7 @@ class TransactionManager:
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
         candidate_marker = self._assert_candidate(tx, tx.candidate_path)
+        self._verify_candidate(tx, tx.candidate_path)
         if self._exists(tx.active_path):
             if tx.previous_uuid is None:
                 raise TransactionError("active generation exists but transaction has no previous UUID")
@@ -190,6 +213,7 @@ class TransactionManager:
         barrier = durable_candidate(self._path(tx.candidate_path, must_exist=True), filesystem_type=filesystem_type)
         self._validate_storage()
         candidate_marker = self._assert_candidate(tx, tx.candidate_path)
+        self._verify_candidate(tx, tx.candidate_path)
         durability = DurabilityEvidence(
             method=str(barrier["method"]),
             filesystem_type=str(barrier["filesystem_type"]),
@@ -337,7 +361,7 @@ class TransactionManager:
             if tx.phase is TransactionPhase.INSTALLED_VERIFIED:
                 if tx.durability is None:
                     self._operator(tx, "candidate has no recorded filesystem durability barrier")
-                self._assert_candidate(tx, tx.active_path)
+                self._verify_candidate(tx, tx.active_path)
                 if tx.previous_uuid is not None:
                     self._assert_previous(tx, tx.rollback_path)
                 now = datetime.now(timezone.utc)
@@ -378,6 +402,8 @@ class TransactionManager:
             raise TransactionError(f"cannot advance forward from {tx.phase.value}")
 
     def _continue_retirement(self, tx: TransactionRecord) -> str:
+        self._validate_storage()
+        self._verify_candidate(tx, tx.active_path)
         while True:
             self._validate_storage()
             self._assert_candidate(tx, tx.active_path)
