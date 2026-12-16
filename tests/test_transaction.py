@@ -407,3 +407,108 @@ def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
     assert Path(tx.candidate_path).is_dir()
     assert store.load().transaction is not None
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidate(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(root / ".staging" / txid / "device-1"),
+        active_path=str(root / "Backup-A" / "device-1"),
+        rollback_path=str(root / ".rollback" / txid / "device-1"),
+        rejected_path=str(root / ".rejected" / txid / "device-1"),
+        quarantine_path=str(root / ".quarantine" / txid / "device-1"),
+        candidate_uuid=str(uuid4()),
+        device_udid="device-1",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate = Path(tx.candidate_path)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    with pytest.raises(Exception, match="confirmed writer exit"):
+        manager.abort_preparing(writer_stopped=False)
+    assert candidate.is_dir()
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not candidate.exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    make_generation(
+        candidate,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=True,
+    )
+    assert manager.recover() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+
+
+def test_recovery_marks_unmarked_preparing_candidate_for_operator(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=str(uuid4()),
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    assert (candidate / "partial").exists()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
