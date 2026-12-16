@@ -1,0 +1,70 @@
+import threading
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.models import PersistentState
+from iphone_backup.state_store import (
+    StateConflictError,
+    StateCorruptError,
+    StateStore,
+)
+
+
+def test_missing_state_loads_initial_value_and_first_save_uses_revision_one(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    assert store.load() == PersistentState()
+    saved = store.save(PersistentState(), expected_revision=None)
+    assert saved.revision == 1
+    assert store.load() == saved
+
+
+def test_compare_and_swap_rejects_stale_revision(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    first = store.save(PersistentState(), expected_revision=None)
+    with pytest.raises(StateConflictError, match="state revision changed"):
+        store.save(PersistentState(), expected_revision=None)
+    second = store.save(first, expected_revision=first.revision)
+    assert second.revision == 2
+
+
+def test_update_serializes_concurrent_writers(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    workers = 5
+    iterations = 8
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            store = StateStore(path)
+            for _ in range(iterations):
+                store.update(lambda state: state)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert all(not thread.is_alive() for thread in threads)
+    assert StateStore(path).load().revision == workers * iterations
+
+
+def test_state_symlink_is_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    state = tmp_path / "state.json"
+    state.symlink_to(target)
+    with pytest.raises(StateCorruptError, match="single-link regular file"):
+        StateStore(state).load()
+
+
+def test_malformed_json_is_rejected_without_overwriting(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("{broken")
+    with pytest.raises(StateCorruptError, match="not valid JSON"):
+        StateStore(path).update(lambda state: state)
+    assert path.read_text() == "{broken"
