@@ -22,6 +22,7 @@ from .models import (
     Slot,
     TransactionPhase,
     TransactionRecord,
+    VerificationEvidence,
     VerificationLevel,
 )
 from .state_store import StateStore, StateStoreError
@@ -133,7 +134,7 @@ class TransactionManager:
             actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
         except Exception as exc:
             raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
-        if not hasattr(actual, "level") or not hasattr(actual, "manifest_ok") or not hasattr(actual, "file_count"):
+        if not isinstance(actual, VerificationEvidence):
             self._operator(tx, "verification runner returned an invalid evidence object")
         if actual.level not in _VERIFIED_LEVELS or not actual.manifest_ok:
             self._operator(tx, "fresh encrypted-manifest verification failed")
