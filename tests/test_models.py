@@ -4,6 +4,7 @@ from uuid import uuid4
 import pytest
 
 from iphone_backup.models import (
+    DurabilityEvidence,
     ModelError,
     PersistentState,
     SchedulerState,
@@ -31,6 +32,12 @@ def sample_state() -> PersistentState:
         full_backup=True,
         previous_uuid=str(uuid4()),
         created_at=now,
+        durability=DurabilityEvidence(
+            method="fsync-files-and-directories+syncfs",
+            filesystem_type="ext4",
+            regular_files=121,
+            completed_at=now,
+        ),
         verification=VerificationEvidence(
             level=VerificationLevel.ENCRYPTED_MANIFEST,
             verified_at=now,
@@ -53,6 +60,8 @@ def test_state_round_trip_preserves_transaction_and_scheduler() -> None:
     assert restored.revision == 7
     assert restored.transaction is not None
     assert restored.transaction.phase is TransactionPhase.CANDIDATE_READY
+    assert restored.transaction.durability is not None
+    assert restored.transaction.durability.filesystem_type == "ext4"
     assert restored.scheduler.pending_slot is Slot.B
 
 
