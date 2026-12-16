@@ -107,7 +107,7 @@ def make_config(tmp_path: Path) -> BackupConfig:
 
 
 def make_runner(config: BackupConfig) -> BackupRunner:
-    runner = make_runner(config)
+    runner = BackupRunner(config)
     runner.notifications_configured = True
     runner.alerts.daily_alert = lambda free, now: []
     return runner
@@ -130,7 +130,7 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
 ) -> None:
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
-    runner = BackupRunner(config)
+    runner = make_runner(config)
     start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
     runner.transaction_manager.clock = lambda: start
@@ -164,7 +164,7 @@ def test_runner_keeps_slot_pending_when_phone_is_unavailable(
 ) -> None:
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
-    runner = BackupRunner(config)
+    runner = make_runner(config)
     runner.discovery.device = None
     now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
@@ -180,7 +180,7 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
 ) -> None:
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
-    runner = BackupRunner(config)
+    runner = make_runner(config)
     original_run = FakeBackupTool.run
 
     def failing_run(self, destination_parent, *, full, storage_mount):
