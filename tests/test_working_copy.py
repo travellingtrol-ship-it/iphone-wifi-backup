@@ -121,7 +121,7 @@ def test_working_copy_cleans_partial_destination_when_space_drops(tmp_path: Path
     source = create_source(root)
     destination = root / ".staging" / "tx" / "device-1"
     destination.parent.mkdir(parents=True)
-    checks = iter([1000, 1000, 0, 0, 0])
+    checks = iter([1000, 1000, 1000, 0, 0, 0])
     builder = WorkingCopyBuilder(
         root, root, min_free_bytes=100,
         free_space_probe=lambda path: next(checks, 0),
