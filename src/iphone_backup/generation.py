@@ -32,7 +32,7 @@ class GenerationMarker:
     backup_format: str
     tool_version: str
     created_at: datetime
-    full_backup: bool
+    full_backup: bool | None
     parent_uuid: str | None
     verification: VerificationEvidence
 
@@ -52,8 +52,12 @@ class GenerationMarker:
             raise GenerationError("tool_version is required")
         if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise GenerationError("created_at must be timezone-aware")
-        if not isinstance(self.full_backup, bool):
-            raise GenerationError("full_backup must be boolean")
+        if self.full_backup is not None and not isinstance(self.full_backup, bool):
+            raise GenerationError("full_backup must be boolean or null")
+        if not isinstance(self.slot, Slot):
+            raise GenerationError("slot must be a Slot")
+        if not isinstance(self.verification, VerificationEvidence):
+            raise GenerationError("verification must be VerificationEvidence")
 
     def to_dict(self) -> dict[str, Any]:
         return {
