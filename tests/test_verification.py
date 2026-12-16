@@ -99,3 +99,14 @@ def test_verifier_rejects_wrong_device_identity(tmp_path: Path) -> None:
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
     with pytest.raises(VerificationError, match="differs from verifier configuration"):
         verifier.verify(backup_path, device_udid="device-2")
+
+
+def test_verifier_rejects_symlinked_manifest_metadata(tmp_path: Path) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    target = tmp_path / "outside.plist"
+    target.write_bytes(plistlib.dumps({"IsEncrypted": True}))
+    (backup_path / "Manifest.plist").unlink()
+    (backup_path / "Manifest.plist").symlink_to(target)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="not a regular file"):
+        verifier.verify(backup_path)
