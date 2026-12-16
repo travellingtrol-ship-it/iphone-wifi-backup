@@ -122,6 +122,28 @@ class SettingsAudit:
         except (OSError, ValueError) as exc:
             raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
 
+
+    def _log_contains_generation(self, generation_uuid: str) -> bool:
+        try:
+            info = self.log_path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
+            raise SettingsAuditError("settings audit log is not a safe regular file")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(self.log_path, flags)
+            with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    if record.get("generation_uuid") == generation_uuid:
+                        return True
+            return False
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
+            raise SettingsAuditError(f"settings audit log is unreadable: {exc}") from exc
+
     def capture(
         self,
         entries: Mapping[str, str],
@@ -148,7 +170,8 @@ class SettingsAudit:
             "change_count": len(changes),
             "changes": changes,
         }
-        self._append_log(record)
+        if not self._log_contains_generation(generation_uuid):
+            self._append_log(record)
         atomic_write_json(self.snapshot_path, {
             "schema_version": 1,
             "captured_at": record["captured_at"],
