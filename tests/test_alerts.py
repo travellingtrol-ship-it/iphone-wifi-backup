@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from iphone_backup.alerts import AlertService
-from iphone_backup.models import PersistentState
+from iphone_backup.models import PersistentState, SchedulerState
 from iphone_backup.notifications import ChannelResult
 from iphone_backup.state_store import StateStore
 
@@ -37,7 +37,7 @@ def test_full_backup_alert_uses_its_own_daily_throttle(tmp_path: Path) -> None:
     now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
     store.save(PersistentState(
-        scheduler=__import__("iphone_backup.models", fromlist=["SchedulerState"]).SchedulerState(
+        scheduler=SchedulerState(
             last_success_at=old,
             last_full_a_at=old,
         )
