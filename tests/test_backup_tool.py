@@ -1,0 +1,129 @@
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.backup_tool import (
+    BackupToolConfig,
+    BackupTimeoutError,
+    LowSpaceError,
+    PymobiledeviceBackupTool,
+    build_backup_command,
+)
+
+
+def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:
+    config = BackupToolConfig(
+        executable=Path("/opt/venv/bin/pymobiledevice3"),
+        device_udid="device-1",
+        mobdev2_host="192.0.2.10",
+    )
+    command = build_backup_command(config, tmp_path / "stage", full=True)
+    assert command == [
+        "/opt/venv/bin/pymobiledevice3",
+        "backup2", "backup",
+        "--mobdev2-host", "192.0.2.10",
+        "--udid", "device-1",
+        "--full",
+        str(tmp_path / "stage"),
+    ]
+    assert "--mobdev2" not in command
+
+
+def test_build_command_uses_discovery_flag_without_host(tmp_path: Path) -> None:
+    config = BackupToolConfig(
+        executable=Path("/opt/venv/bin/pymobiledevice3"),
+        device_udid="device-1",
+    )
+    command = build_backup_command(config, tmp_path / "stage", full=False)
+    assert "--mobdev2" in command
+    assert "--full" not in command
+    assert "--mobdev2-host" not in command
+
+
+class FakeProcess:
+    def __init__(self, pid: int, returncode: int | None):
+        self.pid = pid
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+
+def executable(tmp_path: Path) -> Path:
+    path = tmp_path / "pymobiledevice3"
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_run_returns_successful_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = FakeProcess(987654, 0)
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 200 * 1024**3)
+    assert tool.run(tmp_path, full=False, storage_mount=tmp_path) == 0
+
+
+def test_low_space_stops_writer_before_returning_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987655, None)
+    signals = []
+
+    def fake_killpg(pgid, sig):
+        signals.append(sig)
+        if sig == 0:
+            if process.returncode is None:
+                raise PermissionError()
+            raise ProcessLookupError()
+        if sig == signal.SIGINT:
+            process.returncode = 0
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool.os.killpg", fake_killpg)
+    config = BackupToolConfig(
+        executable=executable(tmp_path),
+        device_udid="device-1",
+        min_free_bytes=50,
+    )
+    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 10)
+    with pytest.raises(LowSpaceError, match="below the 50 GiB reserve"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+    assert signals[0] == signal.SIGINT
+
+
+def test_shutdown_escalates_with_bounded_signal_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iphone_backup.backup_tool import stop_process_group
+
+    process = FakeProcess(987656, None)
+    signals = []
+
+    def fake_killpg(pgid, sig):
+        signals.append(sig)
+        if sig == 0:
+            if process.returncode is None:
+                raise PermissionError()
+            raise ProcessLookupError()
+        if sig == signal.SIGKILL:
+            process.returncode = -signal.SIGKILL
+
+    monkeypatch.setattr("iphone_backup.backup_tool.os.killpg", fake_killpg)
+    result = stop_process_group(
+        process,
+        graceful_seconds=0.01,
+        terminate_seconds=0.01,
+        kill_reap_seconds=0.1,
+    )
+    assert result == -signal.SIGKILL
+    assert signals[:3] == [signal.SIGINT, 0, signal.SIGTERM]
+    assert signal.SIGKILL in signals
