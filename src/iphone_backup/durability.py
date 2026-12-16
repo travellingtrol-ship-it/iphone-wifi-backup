@@ -66,65 +66,87 @@ def _lstat(path: Path) -> os.stat_result:
 
 
 def fsync_tree(root: Path) -> int:
-    """Inventory and fsync a tree without following symlinks.
+    """Inventory and fsync a tree through directory file descriptors.
 
-    Only regular files and directories are accepted. Symlinks, sockets, devices,
-    FIFOs and other special files fail closed. Returns the regular-file count.
+    Relative openat/stat operations prevent a path component from being swapped
+    for a symlink between inventory and file open. Only regular files and
+    directories are accepted; hardlinks and nested mount boundaries fail closed.
     """
     root = Path(root)
-    root_stat = _lstat(root)
-    if not stat.S_ISDIR(root_stat.st_mode):
-        raise DurabilityError(f"candidate root is not a real directory: {root}")
+    try:
+        root_before = root.lstat()
+        if not stat.S_ISDIR(root_before.st_mode):
+            raise DurabilityError(f"candidate root is not a real directory: {root}")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        root_fd = os.open(root, flags)
+    except DurabilityError:
+        raise
+    except OSError as exc:
+        raise DurabilityError(f"cannot open candidate root safely: {root}: {exc}") from exc
 
-    files: list[Path] = []
-    directories: list[Path] = [root]
-    stack = [root]
-    root_dev = root_stat.st_dev
+    root_info = os.fstat(root_fd)
+    if (root_info.st_dev, root_info.st_ino) != (root_before.st_dev, root_before.st_ino):
+        os.close(root_fd)
+        raise DurabilityError("candidate root changed while opening")
+    root_dev = root_info.st_dev
+    file_count = 0
 
-    while stack:
-        current = stack.pop()
-        try:
-            entries = sorted(os.scandir(current), key=lambda entry: entry.name)
-        except OSError as exc:
-            raise DurabilityError(f"cannot scan {current}: {exc}") from exc
-        for entry in entries:
-            child = Path(entry.path)
-            info = _lstat(child)
-            if info.st_dev != root_dev:
-                raise DurabilityError(f"mount/device boundary inside candidate: {child}")
-            if stat.S_ISDIR(info.st_mode):
-                directories.append(child)
-                stack.append(child)
-            elif stat.S_ISREG(info.st_mode):
-                if info.st_nlink != 1:
-                    raise DurabilityError(f"hard-linked file in candidate: {child}")
-                files.append(child)
-            else:
-                raise DurabilityError(f"unsupported special file in candidate: {child}")
-
-    # Flush file contents first, then directory entries from leaves to root.
-    for path in files:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            fd = os.open(path, flags)
+    def walk(directory_fd: int, display_path: Path) -> None:
+        nonlocal file_count
+        with os.scandir(directory_fd) as iterator:
+            names = sorted(entry.name for entry in iterator)
+        for name in names:
+            child_path = display_path / name
             try:
-                current = os.fstat(fd)
-                if not stat.S_ISREG(current.st_mode) or current.st_dev != root_dev:
-                    raise DurabilityError(f"candidate file changed during inventory: {path}")
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError as exc:
-            raise DurabilityError(f"fsync file failed: {path}: {exc}") from exc
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if info.st_dev != root_dev:
+                    raise DurabilityError(f"mount/device boundary inside candidate: {child_path}")
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = os.open(name, flags, dir_fd=directory_fd)
+                    try:
+                        opened = os.fstat(child_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISDIR(opened.st_mode):
+                            raise DurabilityError(f"candidate directory changed during inventory: {child_path}")
+                        walk(child_fd, child_path)
+                        os.fsync(child_fd)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        raise DurabilityError(f"hard-linked file in candidate: {child_path}")
+                    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+                    try:
+                        opened = os.fstat(file_fd)
+                        if (
+                            not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or opened.st_nlink != 1
+                        ):
+                            raise DurabilityError(f"candidate file changed during inventory: {child_path}")
+                        os.fsync(file_fd)
+                    finally:
+                        os.close(file_fd)
+                    file_count += 1
+                else:
+                    raise DurabilityError(f"unsupported special file in candidate: {child_path}")
+            except DurabilityError:
+                raise
+            except OSError as exc:
+                raise DurabilityError(f"cannot safely inventory {child_path}: {exc}") from exc
+        os.fsync(directory_fd)
 
-    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-        fsync_directory(directory)
+    try:
+        walk(root_fd, root)
+    except OSError as exc:
+        raise DurabilityError(f"directory durability barrier failed for {root}: {exc}") from exc
+    finally:
+        os.close(root_fd)
 
-    # Recheck the root identity after traversal to detect replacement.
     final = _lstat(root)
-    if (final.st_dev, final.st_ino) != (root_stat.st_dev, root_stat.st_ino):
+    if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
         raise DurabilityError("candidate root identity changed during durability barrier")
-    return len(files)
+    return file_count
 
 
 def sync_filesystem(path: Path) -> None:
