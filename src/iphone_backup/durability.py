@@ -5,7 +5,7 @@ the transaction protocol or prove SSD firmware/power-loss behaviour.
 """
 from __future__ import annotations
 
-import errno
+import ctypes
 import json
 import os
 import stat
@@ -96,6 +96,8 @@ def fsync_tree(root: Path) -> int:
                 directories.append(child)
                 stack.append(child)
             elif stat.S_ISREG(info.st_mode):
+                if info.st_nlink != 1:
+                    raise DurabilityError(f"hard-linked file in candidate: {child}")
                 files.append(child)
             else:
                 raise DurabilityError(f"unsupported special file in candidate: {child}")
@@ -127,11 +129,19 @@ def fsync_tree(root: Path) -> int:
 
 def sync_filesystem(path: Path) -> None:
     """Call Linux syncfs for the filesystem containing *path*."""
-    if not hasattr(os, "syncfs"):
-        raise DurabilityError("Python/platform does not expose syncfs; refusing durability claim")
+    if os.name != "posix":
+        raise DurabilityError("syncfs requires a supported POSIX/Linux platform")
+    libc = ctypes.CDLL(None, use_errno=True)
+    syncfs_fn = getattr(libc, "syncfs", None)
+    if syncfs_fn is None:
+        raise DurabilityError("libc does not expose syncfs; refusing durability claim")
+    syncfs_fn.argtypes = [ctypes.c_int]
+    syncfs_fn.restype = ctypes.c_int
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     try:
-        os.syncfs(fd)
+        if syncfs_fn(fd) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(path))
     except OSError as exc:
         raise DurabilityError(f"syncfs failed for {path}: {exc}") from exc
     finally:
