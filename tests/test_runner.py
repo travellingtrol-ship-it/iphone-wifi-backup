@@ -1,0 +1,183 @@
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.device_discovery import DiscoveredDevice
+from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot
+from iphone_backup.runner import BackupRunner
+
+
+class FakeStorageGuard:
+    def __init__(self, mountpoint, filesystem_uuid):
+        self.mountpoint = Path(mountpoint)
+        self.filesystem_uuid = filesystem_uuid
+
+    def validate(self):
+        return "ext4"
+
+
+class FakeDiscovery:
+    def __init__(self, device_udid, timeout_seconds):
+        self.device_udid = device_udid
+        self.device = DiscoveredDevice(device_udid, "192.0.2.21", "27.2.1")
+
+    def discover(self):
+        return self.device
+
+
+class FakeVerifier:
+    def __init__(self, config):
+        self.config = config
+
+    def verify(self, path, device_udid=None):
+        assert device_udid == self.config.device_udid
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+            details="test verifier",
+        )
+
+
+class FakeBackupTool:
+    calls = []
+
+    def __init__(self, config):
+        self.config = config
+
+    def run(self, destination_parent, *, full, storage_mount):
+        self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.mkdir(parents=True, exist_ok=True)
+        (device_path / "Manifest.plist").write_bytes(b"manifest")
+        (device_path / "Manifest.db").write_bytes(b"manifest-db")
+        (device_path / "Info.plist").write_bytes(b"info")
+        (device_path / "Status.plist").write_bytes(b"status")
+
+
+class FakeWorkingCopyBuilder:
+    calls = []
+
+    def __init__(self, backup_root, storage_mount, *, min_free_bytes):
+        self.backup_root = backup_root
+
+    def build(self, source, destination):
+        self.calls.append((Path(source), Path(destination)))
+        shutil.copytree(
+            source,
+            destination,
+            ignore=shutil.ignore_patterns(".iphone-backup-generation.json"),
+        )
+        return SimpleNamespace(path=destination, regular_files=2, bytes_copied=20)
+
+
+def make_config(tmp_path: Path) -> BackupConfig:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    return BackupConfig(
+        device_udid="device-1",
+        filesystem_uuid="0e7cdf2f-0092-4493-a019-46137f0fc84c",
+        storage_mountpoint=mount,
+        backup_root=mount / "iPhone-Backups",
+        state_directory=tmp_path / "internal" / "state",
+        lock_path=tmp_path / "internal" / "state" / "runner.lock",
+        pymobiledevice3=tmp_path / "bin" / "pymobiledevice3",
+        secret_tool="/usr/bin/secret-tool",
+        keyring_service="iphone-backup",
+        timezone_name="Europe/Brussels",
+        discovery_timeout_seconds=1,
+        backup_timeout_seconds=100,
+        space_check_interval_seconds=1,
+        graceful_stop_seconds=1,
+        terminate_seconds=1,
+        kill_reap_seconds=1,
+        min_free_bytes=1,
+        alert_free_bytes=100 * 1024**3,
+        notifications=NotificationConfig(),
+    )
+
+
+def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeBackupTool.calls = []
+    FakeWorkingCopyBuilder.calls = []
+    monkeypatch.setattr("iphone_backup.runner.StorageGuard", FakeStorageGuard)
+    monkeypatch.setattr("iphone_backup.runner.BonjourDeviceDiscovery", FakeDiscovery)
+    monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
+    monkeypatch.setattr("iphone_backup.runner.PymobiledeviceBackupTool", FakeBackupTool)
+    monkeypatch.setattr("iphone_backup.runner.WorkingCopyBuilder", FakeWorkingCopyBuilder)
+    monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
+    monkeypatch.setattr("iphone_backup.runner.importlib.metadata.version", lambda name: "test-version")
+
+
+def test_runner_executes_full_a_then_full_b_then_incremental_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    first = runner.run_once(start)
+    second = runner.run_once(start + timedelta(days=5))
+    third = runner.run_once(start + timedelta(days=10))
+
+    assert first.startswith("backup-complete:A:full")
+    assert second.startswith("backup-complete:B:full")
+    assert third.startswith("backup-complete:A:incremental")
+    assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
+    assert len(FakeWorkingCopyBuilder.calls) == 1
+
+    state = runner.state_store.load()
+    assert state.scheduler.last_slot is Slot.A
+    assert state.scheduler.last_full_a_at == start
+    assert state.scheduler.last_full_b_at == start + timedelta(days=5)
+    assert state.scheduler.last_success_at == start + timedelta(days=10)
+    assert state.transaction is None
+
+    active_a = config.backup_root / "Backup-A" / config.device_udid
+    active_b = config.backup_root / "Backup-B" / config.device_udid
+    assert (active_a / ".iphone-backup-generation.json").is_file()
+    assert (active_b / ".iphone-backup-generation.json").is_file()
+
+
+def test_runner_keeps_slot_pending_when_phone_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    runner.discovery.device = None
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    assert runner.run_once(now) == "device-unavailable"
+    state = runner.state_store.load()
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.transaction is None
+    assert FakeBackupTool.calls == []
+
+
+def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    original_run = FakeBackupTool.run
+
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        raise __import__("iphone_backup.backup_tool", fromlist=["BackupToolError"]).BackupToolError(
+            "simulated transfer failure"
+        )
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert runner.run_once(now) == "failed"
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
+    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
