@@ -81,8 +81,8 @@ def test_full_backup_alert_is_strictly_after_ten_days() -> None:
 
 def test_daily_alert_throttle_uses_local_calendar_day() -> None:
     previous = datetime(2026, 12, 16, 22, 30, tzinfo=timezone.utc)
-    same_local_day = datetime(2026, 12, 16, 23, 30, tzinfo=timezone.utc)
-    next_local_day = datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc)
+    same_local_day = datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc)
+    next_local_day = datetime(2026, 12, 16, 23, 30, tzinfo=timezone.utc)
     assert not daily_alert_allowed(previous, same_local_day, "Europe/Brussels")
     assert daily_alert_allowed(previous, next_local_day, "Europe/Brussels")
 
