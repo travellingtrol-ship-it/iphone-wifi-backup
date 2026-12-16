@@ -11,6 +11,7 @@ from .config import BackupConfig, ConfigurationError
 from .generation import GenerationError, read_marker
 from .models import Slot
 from .runner import BackupRunner
+from .restore import BackupRestorer, RestoreError
 from .state_store import StateStore
 from .storage import StorageIdentityError, StorageGuard, available_bytes
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
@@ -29,6 +30,14 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("status", help="show scheduler and storage status")
     verify = subparsers.add_parser("verify", help="verify the active encrypted backup")
     verify.add_argument("--slot", choices=("A", "B"), required=True)
+    restore = subparsers.add_parser("restore", help="restore a verified backup to a paired iPhone")
+    restore.add_argument("--slot", choices=("A", "B"), required=True)
+    restore.add_argument("--target-udid", required=True, help="UDID of the destination iPhone")
+    restore.add_argument(
+        "--confirm-target-udid",
+        required=True,
+        help="repeat the exact destination UDID to authorize the destructive restore",
+    )
     return parser
 
 
@@ -127,6 +136,28 @@ def main(argv: list[str] | None = None) -> int:
         except (StorageIdentityError, VerificationError) as exc:
             print(f"Verification failed: {exc}")
             return 1
+    if args.command == "restore":
+        verifier = EncryptedBackupVerifier(VerificationConfig(
+            device_udid=config.device_udid,
+            keyring_service=config.keyring_service,
+            secret_tool=config.secret_tool,
+        ))
+        restorer = BackupRestorer(config, verifier)
+        try:
+            print(
+                f"Restoring encrypted backup slot {args.slot} to {args.target_udid}. "
+                "The target iPhone's data will be replaced."
+            )
+            restorer.restore(
+                Slot(args.slot),
+                target_udid=args.target_udid,
+                confirmed_target_udid=args.confirm_target_udid,
+            )
+        except RestoreError as exc:
+            print(f"Restore failed: {exc}")
+            return 1
+        print("Restore command completed. Physical restore and post-restore validation remain untested.")
+        return 0
 
     logger = _configure_logging(config)
     result = BackupRunner(config, logger=logger).run_once()
