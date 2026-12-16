@@ -122,8 +122,11 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     runner = BackupRunner(config)
     start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
+    runner.transaction_manager.clock = lambda: start
     first = runner.run_once(start)
+    runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     second = runner.run_once(start + timedelta(days=5))
+    runner.transaction_manager.clock = lambda: start + timedelta(days=10)
     third = runner.run_once(start + timedelta(days=10))
 
     assert first.startswith("backup-complete:A:full")
