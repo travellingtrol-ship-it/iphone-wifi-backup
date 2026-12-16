@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import plistlib
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,7 +93,18 @@ class EncryptedBackupVerifier:
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
 
-        missing = [name for name in self.REQUIRED_FILES if not (backup_directory / name).is_file()]
+        missing: list[str] = []
+        for name in self.REQUIRED_FILES:
+            path = backup_directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                missing.append(name)
+                continue
+            except OSError as exc:
+                raise VerificationError(f"cannot inspect backup metadata: {name}") from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationError(f"backup metadata is not a regular file: {name}")
         if missing:
             raise VerificationError(f"backup is missing required files: {', '.join(missing)}")
 
