@@ -131,6 +131,35 @@ class TransactionInvariantTests(unittest.TestCase):
         self.assertEqual(restarted.paths["rejected"], "new-generation")
         self.assertEqual(restarted.journal["phase"], Phase.ROLLED_BACK.value)
 
+    def test_restart_after_candidate_reject_rename_before_phase_write(self):
+        store, tx = prepared_store()
+        tx.park_previous()
+        tx.install_candidate()
+        tx.rollback_intent()
+        tx._record(Phase.CANDIDATE_REJECT_INTENT)
+        store.paths["rejected"] = store.paths.pop("active")
+        restarted = Transaction(store.snapshot(), "new-generation", "old-generation")
+        restarted.reject_candidate()
+        restarted.restore_previous()
+        restarted.finish_rollback()
+        self.assertEqual(restarted.s.paths["active"], "old-generation")
+        self.assertEqual(restarted.s.journal["phase"], Phase.ROLLED_BACK.value)
+
+    def test_restart_after_previous_restore_rename_before_phase_write(self):
+        store, tx = prepared_store()
+        tx.park_previous()
+        tx.install_candidate()
+        tx.rollback_intent()
+        tx.reject_candidate()
+        tx._record(Phase.PREVIOUS_RESTORE_INTENT)
+        store.paths["active"] = store.paths.pop("rollback")
+        restarted = Transaction(store.snapshot(), "new-generation", "old-generation")
+        restarted.restore_previous()
+        restarted.finish_rollback()
+        self.assertEqual(restarted.s.paths["active"], "old-generation")
+        self.assertNotIn("rollback", restarted.s.paths)
+        self.assertEqual(restarted.s.journal["phase"], Phase.ROLLED_BACK.value)
+
     def test_rollback_is_forbidden_after_commit(self):
         store, tx = prepared_store()
         tx.park_previous()
