@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("run result: %s", result)
     if result.startswith("needs-operator"):
         return 2
-    if result in {"failed", "error", "legacy-adoption-failed"}:
+    if result in {"failed", "error", "legacy-adoption-failed"} or result.endswith(":settings-audit-failed"):
         return 1
     return 0
 
