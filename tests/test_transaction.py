@@ -18,7 +18,7 @@ from iphone_backup.models import (
 )
 from iphone_backup.state_store import StateStore
 from iphone_backup.storage import durable_rename
-from iphone_backup.transaction import NeedsOperatorError, TransactionManager
+from iphone_backup.transaction import NeedsOperatorError, TransactionError, TransactionManager
 
 
 class FakeStorageGuard:
@@ -437,7 +437,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
     candidate = Path(tx.candidate_path)
     candidate.mkdir(parents=True)
     (candidate / "partial").write_bytes(b"unfinished")
-    with pytest.raises(Exception, match="confirmed writer exit"):
+    with pytest.raises(TransactionError, match="confirmed writer exit"):
         manager.abort_preparing(writer_stopped=False)
     assert candidate.is_dir()
     assert manager.abort_preparing(writer_stopped=True) == "aborted"
