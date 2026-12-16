@@ -670,6 +670,7 @@ def show_full_recovery(slot: str) -> None:
         if journal and journal.get("transaction_id") else None
     )
     previous_already_restored = False
+    previous_already_restored_check_error = None
     if target.is_dir() and journal and journal.get("previous_identity"):
         try:
             previous_already_restored = (
@@ -677,9 +678,22 @@ def show_full_recovery(slot: str) -> None:
             )
         except RuntimeError:
             previous_already_restored = False
-    rollback_available = recovery_rollback_available(
-        slot, journal, target, staging, previous
-    )
+        except OSError as exc:
+            # Keep the transaction ID and other recovery evidence available.
+            # The unreadable target marker makes only this check indeterminate;
+            # restore_previous can independently validate the previous copy.
+            previous_already_restored = None
+            previous_already_restored_check_error = (
+                f"{type(exc).__name__}: {exc}"
+            )
+    rollback_check_error = None
+    try:
+        rollback_available = recovery_rollback_available(
+            slot, journal, target, staging, previous
+        )
+    except OSError as exc:
+        rollback_available = None
+        rollback_check_error = f"{type(exc).__name__}: {exc}"
     print(json.dumps({
         "slot": slot,
         "journal": journal,
@@ -688,7 +702,9 @@ def show_full_recovery(slot: str) -> None:
         "staging_exists": staging.exists(),
         "previous_exists": previous.exists(),
         "previous_already_restored": previous_already_restored,
+        "previous_already_restored_check_error": previous_already_restored_check_error,
         "rollback_available": rollback_available,
+        "rollback_check_error": rollback_check_error,
         "rejected_exists": bool(rejected and rejected.exists()),
         "target": str(target),
         "staging": str(staging),
@@ -732,8 +748,12 @@ def resolve_full_recovery(
         raise RuntimeError(
             "Recovery ID is stale: the active hold has changed since inspection."
         )
-    # Validate before any rename; acceptance may need a timestamp after install.
-    configured_zone()
+    # Only acceptance paths that need a new completion timestamp require a
+    # configured timezone. Compute it before verification or filesystem changes.
+    # Rollback itself is timezone-independent.
+    acceptance_completed_at = None
+    if resolution in {"accept_staging", "accept_installed"} and not journal.get("completed_at"):
+        acceptance_completed_at = now_local().isoformat(timespec="seconds")
     if resolution == "restore_previous":
         expected_previous = journal.get("previous_identity")
         if not isinstance(expected_previous, dict):
@@ -823,8 +843,7 @@ def resolve_full_recovery(
             transaction_id=journal["transaction_id"],
             staged_identity=generation_identity(target),
             completed_at=(
-                journal.get("completed_at")
-                or now_local().isoformat(timespec="seconds")
+                journal.get("completed_at") or acceptance_completed_at
             ),
         )
         if previous.exists():
