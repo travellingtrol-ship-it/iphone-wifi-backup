@@ -45,6 +45,10 @@ class EncryptedBackupVerifier:
             raise VerificationError("secret-tool is unavailable")
         return path
 
+    def backup_password(self) -> str:
+        """Return the encryption secret from Secret Service, never from config or argv."""
+        return self._password()
+
     def _password(self) -> str:
         command = [
             self._secret_tool_path(),
