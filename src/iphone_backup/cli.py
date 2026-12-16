@@ -1,0 +1,142 @@
+"""Command-line entry point for the clean iPhone backup runner."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from .config import BackupConfig, ConfigurationError
+from .generation import GenerationError, read_marker
+from .models import Slot
+from .runner import BackupRunner
+from .state_store import StateStore
+from .storage import StorageIdentityError, StorageGuard, available_bytes
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="iphone-backup")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("~/.config/iphone-backup/config.toml").expanduser(),
+        help="TOML configuration file",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("run", help="run one scheduled backup/recovery cycle")
+    subparsers.add_parser("status", help="show scheduler and storage status")
+    verify = subparsers.add_parser("verify", help="verify the active encrypted backup")
+    verify.add_argument("--slot", choices=("A", "B"), required=True)
+    return parser
+
+
+def _configure_logging(config: BackupConfig) -> logging.Logger:
+    config.state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    logger = logging.getLogger("iphone_backup")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = RotatingFileHandler(
+        config.state_directory / "runner.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    logger.addHandler(console)
+    return logger
+
+
+def _status(config: BackupConfig) -> int:
+    state = StateStore(config.state_directory / "state.json").load()
+    result = {
+        "revision": state.revision,
+        "last_success_at": state.scheduler.last_success_at.isoformat() if state.scheduler.last_success_at else None,
+        "last_full_a_at": state.scheduler.last_full_a_at.isoformat() if state.scheduler.last_full_a_at else None,
+        "last_full_b_at": state.scheduler.last_full_b_at.isoformat() if state.scheduler.last_full_b_at else None,
+        "last_slot": state.scheduler.last_slot.value,
+        "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
+        "transaction_phase": state.transaction.phase.value if state.transaction else None,
+        "recovery_note": state.transaction.recovery_note if state.transaction else None,
+        "storage_mounted": False,
+        "free_bytes": None,
+    }
+    try:
+        StorageGuard(config.storage_mountpoint, config.filesystem_uuid).validate()
+        result["storage_mounted"] = True
+        result["free_bytes"] = available_bytes(config.storage_mountpoint)
+    except StorageIdentityError:
+        pass
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _verify(config: BackupConfig, slot: Slot) -> int:
+    guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+    guard.validate()
+    backup_path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid=config.device_udid,
+        keyring_service=config.keyring_service,
+        secret_tool=config.secret_tool,
+    ))
+    evidence = verifier.verify(backup_path, config.device_udid)
+    marker_data = None
+    try:
+        marker = read_marker(backup_path)
+        if marker.slot is not slot or marker.device_udid != config.device_udid:
+            raise VerificationError("generation marker does not match the requested slot/device")
+        marker_data = {
+            "generation_uuid": marker.generation_uuid,
+            "durability_recorded": marker.durability is not None,
+            "full_backup": marker.full_backup,
+            "parent_uuid": marker.parent_uuid,
+        }
+    except GenerationError:
+        marker_data = {"legacy_marker": "missing_or_invalid"}
+    print(json.dumps({
+        "slot": slot.value,
+        "device_udid": config.device_udid,
+        "verification_level": evidence.level.value,
+        "manifest_ok": evidence.manifest_ok,
+        "file_count": evidence.file_count,
+        "verified_at": evidence.verified_at.isoformat() if evidence.verified_at else None,
+        "generation": marker_data,
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        config = BackupConfig.load(args.config)
+    except ConfigurationError as exc:
+        print(f"Configuration error: {exc}")
+        return 2
+
+    if args.command == "status":
+        return _status(config)
+    if args.command == "verify":
+        try:
+            return _verify(config, Slot(args.slot))
+        except (StorageIdentityError, VerificationError) as exc:
+            print(f"Verification failed: {exc}")
+            return 1
+
+    logger = _configure_logging(config)
+    result = BackupRunner(config, logger=logger).run_once()
+    logger.info("run result: %s", result)
+    if result.startswith("needs-operator"):
+        return 2
+    if result in {"failed", "error", "legacy-adoption-failed"}:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
