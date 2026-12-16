@@ -1,0 +1,17 @@
+[Unit]
+Description=Encrypted local iPhone Wi-Fi backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/iphone-verify-env/bin/iphone-backup --config %h/.config/iphone-backup/config.toml run
+WorkingDirectory=%h
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+UMask=0077
+KillMode=control-group
+TimeoutStartSec=9h
+TimeoutStopSec=45s
+SendSIGKILL=yes
