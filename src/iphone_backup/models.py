@@ -147,6 +147,10 @@ class TransactionRecord:
         _uuid(self.transaction_id, "transaction_id")
         _uuid(self.candidate_uuid, "candidate_uuid")
         _uuid(self.previous_uuid, "previous_uuid", optional=True)
+        if not isinstance(self.full_backup, bool):
+            raise ModelError("full_backup must be boolean")
+        if self.recovery_note is not None and not isinstance(self.recovery_note, str):
+            raise ModelError("recovery_note must be text or null")
         paths = (self.candidate_path, self.active_path, self.rollback_path,
                  self.rejected_path, self.quarantine_path)
         if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
