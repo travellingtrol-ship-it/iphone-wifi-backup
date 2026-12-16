@@ -24,8 +24,9 @@ class StorageGuard:
         self.mountpoint = Path(mountpoint)
         self.filesystem_uuid = filesystem_uuid.lower()
         self.device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
+        self.supported_filesystems = {"ext4", "btrfs", "xfs"}
 
-    def validate(self) -> os.stat_result:
+    def validate(self) -> str:
         try:
             mount_info = self.mountpoint.lstat()
             if stat.S_ISLNK(mount_info.st_mode) or not stat.S_ISDIR(mount_info.st_mode):
@@ -46,7 +47,26 @@ class StorageGuard:
             raise StorageIdentityError(
                 f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
             )
-        return mounted
+        mountpoint = str(self.mountpoint.resolve())
+        filesystem_type = None
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+                for line in stream:
+                    fields = line.rstrip("\\n").split()
+                    if len(fields) < 10 or "-" not in fields:
+                        continue
+                    mounted_path = fields[4].replace("\\\\040", " ").replace("\\\\011", "\\t").replace("\\\\134", "\\\\")
+                    if mounted_path == mountpoint:
+                        separator = fields.index("-")
+                        filesystem_type = fields[separator + 1]
+                        break
+        except OSError as exc:
+            raise StorageIdentityError(f"cannot inspect mount filesystem type: {exc}") from exc
+        if filesystem_type not in self.supported_filesystems:
+            raise StorageIdentityError(
+                f"unsupported or unidentified backup filesystem: {filesystem_type!r}"
+            )
+        return filesystem_type
 
 
 def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Path:
