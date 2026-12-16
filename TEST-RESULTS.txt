@@ -49,7 +49,7 @@ Existing limitations remain: incremental backups modify the selected generation 
 ## RC12 validation status
 
 - Source, test expectation, workflow and documentation corrections have been published on branch fix/rc12-review-findings.
-- GitHub Actions validation: PENDING at publication time.
+- GitHub Actions: PASSED on 16 December 2026; Python syntax compilation passed and all 85 automated unit tests passed on commit 063f19577f3cfb39119987259ddcd27e03f77b0d (run 49745733114, Ubuntu, Python 3.12).
 - Fresh CodeRabbit and Qodo reviews: REQUESTED after PR creation; completion not yet established.
 - No local test run is claimed for this commit.
 - No physical iPhone, keyring, backup SSD, power-loss, restore, Wi-Fi interruption/resume, or unattended systemd test has been performed.
