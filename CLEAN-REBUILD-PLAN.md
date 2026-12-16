@@ -81,7 +81,7 @@ Before COMMITTED, previous remains intact and rollback eligible. After COMMITTED
 
 ### 4.6 Storage and subprocess interruption
 
-Check free space before work and continuously during transfer/copy. Below 50 GiB, request controlled process shutdown, wait for exit, then use a bounded process-group escalation. Mark candidate incomplete and never promote it. Preserve active and rollback generations. Record the event and apply the shared daily alert throttle.
+Check free space before work and continuously during transfer/copy. Below 50 GiB, request controlled process shutdown and wait for a defined, configurable grace period (initial default: 30 seconds). If the writer has not exited when the grace period expires, send SIGTERM to its process group and wait a second bounded interval (initial default: 10 seconds); if it still has not exited, send SIGKILL to the process group and wait for confirmed process exit/reaping. The implementation must bound every wait, handle already-exited processes, and record the actual exit status. Only after the writer has exited and been reaped may the candidate be marked incomplete and cleanup/recovery begin. Never promote it. Preserve active and rollback generations. Record the event and apply the shared daily alert throttle.
 
 ## 5. Implementation and verification sequence
 
