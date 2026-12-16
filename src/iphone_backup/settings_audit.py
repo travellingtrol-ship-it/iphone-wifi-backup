@@ -133,12 +133,14 @@ class SettingsAudit:
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise SettingsAuditError("captured_at must be timezone-aware")
         current = filter_settings_inventory(entries)
+        has_previous = self.snapshot_path.exists()
         previous = self._read_previous()
-        changes = compare_settings(previous, current)
+        changes = compare_settings(previous, current) if has_previous else []
         record = {
             "schema_version": 1,
             "captured_at": captured_at.astimezone(timezone.utc).isoformat(),
             "generation_uuid": generation_uuid,
+            "baseline": not has_previous,
             "change_count": len(changes),
             "changes": changes,
         }
