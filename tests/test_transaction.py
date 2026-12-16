@@ -26,7 +26,7 @@ class FakeStorageGuard:
         self.root = root
 
     def validate(self):
-        return self.root.stat()
+        return "ext4"
 
 
 def evidence() -> VerificationEvidence:
@@ -107,6 +107,7 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True):
         rejected_path=str(rejected_path),
         quarantine_path=str(quarantine_path),
         candidate_uuid=candidate_uuid,
+        device_udid="test-device",
         full_backup=True,
         previous_uuid=previous_uuid,
     )
