@@ -82,8 +82,10 @@ class VerificationEvidence:
     details: str = ""
 
     def __post_init__(self) -> None:
-        if self.file_count is not None and self.file_count < 0:
-            raise ModelError("file_count cannot be negative")
+        if self.file_count is not None and (
+            not isinstance(self.file_count, int) or isinstance(self.file_count, bool) or self.file_count < 0
+        ):
+            raise ModelError("file_count must be a non-negative integer")
         if self.level is VerificationLevel.NONE and (self.manifest_ok or self.file_count is not None):
             raise ModelError("NONE verification cannot contain successful verification evidence")
         if self.manifest_ok and self.level not in (
@@ -141,8 +143,8 @@ class TransactionRecord:
             raise ModelError("candidate_path must be an absolute path")
         if self.rejected_path is not None and not self.rejected_path.startswith("/"):
             raise ModelError("rejected_path must be an absolute path")
-        if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
-            raise ModelError("created_at must be timezone-aware")
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise ModelError("created_at must be a timezone-aware datetime")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -220,8 +222,8 @@ class PersistentState:
     last_full_backup_alert_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        if self.revision < 0:
-            raise ModelError("revision cannot be negative")
+        if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
+            raise ModelError("revision must be a non-negative integer")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -237,7 +239,7 @@ class PersistentState:
     def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
         _keys(data, {"schema_version", "revision", "scheduler", "transaction",
                      "last_storage_alert_at", "last_full_backup_alert_at"}, "state")
-        if data.get("schema_version") != STATE_SCHEMA_VERSION:
+        if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
         revision = data.get("revision")
         if not isinstance(revision, int) or isinstance(revision, bool):
