@@ -291,6 +291,11 @@ class SchedulerState:
                 not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
             ):
                 raise ModelError(f"{name} must be timezone-aware")
+        if self.last_success_at is not None:
+            for name in ("last_full_a_at", "last_full_b_at"):
+                value = getattr(self, name)
+                if value is not None and value > self.last_success_at:
+                    raise ModelError(f"{name} cannot be later than last_success_at")
 
     def to_dict(self) -> dict[str, Any]:
         def iso(value: datetime | None) -> str | None:
