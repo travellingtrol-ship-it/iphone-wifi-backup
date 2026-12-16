@@ -71,8 +71,9 @@ class TransactionManager:
         mountpoint = Path(self.storage_guard.mountpoint)
         try:
             self.root.absolute().relative_to(mountpoint.absolute())
+            path_under_root(mountpoint, self.root, allow_missing=False)
             mount_info = mountpoint.stat()
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, StorageOperationError) as exc:
             raise StorageIdentityError("backup root is not beneath the validated SSD mountpoint") from exc
         if root_info.st_dev != mount_info.st_dev:
             raise StorageIdentityError("backup root is not on the validated SSD filesystem")
