@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .durability import fsync_directory
+from .durability import durable_candidate, fsync_directory
 from .generation import GenerationError, GenerationMarker, read_marker
 from .models import (
+    DurabilityEvidence,
     PersistentState,
     SchedulerState,
     Slot,
@@ -57,14 +58,17 @@ class TransactionManager:
         self.state_store = state_store
         self.storage_guard = storage_guard
 
-    def _validate_storage(self) -> None:
-        self.storage_guard.validate()
+    def _validate_storage(self) -> str:
+        filesystem_type = self.storage_guard.validate()
+        if not isinstance(filesystem_type, str) or not filesystem_type:
+            raise StorageIdentityError("storage guard did not identify the mounted filesystem type")
         try:
             root_info = self.root.lstat()
         except OSError as exc:
             raise StorageIdentityError(f"backup root is unavailable: {exc}") from exc
         if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             raise StorageIdentityError("backup root must be a real directory")
+        return filesystem_type
 
     def _tx(self) -> TransactionRecord:
         tx = self.state_store.load().transaction
@@ -98,6 +102,10 @@ class TransactionManager:
             raise NeedsOperatorError(f"candidate UUID mismatch at {path_value}")
         if marker.transaction_id != tx.transaction_id or marker.slot is not tx.slot:
             raise NeedsOperatorError(f"candidate transaction or slot mismatch at {path_value}")
+        if marker.device_udid != tx.device_udid or marker.full_backup != tx.full_backup:
+            raise NeedsOperatorError(f"candidate device identity or backup mode mismatch at {path_value}")
+        if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
+            raise NeedsOperatorError(f"candidate verification evidence changed at {path_value}")
         evidence = marker.verification
         if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
             raise NeedsOperatorError(f"candidate lacks encrypted-manifest verification at {path_value}")
@@ -109,6 +117,8 @@ class TransactionManager:
         marker = self._marker(path_value)
         if marker.generation_uuid != tx.previous_uuid or marker.slot is not tx.slot:
             raise NeedsOperatorError(f"previous generation identity mismatch at {path_value}")
+        if marker.device_udid != tx.device_udid:
+            raise NeedsOperatorError(f"previous generation belongs to a different device at {path_value}")
         if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
             raise NeedsOperatorError(f"previous generation lacks required verification at {path_value}")
         return marker
@@ -152,17 +162,35 @@ class TransactionManager:
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
-        self._assert_candidate(tx, tx.candidate_path)
+        candidate_marker = self._assert_candidate(tx, tx.candidate_path)
         if self._exists(tx.active_path):
             if tx.previous_uuid is None:
                 raise TransactionError("active generation exists but transaction has no previous UUID")
-            self._assert_previous(tx, tx.active_path)
+            previous_marker = self._assert_previous(tx, tx.active_path)
+            if previous_marker.device_udid != candidate_marker.device_udid:
+                raise TransactionError("candidate and previous generation device identities differ")
         elif tx.previous_uuid is not None:
             raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
             if self._exists(value):
                 raise TransactionError(f"transaction destination already exists: {value}")
-        ready = replace(tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=None)
+        filesystem_type = self._validate_storage()
+        barrier = durable_candidate(self._path(tx.candidate_path, must_exist=True), filesystem_type=filesystem_type)
+        self._validate_storage()
+        candidate_marker = self._assert_candidate(tx, tx.candidate_path)
+        durability = DurabilityEvidence(
+            method=str(barrier["method"]),
+            filesystem_type=str(barrier["filesystem_type"]),
+            regular_files=int(barrier["regular_files"]),
+            completed_at=datetime.fromtimestamp(int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc),
+        )
+        ready = replace(
+            tx,
+            phase=TransactionPhase.CANDIDATE_READY,
+            recovery_note=None,
+            verification=candidate_marker.verification,
+            durability=durability,
+        )
         try:
             self.state_store.update(
                 lambda state: PersistentState(
@@ -295,6 +323,8 @@ class TransactionManager:
                 continue
 
             if tx.phase is TransactionPhase.INSTALLED_VERIFIED:
+                if tx.durability is None:
+                    self._operator(tx, "candidate has no recorded filesystem durability barrier")
                 self._assert_candidate(tx, tx.active_path)
                 if tx.previous_uuid is not None:
                     self._assert_previous(tx, tx.rollback_path)
