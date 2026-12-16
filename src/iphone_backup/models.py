@@ -85,6 +85,14 @@ class VerificationEvidence:
     details: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.level, VerificationLevel):
+            raise ModelError("level must be a VerificationLevel")
+        if self.verified_at is not None and (
+            not isinstance(self.verified_at, datetime) or self.verified_at.tzinfo is None or self.verified_at.utcoffset() is None
+        ):
+            raise ModelError("verified_at must be timezone-aware")
+        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str):
+            raise ModelError("manifest_ok must be boolean and details must be text")
         if self.file_count is not None and (
             not isinstance(self.file_count, int) or isinstance(self.file_count, bool) or self.file_count < 0
         ):
@@ -97,6 +105,10 @@ class VerificationEvidence:
             VerificationLevel.PHYSICAL_RESTORE,
         ):
             raise ModelError("manifest_ok requires encrypted-manifest verification or stronger")
+        if self.manifest_ok and self.verified_at is None:
+            raise ModelError("successful verification requires a timestamp")
+        if self.level in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE) and not self.manifest_ok:
+            raise ModelError("higher verification levels require manifest verification")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +195,12 @@ class TransactionRecord:
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.slot, Slot) or not isinstance(self.phase, TransactionPhase):
+            raise ModelError("slot and phase must use their declared enums")
+        if not isinstance(self.verification, VerificationEvidence):
+            raise ModelError("verification must be VerificationEvidence")
+        if self.durability is not None and not isinstance(self.durability, DurabilityEvidence):
+            raise ModelError("durability must be DurabilityEvidence or null")
         _uuid(self.transaction_id, "transaction_id")
         _uuid(self.candidate_uuid, "candidate_uuid")
         _uuid(self.previous_uuid, "previous_uuid", optional=True)
@@ -293,6 +311,10 @@ class PersistentState:
     last_full_backup_alert_at: datetime | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.scheduler, SchedulerState):
+            raise ModelError("scheduler must be SchedulerState")
+        if self.transaction is not None and not isinstance(self.transaction, TransactionRecord):
+            raise ModelError("transaction must be TransactionRecord or null")
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
             raise ModelError("revision must be a non-negative integer")
 
