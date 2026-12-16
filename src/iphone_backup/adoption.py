@@ -1,14 +1,15 @@
 """Adopt previously verified USB/Wi-Fi backups into the new generation protocol."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
 from .durability import durable_candidate
-from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, write_marker
-from .models import Slot, VerificationEvidence, VerificationLevel
+from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
+from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 from .storage import path_under_root
 
 
@@ -48,6 +49,7 @@ class LegacyGenerationAdopter:
         except OSError as exc:
             raise AdoptionError(f"cannot inspect generation marker: {exc}") from exc
 
+        needs_barrier = False
         if marker_exists:
             try:
                 marker = read_marker(path)
@@ -55,6 +57,7 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
             if marker.slot is not slot or marker.device_udid != device_udid:
                 raise AdoptionError("existing generation marker belongs to another slot or device")
+            needs_barrier = marker.durability is None
         else:
             evidence = self._verify(path, device_udid)
             marker = GenerationMarker(
@@ -73,9 +76,26 @@ class LegacyGenerationAdopter:
                 write_marker(path, marker)
             except GenerationError as exc:
                 raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
+            needs_barrier = True
 
         filesystem_type = self.storage_guard.validate()
-        durable_candidate(path, filesystem_type=filesystem_type)
+        if needs_barrier:
+            barrier = durable_candidate(path, filesystem_type=filesystem_type)
+            durability = DurabilityEvidence(
+                method=str(barrier["method"]),
+                filesystem_type=str(barrier["filesystem_type"]),
+                regular_files=int(barrier["regular_files"]),
+                completed_at=datetime.fromtimestamp(
+                    int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc
+                ),
+            )
+            marker = replace(marker, durability=durability)
+            update_marker(
+                path,
+                marker,
+                expected_generation_uuid=marker.generation_uuid,
+                expected_transaction_id=marker.transaction_id,
+            )
         self.storage_guard.validate()
         fresh = self._verify(path, device_udid)
         if fresh.file_count != marker.verification.file_count:
