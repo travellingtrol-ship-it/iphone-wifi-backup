@@ -7,9 +7,11 @@ import subprocess
 import tempfile
 import unittest
 from datetime import datetime
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch, MagicMock, call
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SCRIPT = Path(__file__).with_name("iphone-backup.py")
 spec = importlib.util.spec_from_file_location("iphone_backup", SCRIPT)
@@ -474,7 +476,6 @@ class FullRecoveryTests(unittest.TestCase):
                          "installed_pending_state")
         verify_mock.assert_called_once()
 
-    @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
     def test_recovery_inspection_does_not_create_missing_generation_markers(self):
         self.previous.mkdir()
         self.staging.mkdir()
@@ -490,6 +491,29 @@ class FullRecoveryTests(unittest.TestCase):
             "A", journal, self.target, self.staging, self.previous
         ))
         self.assertFalse(marker.exists())
+
+    def test_recovery_inspection_preserves_id_when_target_marker_read_fails(self):
+        self.previous.mkdir()
+        previous_identity = app.ensure_generation_identity(self.previous)
+        self.target.mkdir()
+        journal = app.write_transaction_journal(
+            "A", "manual_recovery_required",
+            previous_identity=previous_identity,
+        )
+        original_read = app.read_generation_marker
+        def fail_target_marker(path):
+            if path == self.target:
+                raise PermissionError("simulated target marker read failure")
+            return original_read(path)
+        output = io.StringIO()
+        with patch.object(app, "read_generation_marker", side_effect=fail_target_marker):
+            with redirect_stdout(output):
+                app.show_full_recovery("A")
+        inspection = json.loads(output.getvalue())
+        self.assertEqual(inspection["recovery_id"], journal["transaction_id"])
+        self.assertIsNone(inspection["previous_already_restored"])
+        self.assertIn("PermissionError", inspection["previous_already_restored_check_error"])
+        self.assertTrue(inspection["rollback_available"])
 
     def test_recovery_inspection_requires_manual_hold_and_absent_previous_for_restored_target(self):
         self.target.mkdir()
@@ -507,7 +531,8 @@ class FullRecoveryTests(unittest.TestCase):
             "A", journal, self.target, self.staging, self.previous
         ))
 
-    def test_accept_staging_rejects_invalid_timezone_before_rename(self):
+    @patch.object(app, "verify_backup", return_value=17)
+    def test_accept_staging_rejects_invalid_timezone_before_rename(self, verify_mock):
         self.staging.mkdir()
         (self.staging / app.UDID).mkdir()
         staged_id = app.generation_identity(self.staging)
@@ -516,12 +541,14 @@ class FullRecoveryTests(unittest.TestCase):
             completed_at=None,
         )
         with patch.dict(os.environ, {"IPHONE_BACKUP_TIMEZONE": "Not/A_Real_Zone"}):
-            with self.assertRaises(Exception):
+            with self.assertRaises(ZoneInfoNotFoundError):
                 app.resolve_full_recovery("A", "accept_staging", journal["transaction_id"])
+        verify_mock.assert_not_called()
         self.assertFalse(self.target.exists())
         self.assertTrue(self.staging.exists())
         self.assertEqual(app.read_transaction_journal("A")["transaction_id"], journal["transaction_id"])
 
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
     def test_verification_error_preserves_both_generations_for_manual_recovery(self, verify_mock):
         self.target.mkdir()
         (self.target / "partial-new").write_text("new")
