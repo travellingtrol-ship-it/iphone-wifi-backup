@@ -1,0 +1,167 @@
+"""Strict TOML configuration for the clean iPhone backup runner."""
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+_UUID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
+_UDID = re.compile(r"^[0-9A-Fa-f-]{16,64}$")
+
+
+class ConfigurationError(ValueError):
+    """Configuration is incomplete, inconsistent or unsafe."""
+
+
+@dataclass(frozen=True)
+class NotificationConfig:
+    sendmail: str | None = None
+    email_sender: str | None = None
+    email_recipient: str | None = None
+    ntfy_server: str | None = None
+    ntfy_topic: str | None = None
+    ntfy_token_service: str = "iphone-backup-notifications"
+    ntfy_token_key: str = "ntfy-token"
+
+
+@dataclass(frozen=True)
+class BackupConfig:
+    device_udid: str
+    filesystem_uuid: str
+    storage_mountpoint: Path
+    backup_root: Path
+    state_directory: Path
+    lock_path: Path
+    pymobiledevice3: Path
+    secret_tool: str
+    keyring_service: str
+    timezone_name: str
+    discovery_timeout_seconds: float
+    backup_timeout_seconds: int
+    space_check_interval_seconds: float
+    graceful_stop_seconds: float
+    terminate_seconds: float
+    kill_reap_seconds: float
+    min_free_bytes: int
+    alert_free_bytes: int
+    notifications: NotificationConfig
+
+    @classmethod
+    def load(cls, path: Path) -> "BackupConfig":
+        try:
+            with Path(path).open("rb") as stream:
+                raw = tomllib.load(stream)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigurationError(f"cannot read configuration file: {exc}") from exc
+
+        allowed_sections = {"device", "storage", "paths", "tools", "schedule", "notifications"}
+        if set(raw) - allowed_sections:
+            raise ConfigurationError(f"unknown configuration sections: {', '.join(sorted(set(raw) - allowed_sections))}")
+
+        def section(name: str, allowed: set[str]) -> dict[str, Any]:
+            value = raw.get(name, {})
+            if not isinstance(value, dict):
+                raise ConfigurationError(f"[{name}] must be a table")
+            extra = set(value) - allowed
+            if extra:
+                raise ConfigurationError(f"unknown [{name}] keys: {', '.join(sorted(extra))}")
+            return value
+
+        device = section("device", {"udid"})
+        storage = section("storage", {"filesystem_uuid", "mountpoint", "backup_root", "min_free_gib", "alert_free_gib"})
+        paths = section("paths", {"state_directory", "lock_path"})
+        tools = section("tools", {"pymobiledevice3", "secret_tool", "keyring_service"})
+        schedule = section("schedule", {
+            "timezone", "discovery_timeout_seconds", "backup_timeout_seconds",
+            "space_check_interval_seconds", "graceful_stop_seconds",
+            "terminate_seconds", "kill_reap_seconds",
+        })
+        notifications = section("notifications", {
+            "sendmail", "email_sender", "email_recipient", "ntfy_server",
+            "ntfy_topic", "ntfy_token_service", "ntfy_token_key",
+        })
+
+        def required(table: dict[str, Any], key: str, section_name: str) -> Any:
+            if key not in table or table[key] in (None, ""):
+                raise ConfigurationError(f"missing [{section_name}] {key}")
+            return table[key]
+
+        udid = str(required(device, "udid", "device"))
+        fs_uuid = str(required(storage, "filesystem_uuid", "storage"))
+        if not _UDID.fullmatch(udid):
+            raise ConfigurationError("device UDID has an invalid format")
+        if not _UUID.fullmatch(fs_uuid):
+            raise ConfigurationError("filesystem UUID has an invalid format")
+
+        mountpoint = Path(str(required(storage, "mountpoint", "storage"))).expanduser()
+        backup_root = Path(str(required(storage, "backup_root", "storage"))).expanduser()
+        state_dir = Path(str(required(paths, "state_directory", "paths"))).expanduser()
+        lock_path = Path(str(required(paths, "lock_path", "paths"))).expanduser()
+        executable = Path(str(required(tools, "pymobiledevice3", "tools"))).expanduser()
+        secret_tool = str(tools.get("secret_tool", "/usr/bin/secret-tool"))
+        keyring_service = str(tools.get("keyring_service", "iphone-backup"))
+
+        for name, value in (
+            ("mountpoint", mountpoint),
+            ("backup_root", backup_root),
+            ("state_directory", state_dir),
+            ("lock_path", lock_path),
+            ("pymobiledevice3", executable),
+        ):
+            if not value.is_absolute():
+                raise ConfigurationError(f"{name} must be an absolute path")
+
+        try:
+            backup_root.absolute().relative_to(mountpoint.absolute())
+        except ValueError as exc:
+            raise ConfigurationError("backup_root must be beneath storage.mountpoint") from exc
+        try:
+            state_dir.absolute().relative_to(mountpoint.absolute())
+        except ValueError:
+            pass
+        else:
+            raise ConfigurationError("state_directory must be on the internal disk, outside the external SSD")
+
+        notification_config = NotificationConfig(**notifications)
+        if bool(notification_config.email_sender) != bool(notification_config.email_recipient):
+            raise ConfigurationError("email_sender and email_recipient must be configured together")
+        if notification_config.email_sender and not notification_config.sendmail:
+            raise ConfigurationError("sendmail is required when email delivery is configured")
+        if bool(notification_config.ntfy_server) != bool(notification_config.ntfy_topic):
+            raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
+
+        def positive_number(table: dict[str, Any], key: str, default: float) -> float:
+            value = float(table.get(key, default))
+            if value <= 0:
+                raise ConfigurationError(f"{key} must be positive")
+            return value
+
+        min_free = int(storage.get("min_free_gib", 50)) * 1024**3
+        alert_free = int(storage.get("alert_free_gib", 100)) * 1024**3
+        if min_free <= 0 or alert_free <= min_free:
+            raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
+
+        return cls(
+            device_udid=udid,
+            filesystem_uuid=fs_uuid.lower(),
+            storage_mountpoint=mountpoint,
+            backup_root=backup_root,
+            state_directory=state_dir,
+            lock_path=lock_path,
+            pymobiledevice3=executable,
+            secret_tool=secret_tool,
+            keyring_service=keyring_service,
+            timezone_name=str(schedule.get("timezone", "Europe/Brussels")),
+            discovery_timeout_seconds=positive_number(schedule, "discovery_timeout_seconds", 8.0),
+            backup_timeout_seconds=int(schedule.get("backup_timeout_seconds", 8 * 60 * 60)),
+            space_check_interval_seconds=positive_number(schedule, "space_check_interval_seconds", 30.0),
+            graceful_stop_seconds=positive_number(schedule, "graceful_stop_seconds", 30.0),
+            terminate_seconds=positive_number(schedule, "terminate_seconds", 10.0),
+            kill_reap_seconds=positive_number(schedule, "kill_reap_seconds", 10.0),
+            min_free_bytes=min_free,
+            alert_free_bytes=alert_free,
+            notifications=notification_config,
+        )
