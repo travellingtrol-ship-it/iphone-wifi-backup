@@ -220,5 +220,8 @@ def safe_remove_tree(root: Path, path: Path) -> None:
         raise StorageOperationError(f"cannot remove staging tree: {exc}") from exc
     finally:
         os.close(root_fd)
+    final_info = path.lstat()
+    if (final_info.st_dev, final_info.st_ino) != (path_info.st_dev, path_info.st_ino):
+        raise StorageOperationError("staging tree identity changed before final removal")
     os.rmdir(path)
     fsync_directory(path.parent)
