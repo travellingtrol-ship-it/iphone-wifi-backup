@@ -33,6 +33,7 @@ from .storage import (
     durable_rename,
     ensure_directory,
     path_under_root,
+    safe_remove_tree,
 )
 
 
@@ -187,6 +188,67 @@ class TransactionManager:
             pass
         raise NeedsOperatorError(reason)
 
+
+    def begin_preparing(self, tx: TransactionRecord) -> None:
+        """Persist transaction intent before creating or modifying a working candidate."""
+        self._validate_storage()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("new transaction must begin in PREPARING")
+        current = self.state_store.load().transaction
+        if current is None or current.transaction_id != tx.transaction_id or current.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("candidate registration requires its persisted PREPARING transaction")
+        for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
+                      tx.rejected_path, tx.quarantine_path):
+            self._path(value)
+        if self._exists(tx.candidate_path):
+            raise TransactionError("candidate path already exists before PREPARING")
+        if self._exists(tx.active_path):
+            if tx.previous_uuid is None:
+                raise TransactionError("active generation exists but transaction has no previous UUID")
+            self._assert_previous(tx, tx.active_path)
+        elif tx.previous_uuid is not None:
+            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
+            if self._exists(value):
+                raise TransactionError(f"transaction destination already exists: {value}")
+        try:
+            self.state_store.update(
+                lambda state: PersistentState(
+                    revision=state.revision,
+                    scheduler=state.scheduler,
+                    transaction=tx,
+                    last_storage_alert_at=state.last_storage_alert_at,
+                    last_full_backup_alert_at=state.last_full_backup_alert_at,
+                )
+            )
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot persist PREPARING intent: {exc}") from exc
+
+    def abort_preparing(self, *, writer_stopped: bool) -> str:
+        """Remove only this transaction's incomplete staging tree after writer exit is proven."""
+        if not writer_stopped:
+            raise TransactionError("staging cleanup requires confirmed writer exit and reaping")
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("only a PREPARING transaction can be aborted this way")
+        staging_parent = Path(tx.candidate_path).parent
+        safe_remove_tree(self.root, staging_parent)
+
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.transaction
+            if current is None or current.transaction_id != tx.transaction_id:
+                raise TransactionError("transaction changed while aborting PREPARING")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=replace(state.scheduler, pending_slot=tx.slot),
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+            )
+        self.state_store.update(clear)
+        return "aborted"
+
     def register_candidate(self, tx: TransactionRecord) -> None:
         """Register a closed, marked and verified candidate before any slot rename."""
         self._validate_storage()
@@ -282,8 +344,14 @@ class TransactionManager:
             TransactionPhase.ROLLED_BACK,
         }:
             return self._continue_rollback(tx)
-        if tx.phase in {TransactionPhase.PREPARING, TransactionPhase.DONE}:
-            return self._continue_rollback(tx) if tx.phase is TransactionPhase.PREPARING else self._clear_done(tx)
+        if tx.phase is TransactionPhase.PREPARING:
+            if self._exists(tx.candidate_path):
+                self._assert_candidate(tx, tx.candidate_path)
+                self.register_candidate(tx)
+                return self.promote()
+            self._operator(tx, "PREPARING transaction has no verified candidate marker; writer completion is unknown")
+        if tx.phase is TransactionPhase.DONE:
+            return self._clear_done(tx)
         raise TransactionError(f"unsupported transaction phase: {tx.phase.value}")
 
     def rollback(self) -> str:
