@@ -139,7 +139,8 @@ class TransactionRecord:
     candidate_uuid: str
     full_backup: bool
     previous_uuid: str | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    recovery_note: str | None = None
+    created_at datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
 
     def __post_init__(self) -> None:
@@ -168,6 +169,7 @@ class TransactionRecord:
             "candidate_uuid": str(UUID(self.candidate_uuid)),
             "full_backup": self.full_backup,
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
+            "recovery_note": self.recovery_note,
             "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
             "verification": self.verification.to_dict(),
         }
@@ -176,7 +178,7 @@ class TransactionRecord:
     def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
-                     "full_backup", "previous_uuid", "created_at", "verification"}, "transaction")
+                     "full_backup", "previous_uuid", "recovery_note", "created_at", "verification"}, "transaction")
         try:
             return cls(
                 transaction_id=data["transaction_id"],
@@ -190,6 +192,7 @@ class TransactionRecord:
                 candidate_uuid=data["candidate_uuid"],
                 full_backup=data["full_backup"],
                 previous_uuid=data.get("previous_uuid"),
+                recovery_note=data.get("recovery_note"),
                 created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
                 verification=VerificationEvidence.from_dict(data.get("verification", {})),
             )
