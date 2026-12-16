@@ -1,0 +1,141 @@
+"""External SSD identity, safe path handling and durable namespace operations."""
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+from typing import Iterable
+
+from .durability import DurabilityError, fsync_directory
+
+
+class StorageIdentityError(RuntimeError):
+    """The configured external filesystem is absent or not the expected device."""
+
+
+class StorageOperationError(RuntimeError):
+    """A safe filesystem operation could not be completed."""
+
+
+class StorageGuard:
+    """Require the configured mountpoint to be backed by the expected UUID."""
+
+    def __init__(self, mountpoint: Path, filesystem_uuid: str):
+        self.mountpoint = Path(mountpoint)
+        self.filesystem_uuid = filesystem_uuid.lower()
+        self.device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
+
+    def validate(self) -> os.stat_result:
+        try:
+            mount_info = self.mountpoint.lstat()
+            if stat.S_ISLNK(mount_info.st_mode) or not stat.S_ISDIR(mount_info.st_mode):
+                raise StorageIdentityError("backup mountpoint must be a real directory")
+            if not os.path.ismount(self.mountpoint):
+                raise StorageIdentityError("configured backup path is not a mountpoint")
+            device_info = self.device_path.stat()
+            if not stat.S_ISBLK(device_info.st_mode):
+                raise StorageIdentityError("configured UUID does not resolve to a block device")
+            mounted = self.mountpoint.stat()
+        except StorageIdentityError:
+            raise
+        except OSError as exc:
+            raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
+        mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
+        expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
+        if mounted_device != expected_device:
+            raise StorageIdentityError(
+                f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
+            )
+        return mounted
+
+
+def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Path:
+    """Return a lexical absolute path beneath root, rejecting symlink components."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise StorageOperationError(f"path escapes backup root: {path}") from exc
+
+    current = root
+    try:
+        root_info = current.lstat()
+    except OSError as exc:
+        raise StorageOperationError(f"cannot inspect backup root: {exc}") from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise StorageOperationError("backup root must be a real directory")
+
+    for part in relative.parts:
+        if part in ("", ".", ".."):
+            raise StorageOperationError("unsafe path component")
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise StorageOperationError(f"required path does not exist: {current}")
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect path {current}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise StorageOperationError(f"symlink in backup path: {current}")
+    return path
+
+
+def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
+    """Create missing directories one level at a time and fsync each parent."""
+    root = Path(os.path.abspath(root))
+    target = path_under_root(root, path)
+    relative = target.relative_to(root)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            try:
+                current.mkdir(mode=mode)
+                fsync_directory(current.parent)
+            except OSError as exc:
+                raise StorageOperationError(f"cannot create directory {current}: {exc}") from exc
+            info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise StorageOperationError(f"directory component is not a real directory: {current}")
+    return target
+
+
+def durable_rename(root: Path, source: Path, destination: Path) -> None:
+    """Rename on the same filesystem and fsync both affected parent directories."""
+    source = path_under_root(root, source, allow_missing=False)
+    destination = path_under_root(root, destination)
+    if source == destination:
+        raise StorageOperationError("source and destination paths are identical")
+    try:
+        src_info = source.lstat()
+        if stat.S_ISLNK(src_info.st_mode):
+            raise StorageOperationError("rename source cannot be a symlink")
+        if destination.exists() or destination.is_symlink():
+            raise StorageOperationError(f"rename destination already exists: {destination}")
+        dst_parent = destination.parent
+        if not dst_parent.is_dir():
+            raise StorageOperationError(f"rename destination parent is missing: {dst_parent}")
+        parent_info = dst_parent.stat()
+        if src_info.st_dev != parent_info.st_dev:
+            raise StorageOperationError("rename would cross filesystem boundaries")
+        os.rename(source, destination)
+        fsync_directory(source.parent)
+        if destination.parent != source.parent:
+            fsync_directory(destination.parent)
+    except StorageOperationError:
+        raise
+    except (OSError, DurabilityError) as exc:
+        raise StorageOperationError(f"durable rename failed: {exc}") from exc
+
+
+def available_bytes(path: Path) -> int:
+    try:
+        info = os.statvfs(path)
+    except OSError as exc:
+        raise StorageOperationError(f"cannot read free space: {exc}") from exc
+    return info.f_bavail * info.f_frsize
