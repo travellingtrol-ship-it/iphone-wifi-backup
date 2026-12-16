@@ -27,6 +27,7 @@ def sample_state() -> PersistentState:
         rejected_path="/mnt/backup/.rejected/tx-1",
         quarantine_path="/mnt/backup/.quarantine/tx-1",
         candidate_uuid=str(uuid4()),
+        device_udid="test-device",
         full_backup=True,
         previous_uuid=str(uuid4()),
         created_at=now,
