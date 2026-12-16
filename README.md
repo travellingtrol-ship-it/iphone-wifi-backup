@@ -211,3 +211,8 @@ The verifier still checks encrypted manifest readability, not every payload obje
 - Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
 
 RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+
+
+## RC11 review corrections
+
+RC11 corrects the RC10 test decorator placement and strengthens the timezone regression assertion so it checks the exact configuration error before verification. Recovery inspection retains its transaction ID when a target marker read fails, reports the affected check as indeterminate, and continues independent previous-generation eligibility checks. Timezone preflight is required only when an acceptance path needs to generate a new completion timestamp; rollback remains timezone-independent. RC10's CI failure and RC11's own pending validation are documented separately.
