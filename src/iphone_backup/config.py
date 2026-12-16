@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 
 _UUID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
@@ -125,7 +126,23 @@ class BackupConfig:
         else:
             raise ConfigurationError("state_directory must be on the internal disk, outside the external SSD")
 
+        try:
+            ZoneInfo(str(schedule.get("timezone", "Europe/Brussels")))
+        except Exception as exc:
+            raise ConfigurationError("schedule.timezone is not a valid IANA timezone") from exc
+        try:
+            lock_path.absolute().relative_to(state_dir.absolute())
+        except ValueError as exc:
+            raise ConfigurationError("lock_path must be inside state_directory") from exc
+
         notification_config = NotificationConfig(**notifications)
+        for key in ("sendmail", "email_sender", "email_recipient", "ntfy_server", "ntfy_topic",
+                    "ntfy_token_service", "ntfy_token_key"):
+            value = getattr(notification_config, key)
+            if value is not None and not isinstance(value, str):
+                raise ConfigurationError(f"notifications.{key} must be text")
+        if notification_config.sendmail and not Path(notification_config.sendmail).is_absolute():
+            raise ConfigurationError("notifications.sendmail must be an absolute path")
         if bool(notification_config.email_sender) != bool(notification_config.email_recipient):
             raise ConfigurationError("email_sender and email_recipient must be configured together")
         if notification_config.email_sender and not notification_config.sendmail:
@@ -144,6 +161,10 @@ class BackupConfig:
         if min_free <= 0 or alert_free <= min_free:
             raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
 
+        backup_timeout = int(schedule.get("backup_timeout_seconds", 8 * 60 * 60))
+        if backup_timeout <= 0:
+            raise ConfigurationError("backup_timeout_seconds must be positive")
+
         return cls(
             device_udid=udid,
             filesystem_uuid=fs_uuid.lower(),
@@ -156,7 +177,7 @@ class BackupConfig:
             keyring_service=keyring_service,
             timezone_name=str(schedule.get("timezone", "Europe/Brussels")),
             discovery_timeout_seconds=positive_number(schedule, "discovery_timeout_seconds", 8.0),
-            backup_timeout_seconds=int(schedule.get("backup_timeout_seconds", 8 * 60 * 60)),
+            backup_timeout_seconds=backup_timeout,
             space_check_interval_seconds=positive_number(schedule, "space_check_interval_seconds", 30.0),
             graceful_stop_seconds=positive_number(schedule, "graceful_stop_seconds", 30.0),
             terminate_seconds=positive_number(schedule, "terminate_seconds", 10.0),
