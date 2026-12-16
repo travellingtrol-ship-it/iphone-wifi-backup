@@ -1,8 +1,8 @@
 # iPhone Wi-Fi Backup — project restart notes
 
-**Last updated:** 15 December 2026  
-**Current candidate:** 0.2.0-rc9  
-**Status:** PR #7 is open and marked ready for review. RC9 addresses the RC8 CI failure and RC8 review findings. CI passed (81 tests); independent reviews pending. Nothing is merged or installed.
+**Last updated:** 16 December 2026  
+**Current candidate:** 0.2.0-rc12  
+**Status:** RC12 is published for independent review in PR #10. CI and fresh CodeRabbit/Qodo reviews are pending. Nothing is merged or installed.
 
 ## 1. Repository and review branches
 
@@ -130,3 +130,8 @@ Known design limits remain unchanged: incremental backups write directly into th
 
 
 RC9 CI result: Python syntax compilation PASSED; 81 automated tests PASSED on GitHub Actions / Ubuntu 26.04.1 / Python 3.12. Run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748. This validates only mocked/unit/simulation tests, not the physical iPhone, SSD, keyring, restore or unattended systemd behaviour.
+
+
+## RC12 review findings and changes
+
+RC11 received completed CodeRabbit and Qodo reviews on commit 92a075cc3a237a0f5668e21a4eb63cde2356e15a. Their actionable findings included dry-run mode dispatch, ambiguous installed-candidate acceptance, identity-blind cleanup, timestamp parsing dependent on configured timezone, incomplete rollback retry handling, pre-install interrupted-swap recovery, state-save ordering before previous-generation retirement, stale version/documentation labels, and broad CI token permissions/duplicate triggers. RC12 contains targeted corrections for these findings. Its automated validation and independent reviews must be assessed separately; no physical-device, SSD, restore or unattended-service testing is implied.
