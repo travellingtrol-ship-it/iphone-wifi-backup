@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 from .durability import durable_candidate, fsync_directory
-from .generation import GenerationError, GenerationMarker, read_marker
+from .generation import GenerationError, GenerationMarker, read_marker, update_marker
 from .models import (
     DurabilityEvidence,
     PersistentState,
@@ -115,7 +115,9 @@ class TransactionManager:
         except GenerationError as exc:
             raise NeedsOperatorError(f"generation identity cannot be verified at {path}: {exc}") from exc
 
-    def _assert_candidate(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
+    def _assert_candidate(
+        self, tx: TransactionRecord, path_value: str, *, require_durability: bool = True
+    ) -> GenerationMarker:
         marker = self._marker(path_value)
         if marker.generation_uuid != tx.candidate_uuid:
             raise NeedsOperatorError(f"candidate UUID mismatch at {path_value}")
@@ -158,6 +160,8 @@ class TransactionManager:
             self._operator(tx, f"previous generation belongs to a different device at {path_value}")
         if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
             self._operator(tx, f"previous generation lacks required verification at {path_value}")
+        if marker.durability is None:
+            self._operator(tx, f"previous generation has no recorded durability barrier at {path_value}")
         return marker
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
@@ -269,8 +273,9 @@ class TransactionManager:
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
-        candidate_marker = self._assert_candidate(tx, tx.candidate_path)
-        self._verify_candidate(tx, tx.candidate_path)
+        candidate_marker = self._assert_candidate(
+            tx, tx.candidate_path, require_durability=False
+        )
         if self._exists(tx.active_path):
             if tx.previous_uuid is None:
                 raise TransactionError("active generation exists but transaction has no previous UUID")
@@ -285,14 +290,22 @@ class TransactionManager:
         filesystem_type = self._validate_storage()
         barrier = durable_candidate(self._path(tx.candidate_path, must_exist=True), filesystem_type=filesystem_type)
         self._validate_storage()
-        candidate_marker = self._assert_candidate(tx, tx.candidate_path)
-        self._verify_candidate(tx, tx.candidate_path)
         durability = DurabilityEvidence(
             method=str(barrier["method"]),
             filesystem_type=str(barrier["filesystem_type"]),
             regular_files=int(barrier["regular_files"]),
             completed_at=datetime.fromtimestamp(int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc),
         )
+        updated_marker = replace(candidate_marker, durability=durability)
+        update_marker(
+            self._path(tx.candidate_path, must_exist=True),
+            updated_marker,
+            expected_generation_uuid=tx.candidate_uuid,
+            expected_transaction_id=tx.transaction_id,
+        )
+        self._validate_storage()
+        candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
+        self._verify_candidate(tx, tx.candidate_path)
         ready = replace(
             tx,
             phase=TransactionPhase.CANDIDATE_READY,
@@ -356,7 +369,7 @@ class TransactionManager:
             return self._continue_rollback(tx)
         if tx.phase is TransactionPhase.PREPARING:
             if self._exists(tx.candidate_path):
-                self._assert_candidate(tx, tx.candidate_path)
+                self._assert_candidate(tx, tx.candidate_path, require_durability=False)
                 self.register_candidate(tx)
                 return self.promote()
             self._operator(tx, "PREPARING transaction has no verified candidate marker; writer completion is unknown")
