@@ -411,7 +411,8 @@ def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
     with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
         manager.promote()
     assert Path(tx.active_path).is_dir()
-    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+    assert not Path(tx.candidate_path).exists()
     assert store.load().transaction is not None
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
 
