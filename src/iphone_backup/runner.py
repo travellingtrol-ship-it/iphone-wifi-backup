@@ -29,6 +29,8 @@ from .notifications import (
     SecretToolTokenProvider,
 )
 from .scheduler import plan_next_backup, set_pending_slot
+from .settings_audit import SettingsAudit, SettingsAuditError
+from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore
 from .storage import StorageGuard, available_bytes, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
@@ -48,6 +50,8 @@ class BackupRunner:
             keyring_service=config.keyring_service,
             secret_tool=config.secret_tool,
         ))
+        self.settings_inventory = PyiosbackupSettingsInventory(self.verifier)
+        self.settings_audit = SettingsAudit(config.state_directory / "settings-audit")
         self.discovery = BonjourDeviceDiscovery(
             config.device_udid,
             timeout_seconds=config.discovery_timeout_seconds,
@@ -258,6 +262,21 @@ class BackupRunner:
                 device.udid,
                 device.host,
             )
+            try:
+                inventory = self.settings_inventory.inventory(active_path, device.udid)
+                changes = self.settings_audit.capture(
+                    inventory,
+                    generation_uuid=candidate_uuid,
+                    captured_at=self.transaction_manager.clock(),
+                )
+                self.logger.info(
+                    "settings audit recorded: %s identifiable artifacts, %s changes",
+                    len(inventory),
+                    len(changes),
+                )
+            except (SettingsInventoryError, SettingsAuditError):
+                self.logger.exception("backup committed, but settings audit could not be completed")
+                return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:settings-audit-failed"
             return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
 
         except ShutdownIncompleteError as exc:
