@@ -715,15 +715,17 @@ def show_full_recovery(slot: str) -> None:
 
 def record_accepted_full_backup(slot: str, journal: dict) -> None:
     """Persist operator acceptance in scheduler state before releasing the hold."""
-    if not journal.get("completed_at"):
+    state = load_state()
+    completed = journal.get("completed_at")
+    if not completed:
+        completed = now_local().isoformat(timespec="seconds")
         journal = write_transaction_journal(
             slot, "installed_pending_state",
             transaction_id=journal["transaction_id"],
             staged_identity=journal.get("staged_identity"),
-            completed_at=now_local().isoformat(timespec="seconds"),
+            previous_identity=journal.get("previous_identity"),
+            completed_at=completed,
         )
-    state = load_state()
-    completed = journal["completed_at"]
     state["last_success"] = completed
     state["last_slot"] = slot
     state[f"last_full_{slot}"] = completed
@@ -846,10 +848,13 @@ def resolve_full_recovery(
                 journal.get("completed_at") or acceptance_completed_at
             ),
         )
+        record_accepted_full_backup(slot, journal)
         if previous.exists():
+            if (not isinstance(journal.get("previous_identity"), dict)
+                    or generation_identity(previous) != journal["previous_identity"]):
+                raise RuntimeError("Previous generation identity changed; preserving it.")
             shutil.rmtree(previous)
             sync_backup_root()
-        record_accepted_full_backup(slot, journal)
     elif resolution == "accept_installed":
         if not target.exists():
             raise RuntimeError("accept_installed requires an existing target generation.")
@@ -872,13 +877,19 @@ def resolve_full_recovery(
                 or now_local().isoformat(timespec="seconds")
             ),
         )
+        record_accepted_full_backup(slot, journal)
         if previous.exists():
+            if (not isinstance(journal.get("previous_identity"), dict)
+                    or generation_identity(previous) != journal["previous_identity"]):
+                raise RuntimeError("Previous generation identity changed; preserving it.")
             shutil.rmtree(previous)
             sync_backup_root()
         if staging.exists():
+            if (not isinstance(journal.get("staged_identity"), dict)
+                    or generation_identity(staging) != journal["staged_identity"]):
+                raise RuntimeError("Staging generation identity changed; preserving it.")
             shutil.rmtree(staging)
             sync_backup_root()
-        record_accepted_full_backup(slot, journal)
     else:
         raise ValueError(f"Unknown recovery resolution: {resolution!r}")
     clear_transaction_journal(slot)
@@ -936,8 +947,14 @@ def recover_full_transaction(slot: str) -> int | None:
                 "the previous generation still exists or is already restored."
             ) from exc
         if previous.exists():
+            if (not isinstance(journal.get("previous_identity"), dict)
+                    or generation_identity(previous) != journal["previous_identity"]):
+                raise RuntimeError("Previous generation identity changed; preserving recovery journal.")
             shutil.rmtree(previous)
         if staging.exists():
+            if (not isinstance(journal.get("staged_identity"), dict)
+                    or generation_identity(staging) != journal["staged_identity"]):
+                raise RuntimeError("Staging generation identity changed; preserving recovery journal.")
             shutil.rmtree(staging)
         # Retry even when an earlier attempt removed paths but failed its fsync.
         sync_backup_root()
