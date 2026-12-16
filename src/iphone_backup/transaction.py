@@ -114,13 +114,16 @@ class TransactionManager:
     def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
         if tx.previous_uuid is None:
             raise NeedsOperatorError("transaction has no previous generation identity")
-        marker = self._marker(path_value)
+        try:
+            marker = self._marker(path_value)
+        except NeedsOperatorError as exc:
+            self._operator(tx, str(exc))
         if marker.generation_uuid != tx.previous_uuid or marker.slot is not tx.slot:
-            raise NeedsOperatorError(f"previous generation identity mismatch at {path_value}")
+            self._operator(tx, f"previous generation identity mismatch at {path_value}")
         if marker.device_udid != tx.device_udid:
-            raise NeedsOperatorError(f"previous generation belongs to a different device at {path_value}")
+            self._operator(tx, f"previous generation belongs to a different device at {path_value}")
         if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
-            raise NeedsOperatorError(f"previous generation lacks required verification at {path_value}")
+            self._operator(tx, f"previous generation lacks required verification at {path_value}")
         return marker
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
