@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from iphone_backup.durability import fsync_directory
-from iphone_backup.generation import GenerationMarker, write_marker
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.models import (
     PersistentState,
     SchedulerState,
@@ -99,7 +99,10 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
             full_backup=True,
         )
     store = StateStore(tmp_path / "internal" / "state.json")
-    manager = TransactionManager(root, store, FakeStorageGuard(root))
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
     tx = TransactionRecord(
         transaction_id=txid,
         slot=slot,
@@ -366,7 +369,10 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
         transaction_id=str(uuid4()),
     )
     store = StateStore(tmp_path / "internal" / "state.json")
-    manager = TransactionManager(root, store, FakeStorageGuard(root))
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
     tx = TransactionRecord(
         transaction_id=txid,
         slot=Slot.A,
