@@ -8,7 +8,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=XDG_RUNTIME_DIR=%t
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 UMask=0077
-KillMode=control-group
+KillMode=mixed
 TimeoutStartSec=9h
-TimeoutStopSec=45s
+TimeoutStopSec=65s
 SendSIGKILL=yes
