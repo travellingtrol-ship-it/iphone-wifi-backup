@@ -27,7 +27,9 @@ class PyiosbackupSettingsInventory:
         entries: dict[str, str] = {}
         try:
             for entry in backup.iter_files():
-                key = f"{entry.domain}/{entry.relative_path}"
+                domain = str(entry.domain).strip("/")
+                relative_path = str(entry.relative_path).replace("\\", "/").lstrip("/")
+                key = f"{domain}/{relative_path}"
                 # The shared filter is the authoritative allowlist and path validator.
                 if not filter_settings_inventory({key: "0" * 64}):
                     continue
