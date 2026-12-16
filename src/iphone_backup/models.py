@@ -277,7 +277,20 @@ class SchedulerState:
     last_success_at: datetime | None = None
     last_full_a_at: datetime | None = None
     last_full_b_at: datetime | None = None
+    last_slot: Slot = Slot.B
     pending_slot: Slot | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.last_slot, Slot):
+            raise ModelError("last_slot must be a Slot")
+        if self.pending_slot is not None and not isinstance(self.pending_slot, Slot):
+            raise ModelError("pending_slot must be a Slot or null")
+        for name in ("last_success_at", "last_full_a_at", "last_full_b_at"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+            ):
+                raise ModelError(f"{name} must be timezone-aware")
 
     def to_dict(self) -> dict[str, Any]:
         def iso(value: datetime | None) -> str | None:
@@ -286,20 +299,23 @@ class SchedulerState:
             "last_success_at": iso(self.last_success_at),
             "last_full_a_at": iso(self.last_full_a_at),
             "last_full_b_at": iso(self.last_full_b_at),
+            "last_slot": self.last_slot.value,
             "pending_slot": self.pending_slot.value if self.pending_slot else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
-        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "pending_slot"}, "scheduler")
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot"}, "scheduler")
         try:
+            last_slot = Slot(data.get("last_slot", "B"))
             pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
         except ValueError as exc:
-            raise ModelError("invalid pending slot") from exc
+            raise ModelError("invalid scheduler slot") from exc
         return cls(
             _aware_datetime(data.get("last_success_at"), "last_success_at"),
             _aware_datetime(data.get("last_full_a_at"), "last_full_a_at"),
             _aware_datetime(data.get("last_full_b_at"), "last_full_b_at"),
+            last_slot,
             pending,
         )
 
