@@ -1,0 +1,87 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.models import (
+    ModelError,
+    PersistentState,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationEvidence,
+    VerificationLevel,
+)
+
+
+def sample_state() -> PersistentState:
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    tx = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        phase=TransactionPhase.CANDIDATE_READY,
+        candidate_path="/mnt/backup/.staging/tx-1",
+        candidate_uuid=str(uuid4()),
+        previous_uuid=str(uuid4()),
+        created_at=now,
+        verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=now,
+            file_count=120,
+            manifest_ok=True,
+        ),
+    )
+    return PersistentState(
+        revision=7,
+        scheduler=SchedulerState(last_success_at=now, pending_slot=Slot.B),
+        transaction=tx,
+        last_storage_alert_at=now,
+    )
+
+
+def test_state_round_trip_preserves_transaction_and_scheduler() -> None:
+    original = sample_state()
+    restored = PersistentState.from_dict(original.to_dict())
+    assert restored == original
+    assert restored.revision == 7
+    assert restored.transaction is not None
+    assert restored.transaction.phase is TransactionPhase.CANDIDATE_READY
+    assert restored.scheduler.pending_slot is Slot.B
+
+
+def test_future_schema_version_fails_closed() -> None:
+    data = sample_state().to_dict()
+    data["schema_version"] = 999
+    with pytest.raises(ModelError, match="unsupported state schema"):
+        PersistentState.from_dict(data)
+
+
+def test_unknown_state_field_fails_closed() -> None:
+    data = sample_state().to_dict()
+    data["mystery_flag"] = True
+    with pytest.raises(ModelError, match="unknown state fields"):
+        PersistentState.from_dict(data)
+
+
+def test_naive_timestamp_is_rejected() -> None:
+    data = sample_state().to_dict()
+    data["scheduler"]["last_success_at"] = "2026-12-16T20:00:00"
+    with pytest.raises(ModelError, match="must include a timezone"):
+        PersistentState.from_dict(data)
+
+
+def test_none_verification_cannot_claim_manifest_success() -> None:
+    with pytest.raises(ModelError, match="NONE verification"):
+        VerificationEvidence(manifest_ok=True)
+
+
+def test_transaction_path_must_be_absolute() -> None:
+    with pytest.raises(ModelError, match="absolute path"):
+        TransactionRecord(
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            phase=TransactionPhase.PREPARING,
+            candidate_path="relative/candidate",
+            candidate_uuid=str(uuid4()),
+        )
