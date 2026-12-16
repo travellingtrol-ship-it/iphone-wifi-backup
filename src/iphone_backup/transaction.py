@@ -68,6 +68,14 @@ class TransactionManager:
             raise StorageIdentityError(f"backup root is unavailable: {exc}") from exc
         if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             raise StorageIdentityError("backup root must be a real directory")
+        mountpoint = Path(self.storage_guard.mountpoint)
+        try:
+            self.root.absolute().relative_to(mountpoint.absolute())
+            mount_info = mountpoint.stat()
+        except (ValueError, OSError) as exc:
+            raise StorageIdentityError("backup root is not beneath the validated SSD mountpoint") from exc
+        if root_info.st_dev != mount_info.st_dev:
+            raise StorageIdentityError("backup root is not on the validated SSD filesystem")
         return filesystem_type
 
     def _tx(self) -> TransactionRecord:
