@@ -24,6 +24,7 @@ from iphone_backup.transaction import NeedsOperatorError, TransactionManager
 class FakeStorageGuard:
     def __init__(self, root: Path):
         self.root = root
+        self.mountpoint = root
 
     def validate(self):
         return "ext4"
