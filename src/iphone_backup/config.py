@@ -149,6 +149,10 @@ class BackupConfig:
             raise ConfigurationError("sendmail is required when email delivery is configured")
         if bool(notification_config.ntfy_server) != bool(notification_config.ntfy_topic):
             raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
+        email_configured = bool(notification_config.email_sender and notification_config.email_recipient and notification_config.sendmail)
+        iphone_configured = bool(notification_config.ntfy_server and notification_config.ntfy_topic)
+        if email_configured != iphone_configured:
+            raise ConfigurationError("email and iPhone push channels must be configured together")
 
         def positive_number(table: dict[str, Any], key: str, default: float) -> float:
             value = float(table.get(key, default))
