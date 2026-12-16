@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from .durability import DurabilityError, atomic_write_json
-from .models import Slot, VerificationEvidence
+from .models import DurabilityEvidence, Slot, VerificationEvidence
 
 
 MARKER_NAME = ".iphone-backup-generation.json"
@@ -35,6 +35,7 @@ class GenerationMarker:
     full_backup: bool | None
     parent_uuid: str | None
     verification: VerificationEvidence
+    durability: DurabilityEvidence | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -58,6 +59,8 @@ class GenerationMarker:
             raise GenerationError("slot must be a Slot")
         if not isinstance(self.verification, VerificationEvidence):
             raise GenerationError("verification must be VerificationEvidence")
+        if self.durability is not None and not isinstance(self.durability, DurabilityEvidence):
+            raise GenerationError("durability must be DurabilityEvidence or null")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +75,7 @@ class GenerationMarker:
             "full_backup": self.full_backup,
             "parent_uuid": str(UUID(self.parent_uuid)) if self.parent_uuid else None,
             "verification": self.verification.to_dict(),
+            "durability": self.durability.to_dict() if self.durability else None,
         }
 
     @classmethod
@@ -79,7 +83,7 @@ class GenerationMarker:
         allowed = {
             "schema_version", "generation_uuid", "transaction_id", "slot", "device_udid",
             "backup_format", "tool_version", "created_at", "full_backup", "parent_uuid",
-            "verification",
+            "verification", "durability",
         }
         if not isinstance(data, dict) or set(data) - allowed:
             raise GenerationError("generation marker has an invalid document shape")
@@ -103,6 +107,7 @@ class GenerationMarker:
                 full_backup=data["full_backup"],
                 parent_uuid=data.get("parent_uuid"),
                 verification=VerificationEvidence.from_dict(verification_data),
+                durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
             )
         except GenerationError:
             raise
@@ -181,3 +186,22 @@ def require_generation(
     if marker.slot is not slot:
         raise GenerationError("generation slot does not match transaction intent")
     return marker
+
+def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_uuid: str,
+                  expected_transaction_id: str) -> None:
+    """Atomically update metadata only when the on-disk generation identity matches."""
+    path = Path(path)
+    existing = read_marker(path)
+    if (
+        existing.generation_uuid != expected_generation_uuid
+        or existing.transaction_id != expected_transaction_id
+    ):
+        raise GenerationError("generation identity changed before marker update")
+    marker_path = path / MARKER_NAME
+    info = marker_path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise GenerationError("generation marker must be a single-link regular file")
+    if marker.generation_uuid != existing.generation_uuid or marker.transaction_id != existing.transaction_id:
+        raise GenerationError("marker update cannot change generation identity")
+    atomic_write_json(marker_path, marker.to_dict(), mode=0o600)
+
