@@ -1,0 +1,133 @@
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.generation import GenerationMarker, MARKER_NAME, write_marker
+from iphone_backup.models import Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.working_copy import (
+    WorkingCopyBuilder,
+    WorkingCopyError,
+    WorkingCopyLowSpaceError,
+)
+
+
+def create_source(root: Path) -> Path:
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    (source / "Manifest.plist").write_bytes(b"manifest")
+    nested = source / "nested"
+    nested.mkdir()
+    (nested / "payload").write_bytes(b"payload-data")
+    write_marker(
+        source,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid="device-1",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+        ),
+    )
+    return source
+
+
+def test_working_copy_is_independent_and_omits_old_generation_marker(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx-1" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    result = builder.build(source, destination)
+
+    assert result.method == "ordinary-independent-copy"
+    assert result.regular_files == 2
+    assert result.bytes_copied == len(b"manifest") + len(b"payload-data")
+    assert not (destination / MARKER_NAME).exists()
+    assert (destination / "Manifest.plist").read_bytes() == b"manifest"
+    assert (destination / "nested" / "payload").read_bytes() == b"payload-data"
+
+    (destination / "nested" / "payload").write_bytes(b"changed")
+    assert (source / "nested" / "payload").read_bytes() == b"payload-data"
+
+
+def test_working_copy_rejects_symlink_source(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("secret")
+    (source / "link").symlink_to(outside)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="unsafe entry"):
+        builder.build(source, destination)
+    assert not destination.exists()
+
+
+def test_working_copy_rejects_hardlinked_source_file(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    file_path = source / "payload"
+    file_path.write_text("data")
+    (source / "second-link").hardlink_to(file_path)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="hard-linked"):
+        builder.build(source, destination)
+    assert not destination.exists()
+
+
+def test_working_copy_preflight_preserves_50_gib_reserve(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(
+        root, root, min_free_bytes=100,
+        free_space_probe=lambda path: 100 + 1,
+    )
+
+    with pytest.raises(WorkingCopyLowSpaceError, match="insufficient reserve"):
+        builder.build(source, destination)
+    assert source.is_dir()
+    assert not destination.exists()
+
+
+def test_working_copy_cleans_partial_destination_when_space_drops(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    checks = iter([1000, 1000, 0, 0, 0])
+    builder = WorkingCopyBuilder(
+        root, root, min_free_bytes=100,
+        free_space_probe=lambda path: next(checks, 0),
+    )
+
+    with pytest.raises(WorkingCopyLowSpaceError):
+        builder.build(source, destination)
+    assert source.is_dir()
+    assert not destination.exists()
