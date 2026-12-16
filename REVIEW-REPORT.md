@@ -110,3 +110,12 @@ RC11 validation status is pending its own GitHub Actions run. Tests use syntheti
 ## RC11 automated validation result
 
 On 16 December 2026, GitHub Actions completed Python syntax compilation and all 85 automated unit tests successfully on commit `893c3931974daf6c44cb2ffcba28392e9ebc0cc6` (run 49734215894, Ubuntu 26.04.1, Python 3.12). The workflow uses temporary directories and mocks only. It does not validate physical iPhone, keyring, SSD power-loss, unattended service, interrupted Wi-Fi transfer, or restore behaviour. The report's RC11 review corrections above remain subject to fresh independent review.
+
+
+## RC12 responses to independent RC11 reviews (2026-12-16)
+
+CodeRabbit completed a review of RC11 commit 92a075cc3a237a0f5668e21a4eb63cde2356e15a and reported major dry-run dispatch and recovery/durability risks, plus rollback-candidate eligibility and documentation issues. Qodo completed a seven-finding review of the same head, including test assertion mismatch, ambiguous acceptance without a staged identity, deletion of replaced generations, timezone-dependent journal parsing, pre-install interrupted-swap recovery, inconsistent release records, and CI permissions/triggers.
+
+RC12 changes include: rejecting conflicting recovery CLI modes; requiring the journal's staged identity for accept_installed; preserving the previous generation until scheduler state is saved; validating identities before recovery cleanup; validating stored ISO timestamps using their embedded offsets without loading the configured timezone; retrying rollback cleanup sync when staging has already disappeared; recovering an identity-matched previous/staging layout after a pre-install interruption; correcting the two recovery assertion patterns; setting the version to 0.2.0-rc12; and restricting workflow token permissions and push triggers.
+
+These are source changes only. RC12 CI has not yet been confirmed, and fresh independent reviews are pending. No physical iPhone, keyring, backup SSD, power-loss, restore, Wi-Fi interruption/resume, or unattended systemd test has been performed.
