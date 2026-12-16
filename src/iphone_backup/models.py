@@ -208,6 +208,8 @@ class TransactionRecord:
             raise ModelError("device_udid is required")
         if not isinstance(self.full_backup, bool):
             raise ModelError("full_backup must be boolean")
+        if not self.full_backup and self.previous_uuid is None:
+            raise ModelError("incremental transactions require a previous generation UUID")
         if self.recovery_note is not None and not isinstance(self.recovery_note, str):
             raise ModelError("recovery_note must be text or null")
         paths = (self.candidate_path, self.active_path, self.rollback_path,
