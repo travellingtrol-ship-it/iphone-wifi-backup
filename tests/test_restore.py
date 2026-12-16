@@ -1,0 +1,248 @@
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import types
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.device_discovery import DiscoveredDevice
+from iphone_backup.generation import GenerationMarker, write_marker
+from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.restore import BackupRestorer, RestoreError
+
+
+class FakeGuard:
+    def validate(self):
+        return "ext4"
+
+
+class FakeVerifier:
+    def __init__(self):
+        self.password_reads = 0
+        self.verified = []
+
+    def verify(self, path, device_udid):
+        self.verified.append((Path(path), device_udid))
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+        )
+
+    def backup_password(self):
+        self.password_reads += 1
+        return "secret-from-keyring"
+
+
+class FakeDiscovery:
+    def __init__(self, udid):
+        self.device = DiscoveredDevice(udid, "192.0.2.22", "27.2.1")
+
+    def discover(self):
+        return self.device
+
+
+def make_config(tmp_path: Path) -> BackupConfig:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    return BackupConfig(
+        device_udid="source-device",
+        filesystem_uuid="0e7cdf2f-0092-4493-a019-46137f0fc84c",
+        storage_mountpoint=mount,
+        backup_root=mount / "iPhone-Backups",
+        state_directory=tmp_path / "internal" / "state",
+        lock_path=tmp_path / "internal" / "state" / "runner.lock",
+        pymobiledevice3=tmp_path / "bin" / "pymobiledevice3",
+        secret_tool="/usr/bin/secret-tool",
+        keyring_service="iphone-backup",
+        timezone_name="Europe/Brussels",
+        discovery_timeout_seconds=1,
+        backup_timeout_seconds=100,
+        space_check_interval_seconds=1,
+        graceful_stop_seconds=1,
+        terminate_seconds=1,
+        kill_reap_seconds=1,
+        min_free_bytes=1,
+        alert_free_bytes=100 * 1024**3,
+        notifications=NotificationConfig(),
+    )
+
+
+def create_backup(config: BackupConfig, *, durable=True) -> Path:
+    path = config.backup_root / "Backup-A" / config.device_udid
+    path.mkdir(parents=True)
+    (path / "Manifest.plist").write_bytes(b"manifest")
+    (path / "Manifest.db").write_bytes(b"manifest-db")
+    marker = GenerationMarker(
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        device_udid=config.device_udid,
+        backup_format="mobilebackup2",
+        tool_version="test",
+        created_at=datetime.now(timezone.utc),
+        full_backup=True,
+        parent_uuid=None,
+        verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+        ),
+        durability=DurabilityEvidence(
+            method="fsync+syncfs",
+            filesystem_type="ext4",
+            regular_files=3,
+            completed_at=datetime.now(timezone.utc),
+        ) if durable else None,
+    )
+    write_marker(path, marker)
+    return path
+
+
+def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
+    package = types.ModuleType("pymobiledevice3")
+    lockdown_module = types.ModuleType("pymobiledevice3.lockdown")
+    services_module = types.ModuleType("pymobiledevice3.services")
+    backup_module = types.ModuleType("pymobiledevice3.services.mobilebackup2")
+
+    class Lockdown:
+        udid = actual_udid
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    async def create_using_mobdev2(host):
+        calls["host"] = host
+        return Lockdown()
+
+    class Service:
+        def __init__(self, lockdown):
+            self.lockdown = lockdown
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def restore(self, **kwargs):
+            calls["restore_args"] = kwargs
+
+    lockdown_module.create_using_mobdev2 = create_using_mobdev2
+    backup_module.MobileBackup2Service = Service
+    package.lockdown = lockdown_module
+    package.services = services_module
+    services_module.mobilebackup2 = backup_module
+    monkeypatch.setitem(sys.modules, "pymobiledevice3", package)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", lockdown_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services", services_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services.mobilebackup2", backup_module)
+
+
+def test_restore_uses_keyring_api_and_preserves_backup_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    backup_path = create_backup(config)
+    verifier = FakeVerifier()
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+    restorer = BackupRestorer(
+        config,
+        verifier,
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+    )
+
+    assert verifier.verified == [(backup_path, "source-device")]
+    assert verifier.password_reads == 1
+    assert calls["host"] == "192.0.2.22"
+    assert calls["restore_args"]["backup_directory"] == config.backup_root / "Backup-A"
+    assert calls["restore_args"]["source"] == "source-device"
+    assert calls["restore_args"]["password"] == "secret-from-keyring"
+    assert calls["restore_args"]["copy"] is True
+    assert calls["restore_args"]["settings"] is True
+    assert calls["restore_args"]["reboot"] is True
+
+
+def test_restore_requires_exact_target_confirmation(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    verifier = FakeVerifier()
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="exactly match"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="different-device",
+        )
+    assert verifier.password_reads == 0
+
+
+def test_restore_refuses_generation_without_durability_evidence(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, durable=False)
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="no recorded filesystem durability"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+
+def test_restore_refuses_unavailable_target_device(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    verifier = FakeVerifier()
+
+    class MissingDiscovery:
+        def __init__(self, udid):
+            pass
+        def discover(self):
+            return None
+
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=MissingDiscovery
+    )
+    with pytest.raises(RestoreError, match="not currently discoverable"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+    assert verifier.password_reads == 0
+
+
+def test_restore_refuses_unexpected_device_on_lockdown_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls, actual_udid="unexpected-device")
+    restorer = BackupRestorer(
+        config,
+        FakeVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+    with pytest.raises(RestoreError, match="encrypted restore failed"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+    assert "restore_args" not in calls
