@@ -65,7 +65,7 @@ def test_durable_candidate_records_barrier_evidence(tmp_path: Path) -> None:
     root = tmp_path / "candidate"
     root.mkdir()
     (root / "payload").write_text("payload")
-    evidence = durable_candidate(root)
+    evidence = durable_candidate(root, filesystem_type="ext4")
     assert evidence["method"] == "fsync-files-and-directories+syncfs"
     assert evidence["regular_files"] == 1
     assert isinstance(evidence["completed_unix_ns"], int)
