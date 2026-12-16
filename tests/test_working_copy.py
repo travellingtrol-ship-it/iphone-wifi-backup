@@ -131,3 +131,23 @@ def test_working_copy_cleans_partial_destination_when_space_drops(tmp_path: Path
         builder.build(source, destination)
     assert source.is_dir()
     assert not destination.exists()
+
+
+def test_working_copy_rejects_source_directory_mutation_during_copy(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+
+    class MutatingBuilder(WorkingCopyBuilder):
+        def _copy_directory(self, source_fd, destination_fd, root_device):
+            result = super()._copy_directory(source_fd, destination_fd, root_device)
+            (source / "late-added-zero-byte-file").write_bytes(b"")
+            return result
+
+    builder = MutatingBuilder(root, root, min_free_bytes=1)
+    with pytest.raises(WorkingCopyError, match="source directory changed"):
+        builder.build(source, destination)
+    assert (source / "late-added-zero-byte-file").exists()
+    assert not destination.exists()
