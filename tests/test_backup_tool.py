@@ -125,5 +125,5 @@ def test_shutdown_escalates_with_bounded_signal_sequence(
         kill_reap_seconds=0.1,
     )
     assert result == -signal.SIGKILL
-    assert signals[:3] == [signal.SIGINT, 0, signal.SIGTERM]
+    assert signals[:3] == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
     assert signal.SIGKILL in signals
