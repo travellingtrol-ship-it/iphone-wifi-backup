@@ -8,6 +8,7 @@ import pytest
 from iphone_backup.durability import fsync_directory
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.models import (
+    DurabilityEvidence,
     PersistentState,
     SchedulerState,
     Slot,
@@ -67,6 +68,12 @@ def make_generation(
             full_backup=full_backup,
             parent_uuid=parent_uuid,
             verification=evidence(),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=2,
+                completed_at=datetime.now(timezone.utc),
+            ),
         ),
     )
 
