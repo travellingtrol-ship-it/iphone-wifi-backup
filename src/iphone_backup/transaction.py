@@ -231,8 +231,14 @@ class TransactionManager:
         tx = self._tx()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("only a PREPARING transaction can be aborted this way")
-        staging_parent = Path(tx.candidate_path).parent
-        safe_remove_tree(self.root, staging_parent)
+        candidate_path = Path(tx.candidate_path)
+        safe_remove_tree(self.root, candidate_path)
+        try:
+            candidate_path.parent.rmdir()
+            fsync_directory(candidate_path.parent.parent)
+        except (FileNotFoundError, OSError):
+            # A shared staging parent may contain other transactions; leave it intact.
+            pass
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
