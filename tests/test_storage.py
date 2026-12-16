@@ -1,0 +1,58 @@
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.storage import (
+    StorageOperationError,
+    available_bytes,
+    durable_rename,
+    ensure_directory,
+    path_under_root,
+)
+
+
+def test_path_under_root_rejects_escape(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    with pytest.raises(StorageOperationError, match="escapes backup root"):
+        path_under_root(root, tmp_path / "outside" / "data")
+
+
+def test_path_under_root_rejects_symlink_component(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError, match="symlink"):
+        path_under_root(root, root / "link" / "payload")
+
+
+def test_ensure_directory_creates_nested_paths(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    result = ensure_directory(root, root / ".staging" / "tx-1")
+    assert result.is_dir()
+
+
+def test_durable_rename_moves_directory_and_flushes_namespace(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    (root / "source").mkdir(parents=True)
+    (root / "source" / "payload").write_text("data")
+    ensure_directory(root, root / ".rollback")
+    destination = root / ".rollback" / "generation"
+    durable_rename(root, root / "source", destination)
+    assert not (root / "source").exists()
+    assert (destination / "payload").read_text() == "data"
+
+
+def test_durable_rename_rejects_existing_destination(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    (root / "source").mkdir(parents=True)
+    (root / "destination").mkdir()
+    with pytest.raises(StorageOperationError, match="destination already exists"):
+        durable_rename(root, root / "source", root / "destination")
+
+
+def test_available_bytes_reports_positive_capacity(tmp_path: Path) -> None:
+    assert available_bytes(tmp_path) > 0
