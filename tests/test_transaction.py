@@ -117,6 +117,11 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True):
 
 def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
+    registered = store.load().transaction
+    assert registered is not None
+    assert registered.durability is not None
+    assert registered.durability.filesystem_type == "ext4"
+    assert registered.verification.manifest_ok
     assert manager.promote() == "committed"
     assert (root / "Backup-A").is_dir()
     assert not Path(tx.rollback_path).exists()
