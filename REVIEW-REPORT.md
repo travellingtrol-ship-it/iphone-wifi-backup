@@ -119,3 +119,8 @@ CodeRabbit completed a review of RC11 commit 92a075cc3a237a0f5668e21a4eb63cde235
 RC12 changes include: rejecting conflicting recovery CLI modes; requiring the journal's staged identity for accept_installed; preserving the previous generation until scheduler state is saved; validating identities before recovery cleanup; validating stored ISO timestamps using their embedded offsets without loading the configured timezone; retrying rollback cleanup sync when staging has already disappeared; recovering an identity-matched previous/staging layout after a pre-install interruption; correcting the two recovery assertion patterns; setting the version to 0.2.0-rc12; and restricting workflow token permissions and push triggers.
 
 These are source changes only. RC12 CI has not yet been confirmed, and fresh independent reviews are pending. No physical iPhone, keyring, backup SSD, power-loss, restore, Wi-Fi interruption/resume, or unattended systemd test has been performed.
+
+
+## RC12 automated validation result (2026-12-16)
+
+The first RC12 workflow run (49745668532) passed Python compilation but exposed one failing acceptance fixture: it did not provide the now-required recorded staged/previous generation identities. The fixture was corrected. The subsequent GitHub Actions run 49745733114 passed Python 3.12 syntax compilation and all 85 automated unit tests on commit 063f19577f3cfb39119987259ddcd27e03f77b0d (Ubuntu runner). The tests use temporary directories and mocks only. Fresh CodeRabbit and Qodo reviews of RC12 remain pending; this CI result is not physical-device, SSD power-loss, restore, Wi-Fi interruption/resume, keyring-under-systemd or unattended-service validation.
