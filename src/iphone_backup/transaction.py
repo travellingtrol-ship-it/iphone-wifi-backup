@@ -6,6 +6,7 @@ operation and before each destructive namespace step.
 """
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from dataclasses import replace
@@ -235,10 +236,13 @@ class TransactionManager:
         safe_remove_tree(self.root, candidate_path)
         try:
             candidate_path.parent.rmdir()
-            fsync_directory(candidate_path.parent.parent)
-        except (FileNotFoundError, OSError):
-            # A shared staging parent may contain other transactions; leave it intact.
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+        else:
+            fsync_directory(candidate_path.parent.parent)
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
