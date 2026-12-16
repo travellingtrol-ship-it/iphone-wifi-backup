@@ -93,6 +93,7 @@ def test_transaction_path_must_be_absolute() -> None:
             rejected_path="/mnt/backup/.rejected/tx",
             quarantine_path="/mnt/backup/.quarantine/tx",
             candidate_uuid=str(uuid4()),
+            device_udid="test-device",
             full_backup=True,
         )
 
