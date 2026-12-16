@@ -274,3 +274,60 @@ def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path
     assert Path(tx.rollback_path).is_dir()
     assert store.load().transaction is not None
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_recovery_after_quarantine_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRE_INTENT),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    assert manager.recover() == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_recovery_after_candidate_rejection_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_after_previous_restore_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.PREVIOUS_RESTORE_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.rollback_path), Path(tx.active_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.rejected_path).is_dir()
+    assert store.load().transaction is None
