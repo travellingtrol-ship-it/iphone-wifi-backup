@@ -1,0 +1,79 @@
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.settings_audit import (
+    SettingsAudit,
+    SettingsAuditError,
+    compare_settings,
+    filter_settings_inventory,
+)
+
+
+def test_inventory_keeps_only_allowlisted_paths_and_hashes() -> None:
+    entries = {
+        "HomeDomain/Library/Preferences/com.example.app.plist": "a" * 64,
+        "RootDomain/Library/Preferences/global.plist": "b" * 64,
+        "AppDomain/com.example.app/file.dat": "c" * 64,
+    }
+    filtered = filter_settings_inventory(entries)
+    assert len(filtered) == 2
+    assert "AppDomain/com.example.app/file.dat" not in filtered
+
+
+def test_inventory_rejects_path_traversal_and_invalid_hash() -> None:
+    with pytest.raises(SettingsAuditError, match="path traversal"):
+        filter_settings_inventory({
+            "HomeDomain/Library/Preferences/../../secret": "a" * 64
+        })
+    with pytest.raises(SettingsAuditError, match="invalid SHA-256"):
+        filter_settings_inventory({
+            "HomeDomain/Library/Preferences/settings.plist": "not-a-hash"
+        })
+
+
+def test_compare_settings_reports_added_modified_and_removed() -> None:
+    old = {
+        "a": "a" * 64,
+        "b": "b" * 64,
+    }
+    new = {
+        "a": "c" * 64,
+        "c": "d" * 64,
+    }
+    changes = compare_settings(old, new)
+    assert [(item["path"], item["change"]) for item in changes] == [
+        ("a", "modified"),
+        ("b", "removed"),
+        ("c", "added"),
+    ]
+
+
+def test_capture_writes_hash_only_snapshot_and_dated_log(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first_uuid = str(uuid4())
+    second_uuid = str(uuid4())
+    path = "HomeDomain/Library/Preferences/com.example.settings.plist"
+
+    assert audit.capture({path: "a" * 64}, generation_uuid=first_uuid, captured_at=now) == []
+    changes = audit.capture({path: "b" * 64}, generation_uuid=second_uuid, captured_at=now)
+    assert len(changes) == 1
+    assert changes[0]["change"] == "modified"
+
+    snapshot = json.loads(audit.snapshot_path.read_text())
+    assert snapshot["entries"][path] == "b" * 64
+    log = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert len(log) == 2
+    assert log[1]["generation_uuid"] == second_uuid
+    assert log[1]["changes"][0]["previous_sha256"] == "a" * 64
+    assert "preference_value" not in audit.log_path.read_text()
+
+
+def test_capture_rejects_naive_timestamp(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    with pytest.raises(SettingsAuditError, match="timezone-aware"):
+        audit.capture({}, generation_uuid=str(uuid4()), captured_at=datetime(2026, 12, 16))
