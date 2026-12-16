@@ -430,8 +430,8 @@ class TransactionManager:
         """Delete a retired generation resumably, preserving its identity marker until last."""
         root = self._path(str(root), must_exist=True)
         root_info = root.lstat()
-        if not stat.S_ISDIR(root_info.st_mode):
-            raise NeedsOperatorError("quarantine is not a real directory")
+        if not stat.S_ISDIR(root_info.st_mode) or root_info.st_dev != self.root.stat().st_dev:
+            raise NeedsOperatorError("quarantine is not a real directory on the backup filesystem")
         marker_path = root / ".iphone-backup-generation.json"
         if marker_path.exists():
             marker = self._marker(str(root))
