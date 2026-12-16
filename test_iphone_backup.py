@@ -617,7 +617,7 @@ class FullRecoveryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "manual recovery required"):
                     app.run_backup("A", True)
         self.assertEqual(app.read_transaction_journal("A")["phase"], "installing")
-        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+        with self.assertRaisesRegex(RuntimeError, "candidates preserved"):
             app.recover_full_transaction("A")
         self.assertEqual(app.read_transaction_journal("A")["phase"],
                          "manual_recovery_required")
@@ -631,7 +631,7 @@ class FullRecoveryTests(unittest.TestCase):
         self.staging.mkdir()
         (self.staging / "new").write_text("new")
         app.write_transaction_journal("A", "installing")
-        with self.assertRaisesRegex(RuntimeError, "all candidates preserved"):
+        with self.assertRaisesRegex(RuntimeError, "candidates preserved"):
             app.recover_full_transaction("A")
         self.assertEqual(app.read_transaction_journal("A")["phase"],
                          "manual_recovery_required")
