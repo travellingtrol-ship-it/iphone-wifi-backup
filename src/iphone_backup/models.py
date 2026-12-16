@@ -1,0 +1,265 @@
+"""Typed, versioned domain records for the clean backup implementation.
+
+These models describe persisted state; they do not perform filesystem mutations.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+
+STATE_SCHEMA_VERSION = 1
+
+
+class ModelError(ValueError):
+    """Persisted or constructed domain data violates the schema."""
+
+
+class Slot(StrEnum):
+    A = "A"
+    B = "B"
+
+
+class VerificationLevel(StrEnum):
+    NONE = "none"
+    METADATA = "metadata"
+    ENCRYPTED_MANIFEST = "encrypted_manifest"
+    PAYLOAD_AUDIT = "payload_audit"
+    PHYSICAL_RESTORE = "physical_restore"
+
+
+class TransactionPhase(StrEnum):
+    PREPARING = "PREPARING"
+    CANDIDATE_READY = "CANDIDATE_READY"
+    SWAP_INTENT = "SWAP_INTENT"
+    OLD_PARKED = "OLD_PARKED"
+    NEW_INSTALLED = "NEW_INSTALLED"
+    INSTALLED_VERIFIED = "INSTALLED_VERIFIED"
+    COMMITTED = "COMMITTED"
+    RETIRE_INTENT = "RETIRE_INTENT"
+    RETIRING = "RETIRING"
+    DONE = "DONE"
+    ROLLBACK_INTENT = "ROLLBACK_INTENT"
+    ROLLBACK_CANDIDATE_PARKED = "ROLLBACK_CANDIDATE_PARKED"
+    ROLLBACK_PREVIOUS_RESTORED = "ROLLBACK_PREVIOUS_RESTORED"
+    NEEDS_OPERATOR = "NEEDS_OPERATOR"
+
+
+def _aware_datetime(value: Any, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ModelError(f"{field_name} must be an ISO-8601 string or null")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ModelError(f"{field_name} is not valid ISO-8601") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ModelError(f"{field_name} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _uuid(value: Any, field_name: str, *, optional: bool = False) -> str | None:
+    if value is None and optional:
+        return None
+    if not isinstance(value, str):
+        raise ModelError(f"{field_name} must be a UUID string")
+    try:
+        return str(UUID(value))
+    except (ValueError, AttributeError) as exc:
+        raise ModelError(f"{field_name} must be a valid UUID") from exc
+
+
+@dataclass(frozen=True)
+class VerificationEvidence:
+    level: VerificationLevel = VerificationLevel.NONE
+    verified_at: datetime | None = None
+    file_count: int | None = None
+    manifest_ok: bool = False
+    details: str = ""
+
+    def __post_init__(self) -> None:
+        if self.file_count is not None and self.file_count < 0:
+            raise ModelError("file_count cannot be negative")
+        if self.level is VerificationLevel.NONE and (self.manifest_ok or self.file_count is not None):
+            raise ModelError("NONE verification cannot contain successful verification evidence")
+        if self.manifest_ok and self.level not in (
+            VerificationLevel.ENCRYPTED_MANIFEST,
+            VerificationLevel.PAYLOAD_AUDIT,
+            VerificationLevel.PHYSICAL_RESTORE,
+        ):
+            raise ModelError("manifest_ok requires encrypted-manifest verification or stronger")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level.value,
+            "verified_at": self.verified_at.astimezone(timezone.utc).isoformat() if self.verified_at else None,
+            "file_count": self.file_count,
+            "manifest_ok": self.manifest_ok,
+            "details": self.details,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "VerificationEvidence":
+        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details"}, "verification")
+        try:
+            level = VerificationLevel(data["level"])
+        except (KeyError, ValueError) as exc:
+            raise ModelError("invalid verification level") from exc
+        count = data.get("file_count")
+        if count is not None and (not isinstance(count, int) or isinstance(count, bool)):
+            raise ModelError("file_count must be an integer or null")
+        if not isinstance(data.get("manifest_ok", False), bool):
+            raise ModelError("manifest_ok must be boolean")
+        details = data.get("details", "")
+        if not isinstance(details, str):
+            raise ModelError("verification details must be text")
+        return cls(level, _aware_datetime(data.get("verified_at"), "verified_at"),
+                   count, data.get("manifest_ok", False), details)
+
+
+@dataclass(frozen=True)
+class TransactionRecord:
+    transaction_id: str
+    slot: Slot
+    phase: TransactionPhase
+    candidate_path: str
+    candidate_uuid: str
+    previous_uuid: str | None = None
+    rejected_path: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    verification: VerificationEvidence = field(default_factory=VerificationEvidence)
+
+    def __post_init__(self) -> None:
+        _uuid(self.transaction_id, "transaction_id")
+        _uuid(self.candidate_uuid, "candidate_uuid")
+        _uuid(self.previous_uuid, "previous_uuid", optional=True)
+        if not self.candidate_path or not self.candidate_path.startswith("/"):
+            raise ModelError("candidate_path must be an absolute path")
+        if self.rejected_path is not None and not self.rejected_path.startswith("/"):
+            raise ModelError("rejected_path must be an absolute path")
+        if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise ModelError("created_at must be timezone-aware")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transaction_id": str(UUID(self.transaction_id)),
+            "slot": self.slot.value,
+            "phase": self.phase.value,
+            "candidate_path": self.candidate_path,
+            "candidate_uuid": str(UUID(self.candidate_uuid)),
+            "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
+            "rejected_path": self.rejected_path,
+            "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
+            "verification": self.verification.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
+        _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "candidate_uuid",
+                     "previous_uuid", "rejected_path", "created_at", "verification"}, "transaction")
+        try:
+            return cls(
+                transaction_id=data["transaction_id"],
+                slot=Slot(data["slot"]),
+                phase=TransactionPhase(data["phase"]),
+                candidate_path=data["candidate_path"],
+                candidate_uuid=data["candidate_uuid"],
+                previous_uuid=data.get("previous_uuid"),
+                rejected_path=data.get("rejected_path"),
+                created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
+                verification=VerificationEvidence.from_dict(data.get("verification", {})),
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            if isinstance(exc, ModelError):
+                raise
+            raise ModelError(f"invalid transaction record: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class SchedulerState:
+    last_success_at: datetime | None = None
+    last_full_a_at: datetime | None = None
+    last_full_b_at: datetime | None = None
+    pending_slot: Slot | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        def iso(value: datetime | None) -> str | None:
+            return value.astimezone(timezone.utc).isoformat() if value else None
+        return {
+            "last_success_at": iso(self.last_success_at),
+            "last_full_a_at": iso(self.last_full_a_at),
+            "last_full_b_at": iso(self.last_full_b_at),
+            "pending_slot": self.pending_slot.value if self.pending_slot else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "pending_slot"}, "scheduler")
+        try:
+            pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
+        except ValueError as exc:
+            raise ModelError("invalid pending slot") from exc
+        return cls(
+            _aware_datetime(data.get("last_success_at"), "last_success_at"),
+            _aware_datetime(data.get("last_full_a_at"), "last_full_a_at"),
+            _aware_datetime(data.get("last_full_b_at"), "last_full_b_at"),
+            pending,
+        )
+
+
+@dataclass(frozen=True)
+class PersistentState:
+    revision: int = 0
+    scheduler: SchedulerState = field(default_factory=SchedulerState)
+    transaction: TransactionRecord | None = None
+    last_storage_alert_at: datetime | None = None
+    last_full_backup_alert_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.revision < 0:
+            raise ModelError("revision cannot be negative")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "revision": self.revision,
+            "scheduler": self.scheduler.to_dict(),
+            "transaction": self.transaction.to_dict() if self.transaction else None,
+            "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
+            "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
+        _keys(data, {"schema_version", "revision", "scheduler", "transaction",
+                     "last_storage_alert_at", "last_full_backup_alert_at"}, "state")
+        if data.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
+        revision = data.get("revision")
+        if not isinstance(revision, int) or isinstance(revision, bool):
+            raise ModelError("revision must be an integer")
+        scheduler_data = data.get("scheduler", {})
+        if not isinstance(scheduler_data, dict):
+            raise ModelError("scheduler must be an object")
+        tx_data = data.get("transaction")
+        if tx_data is not None and not isinstance(tx_data, dict):
+            raise ModelError("transaction must be an object or null")
+        return cls(
+            revision=revision,
+            scheduler=SchedulerState.from_dict(scheduler_data),
+            transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
+            last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
+            last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
+        )
+
+
+def _keys(data: dict[str, Any], allowed: set[str], label: str) -> None:
+    if not isinstance(data, dict):
+        raise ModelError(f"{label} must be an object")
+    extra = set(data) - allowed
+    if extra:
+        raise ModelError(f"unknown {label} fields: {', '.join(sorted(extra))}")
