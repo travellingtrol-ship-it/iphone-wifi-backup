@@ -46,7 +46,9 @@ def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path)
     assert marker.full_backup is None
     assert marker.parent_uuid is None
     assert marker.device_udid == "device-1"
+    assert marker.durability is not None
     assert read_marker(path).generation_uuid == marker.generation_uuid
+    assert read_marker(path).durability == marker.durability
     assert len(verifier_calls) == 2
 
 
