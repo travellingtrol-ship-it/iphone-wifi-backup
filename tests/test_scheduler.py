@@ -41,7 +41,7 @@ def test_full_a_repeats_after_three_calendar_months() -> None:
     start = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
     assert add_calendar_months(start, 3) == datetime(2026, 4, 30, 12, 0, tzinfo=timezone.utc)
     state = SchedulerState(
-        last_success_at=start,
+        last_success_at=start + timedelta(days=5),
         last_full_a_at=start,
         last_full_b_at=start + timedelta(days=5),
         last_slot=Slot.B,
