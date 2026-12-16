@@ -55,7 +55,7 @@ class StorageGuard:
                     fields = line.split()
                     if len(fields) < 10 or "-" not in fields:
                         continue
-                    mounted_path = fields[4].replace("\\\\040", " ").replace("\\\\011", "\\t").replace("\\\\134", "\\\\")
+                    mounted_path = bytes(fields[4], "utf-8").decode("unicode_escape")
                     if mounted_path == mountpoint:
                         separator = fields.index("-")
                         filesystem_type = fields[separator + 1]
