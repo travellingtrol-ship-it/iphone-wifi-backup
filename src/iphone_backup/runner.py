@@ -147,16 +147,17 @@ class BackupRunner:
                 self.logger.info("recovery completed: %s", recovery)
                 return f"recovered:{recovery}"
 
+            if not self.notifications_configured:
+                self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
+                return "notifications-not-configured"
+
             state = self.state_store.load()
             free = available_bytes(self.config.storage_mountpoint)
             storage = assess_storage(free, state, now, self.config.timezone_name)
-            if self.notifications_configured:
-                alert_results = self.alerts.daily_alert(free, now)
-                for channel_result in alert_results:
-                    if not channel_result.success:
-                        self.logger.error("alert delivery failed for channel %s", channel_result.channel)
-            else:
-                self.logger.warning("email and iPhone alert channels are not both configured")
+            alert_results = self.alerts.daily_alert(free, now)
+            for channel_result in alert_results:
+                if not channel_result.success:
+                    self.logger.error("alert delivery failed for channel %s", channel_result.channel)
             if not storage.proceed:
                 self.logger.warning("backup postponed: %s", storage.reason)
                 return "postponed-low-space"
