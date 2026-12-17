@@ -451,6 +451,13 @@ class BackupRunner:
         transaction_started = False
         writer_stopped = True
         try:
+            # Check journal/data consistency before alert bookkeeping: alert
+            # delivery must never create a fresh journal over existing backups.
+            if self._refuse_missing_journal_with_existing_data():
+                self.logger.critical(
+                    "host transaction journal is missing while backup data exists; refusing automatic initialization"
+                )
+                return "needs-operator:state-missing"
             # Full-backup age is independent of SSD availability. Deliver this
             # warning before storage validation so a missing/disconnected disk
             # cannot suppress the overdue-refresh alert.
@@ -459,11 +466,6 @@ class BackupRunner:
             except Exception:
                 self.logger.exception("could not evaluate or deliver the overdue full-backup alert")
             self.storage_guard.validate()
-            if self._refuse_missing_journal_with_existing_data():
-                self.logger.critical(
-                    "host transaction journal is missing while backup data exists; refusing automatic initialization"
-                )
-                return "needs-operator:state-missing"
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
