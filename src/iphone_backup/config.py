@@ -163,7 +163,12 @@ class BackupConfig:
                 ntfy_hostname = parsed_ntfy.hostname
                 ntfy_port = parsed_ntfy.port
             except ValueError as exc:
-                raise ConfigurationError("notifications.ntfy_server is malformed") from exc
+                message = (
+                    "notifications.ntfy_server has an invalid port"
+                    if "Port out of range" in str(exc)
+                    else "notifications.ntfy_server is malformed"
+                )
+                raise ConfigurationError(message) from exc
             if ntfy_port is not None and not 1 <= ntfy_port <= 65535:
                 raise ConfigurationError("notifications.ntfy_server has an invalid port")
             if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or not ntfy_hostname
