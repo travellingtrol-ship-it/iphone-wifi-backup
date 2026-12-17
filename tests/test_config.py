@@ -147,7 +147,7 @@ ntfy_topic = "private-topic"
 def test_config_requires_absolute_secret_tool_path(tmp_path: Path) -> None:
     text = config_text(tmp_path).replace(
         'pymobiledevice3 = "/home/test/.venv/bin/pymobiledevice3"',
-        'pymobiledevice3 = "/home/test/.venv/bin/pymobiledevice3"\\nsecret_tool = "secret-tool"',
+        'pymobiledevice3 = "/home/test/.venv/bin/pymobiledevice3"\nsecret_tool = "secret-tool"',
     )
     path = tmp_path / "config.toml"
     path.write_text(text)
