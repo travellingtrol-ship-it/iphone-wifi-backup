@@ -491,6 +491,21 @@ def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) 
     assert store.load().transaction is None
 
 
+def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, _ = make_manager(tmp_path)
+    tx = make_transaction(tmp_path, phase=TransactionPhase.PREPARING)
+    manager.begin_preparing(tx)
+
+    def fail_update(*args, **kwargs):
+        raise StateStoreError("simulated state disk failure")
+
+    store.update = fail_update  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR state"):
+        manager._operator(tx, "candidate identity is ambiguous")
+
+
 def test_recovery_marks_unmarked_preparing_candidate_for_operator(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
