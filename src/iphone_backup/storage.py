@@ -104,25 +104,37 @@ def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Pa
 
 
 def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
-    """Create missing directories one level at a time and fsync each parent."""
+    """Create directories relative to pinned descriptors and fsync each parent."""
     root = Path(os.path.abspath(root))
     target = path_under_root(root, path)
     relative = target.relative_to(root)
-    current = root
-    for part in relative.parts:
-        current = current / part
-        try:
-            info = current.lstat()
-        except FileNotFoundError:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    current_fd = _open_directory_beneath(root, root)
+    root_dev = os.fstat(current_fd).st_dev
+    current_path = root
+    try:
+        for part in relative.parts:
+            current_path = current_path / part
             try:
-                current.mkdir(mode=mode)
-                fsync_directory(current.parent)
+                os.mkdir(part, mode=mode, dir_fd=current_fd)
+                os.fsync(current_fd)
+            except FileExistsError:
+                pass
             except OSError as exc:
-                raise StorageOperationError(f"cannot create directory {current}: {exc}") from exc
-            info = current.lstat()
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise StorageOperationError(f"directory component is not a real directory: {current}")
-    return target
+                raise StorageOperationError(f"cannot create directory {current_path}: {exc}") from exc
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            except OSError as exc:
+                raise StorageOperationError(f"directory component is not safely openable: {current_path}: {exc}") from exc
+            opened = os.fstat(next_fd)
+            if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_dev:
+                os.close(next_fd)
+                raise StorageOperationError(f"directory component is not a real directory on the backup filesystem: {current_path}")
+            os.close(current_fd)
+            current_fd = next_fd
+        return target
+    finally:
+        os.close(current_fd)
 
 
 def _open_directory_beneath(root: Path, directory: Path) -> int:
@@ -208,66 +220,75 @@ def available_bytes(path: Path) -> int:
 
 
 def safe_remove_tree(root: Path, path: Path) -> None:
-    """Remove an uncommitted staging tree without following links or crossing devices."""
+    """Remove a staging tree through pinned descriptors without following swapped paths."""
     root = Path(os.path.abspath(root))
     path = path_under_root(root, path, allow_missing=True)
     if path == root:
         raise StorageOperationError("refusing to remove the backup root")
     try:
-        path_info = path.lstat()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise StorageOperationError(f"cannot inspect staging tree: {exc}") from exc
-    if not stat.S_ISDIR(path_info.st_mode):
-        raise StorageOperationError("staging path must be a real directory")
-    root_info = root.stat()
-    if path_info.st_dev != root_info.st_dev:
-        raise StorageOperationError("staging tree is on a different filesystem")
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        parent_fd = _open_directory_beneath(root, path.parent)
+    except StorageOperationError:
+        if not path.parent.exists():
+            return
+        raise
+    root_fd = -1
     try:
-        root_fd = os.open(path, flags)
-    except OSError as exc:
-        raise StorageOperationError(f"cannot safely open staging tree: {exc}") from exc
-    opened_root = os.fstat(root_fd)
-    if (opened_root.st_dev, opened_root.st_ino) != (path_info.st_dev, path_info.st_ino):
-        os.close(root_fd)
-        raise StorageOperationError("staging tree changed while opening")
+        root_fd = _open_directory_beneath(root, root)
+        root_dev = os.fstat(root_fd).st_dev
+        try:
+            path_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(path_info.st_mode) or stat.S_ISLNK(path_info.st_mode):
+            raise StorageOperationError("staging path must be a real directory")
+        if path_info.st_dev != root_dev:
+            raise StorageOperationError("staging tree is on a different filesystem")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        tree_fd = os.open(path.name, flags, dir_fd=parent_fd)
+        try:
+            opened_root = os.fstat(tree_fd)
+            if (opened_root.st_dev, opened_root.st_ino) != (path_info.st_dev, path_info.st_ino):
+                raise StorageOperationError("staging tree changed while opening")
 
-    def remove_contents(directory_fd: int, display_path: Path) -> None:
-        with os.scandir(directory_fd) as iterator:
-            names = sorted(entry.name for entry in iterator)
-        for name in names:
-            child_path = display_path / name
-            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
-                raise StorageOperationError(f"unsafe entry in staging tree: {child_path}")
-            if stat.S_ISDIR(info.st_mode):
-                child_fd = os.open(name, flags, dir_fd=directory_fd)
-                try:
-                    opened = os.fstat(child_fd)
-                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                        raise StorageOperationError(f"staging directory changed: {child_path}")
-                    remove_contents(child_fd, child_path)
-                    os.fsync(child_fd)
-                finally:
-                    os.close(child_fd)
-                os.rmdir(name, dir_fd=directory_fd)
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                os.unlink(name, dir_fd=directory_fd)
-            else:
-                raise StorageOperationError(f"unsupported entry in staging tree: {child_path}")
-            os.fsync(directory_fd)
+            def remove_contents(directory_fd: int, display_path: Path) -> None:
+                with os.scandir(directory_fd) as iterator:
+                    names = sorted(entry.name for entry in iterator)
+                for name in names:
+                    child_path = display_path / name
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if info.st_dev != root_dev or stat.S_ISLNK(info.st_mode):
+                        raise StorageOperationError(f"unsafe entry in staging tree: {child_path}")
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags, dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise StorageOperationError(f"staging directory changed: {child_path}")
+                            remove_contents(child_fd, child_path)
+                            os.fsync(child_fd)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(name, dir_fd=directory_fd)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        os.unlink(name, dir_fd=directory_fd)
+                    else:
+                        raise StorageOperationError(f"unsupported entry in staging tree: {child_path}")
+                    os.fsync(directory_fd)
 
-    try:
-        remove_contents(root_fd, path)
-        os.fsync(root_fd)
+            remove_contents(tree_fd, path)
+            os.fsync(tree_fd)
+        finally:
+            os.close(tree_fd)
+        final_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (final_info.st_dev, final_info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise StorageOperationError("staging tree identity changed before final removal")
+        os.rmdir(path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except StorageOperationError:
+        raise
     except OSError as exc:
-        raise StorageOperationError(f"cannot remove staging tree: {exc}") from exc
+        raise StorageOperationError(f"cannot safely remove staging tree: {exc}") from exc
     finally:
-        os.close(root_fd)
-    final_info = path.lstat()
-    if (final_info.st_dev, final_info.st_ino) != (path_info.st_dev, path_info.st_ino):
-        raise StorageOperationError("staging tree identity changed before final removal")
-    os.rmdir(path)
-    fsync_directory(path.parent)
+        if root_fd >= 0:
+            os.close(root_fd)
+        os.close(parent_fd)
