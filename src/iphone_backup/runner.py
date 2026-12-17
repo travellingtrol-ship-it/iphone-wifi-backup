@@ -362,6 +362,13 @@ class BackupRunner:
         transaction_started = False
         writer_stopped = True
         try:
+            # Full-backup age is independent of SSD availability. Deliver this
+            # warning before storage validation so a missing/disconnected disk
+            # cannot suppress the overdue-refresh alert.
+            try:
+                self.alerts.full_backup_age_alert(now)
+            except Exception:
+                self.logger.exception("could not evaluate or deliver the overdue full-backup alert")
             self.storage_guard.validate()
             if self._refuse_missing_journal_with_existing_data():
                 self.logger.critical(
