@@ -100,3 +100,29 @@ def test_state_store_detects_directory_symlink_swap_after_construction(tmp_path:
 
     assert list(outside.iterdir()) == []
     assert parked.is_dir()
+
+
+def test_state_store_rejects_oversized_update_without_replacing_existing_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.state_store as state_store_module
+
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    store.save(PersistentState(), expected_revision=None)
+    original = path.read_bytes()
+    monkeypatch.setattr(state_store_module, "MAX_STATE_BYTES", len(original) - 1)
+
+    with pytest.raises(StateStoreError, match="encoded state would exceed"):
+        store.update(lambda state: state)
+
+    assert path.read_bytes() == original
+    assert store.load().revision == 1
+
+
+def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    assert store.has_persisted_state() is False
+    store.save(PersistentState(), expected_revision=None)
+    assert store.has_persisted_state() is True
