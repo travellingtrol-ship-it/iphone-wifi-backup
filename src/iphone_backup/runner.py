@@ -110,6 +110,7 @@ class BackupRunner:
 
     def _normalize_backup_directory(self, candidate_parent: Path, discovered_udid: str) -> Path:
         """Normalize the tool-created UDID directory to the configured canonical spelling."""
+        self.storage_guard.validate()
         expected = candidate_parent / self.config.device_udid
         actual = candidate_parent / discovered_udid
         if actual == expected:
@@ -122,6 +123,7 @@ class BackupRunner:
             durable_rename(self.config.backup_root, actual, expected)
         elif not expected_exists:
             raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+        self.storage_guard.validate()
         return expected
 
     def _tool_version(self) -> str:
