@@ -9,7 +9,7 @@ import ctypes
 import json
 import os
 import stat
-import tempfile
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +18,35 @@ class DurabilityError(RuntimeError):
     """A required filesystem durability or inventory operation failed."""
 
 
+def open_directory_nofollow(path: Path) -> int:
+    """Open an absolute directory path component-by-component without following symlinks."""
+    absolute = Path(os.path.abspath(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open("/", flags)
+    try:
+        for component in absolute.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise DurabilityError(f"state parent is not a real directory: {absolute}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def fsync_directory(path: Path) -> None:
-    """Flush directory entries for *path* and fail if the operation fails."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags)
+    """Flush directory entries through a pinned, no-follow directory descriptor."""
+    try:
+        fd = open_directory_nofollow(path)
+    except OSError as exc:
+        raise DurabilityError(f"cannot safely open directory for fsync: {path}: {exc}") from exc
     try:
         os.fsync(fd)
     except OSError as exc:
@@ -31,31 +56,35 @@ def fsync_directory(path: Path) -> None:
 
 
 def atomic_write_json(path: Path, value: dict[str, Any], *, mode: int = 0o600) -> None:
-    """Atomically replace a JSON state file and durably flush file + parent."""
-    path = Path(path)
+    """Atomically replace JSON using a pinned parent descriptor and durable fsyncs."""
+    path = Path(os.path.abspath(path))
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
-    temp_path = Path(temporary)
+    parent_fd = open_directory_nofollow(parent)
+    temporary = f".{path.name}.{secrets.token_hex(12)}.tmp"
+    fd = -1
     try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(temporary, flags, mode, dir_fd=parent_fd)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb", closefd=True) as stream:
+            fd = -1
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, path)
-        fsync_directory(parent)
+        os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
     except BaseException:
-        try:
+        if fd >= 0:
             os.close(fd)
-        except OSError:
-            pass
         try:
-            temp_path.unlink()
+            os.unlink(temporary, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
         raise
+    finally:
+        os.close(parent_fd)
 
 
 def _lstat(path: Path) -> os.stat_result:
