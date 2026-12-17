@@ -123,11 +123,11 @@ class SettingsAudit:
             raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
 
 
-    def _log_contains_generation(self, generation_uuid: str) -> bool:
+    def _read_log_records(self) -> list[dict]:
         try:
             info = self.log_path.lstat()
         except FileNotFoundError:
-            return False
+            return []
         except OSError as exc:
             raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
@@ -135,14 +135,87 @@ class SettingsAudit:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(self.log_path, flags)
-            with os.fdopen(fd, "r", encoding="utf-8") as stream:
-                for line in stream:
-                    record = json.loads(line)
-                    if record.get("generation_uuid") == generation_uuid:
-                        return True
-            return False
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
-            raise SettingsAuditError(f"settings audit log is unreadable: {exc}") from exc
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise SettingsAuditError("settings audit log changed while opening")
+                raw = stream.read(32 * 1024 * 1024 + 1)
+        except SettingsAuditError:
+            raise
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot read settings audit log: {exc}") from exc
+        if len(raw) > 32 * 1024 * 1024:
+            raise SettingsAuditError("settings audit log exceeds its size limit")
+        if raw and not raw.endswith(b"\n"):
+            # A process may have stopped during the final append. Discard only
+            # that incomplete trailing record; complete, fsynced lines remain.
+            last_complete = raw.rfind(b"\n") + 1
+            write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                write_fd = os.open(self.log_path, write_flags)
+                try:
+                    current = os.fstat(write_fd)
+                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError("settings audit log changed before tail repair")
+                    os.ftruncate(write_fd, last_complete)
+                    os.fsync(write_fd)
+                finally:
+                    os.close(write_fd)
+            except SettingsAuditError:
+                raise
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
+            raw = raw[:last_complete]
+        records: list[dict] = []
+        try:
+            for line in raw.splitlines():
+                if not line:
+                    continue
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("record is not an object")
+                records.append(record)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise SettingsAuditError(f"settings audit log contains a malformed complete record: {exc}") from exc
+        return records
+
+    def _log_contains_generation(self, generation_uuid: str) -> bool:
+        return any(
+            record.get("generation_uuid") == generation_uuid
+            for record in self._read_log_records()
+        )
+
+    def _reconcile_snapshot_from_log(self) -> None:
+        records = self._read_log_records()
+        if not records:
+            return
+        latest = records[-1]
+        entries = latest.get("current_entries")
+        generation_uuid = latest.get("generation_uuid")
+        if not isinstance(entries, dict) or not isinstance(generation_uuid, str):
+            return
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+            entries = filter_settings_inventory(entries)
+        except (ValueError, SettingsAuditError):
+            raise SettingsAuditError("latest settings audit record cannot repair its snapshot")
+        try:
+            snapshot = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            snapshot = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SettingsAuditError(f"cannot inspect settings snapshot during reconciliation: {exc}") from exc
+        if isinstance(snapshot, dict) and snapshot.get("generation_uuid") == generation_uuid:
+            return
+        try:
+            atomic_write_json(self.snapshot_path, {
+                "schema_version": 1,
+                "captured_at": latest.get("captured_at"),
+                "generation_uuid": generation_uuid,
+                "entries": entries,
+            }, mode=0o600)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot reconcile settings snapshot from audit log: {exc}") from exc
 
     def capture(
         self,
@@ -159,6 +232,7 @@ class SettingsAudit:
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise SettingsAuditError("captured_at must be timezone-aware")
         current = filter_settings_inventory(entries)
+        self._reconcile_snapshot_from_log()
         has_previous = self.snapshot_path.exists()
         previous = self._read_previous()
         changes = compare_settings(previous, current) if has_previous else []
@@ -169,13 +243,17 @@ class SettingsAudit:
             "baseline": not has_previous,
             "change_count": len(changes),
             "changes": changes,
+            "current_entries": current,
         }
         if not self._log_contains_generation(generation_uuid):
             self._append_log(record)
-        atomic_write_json(self.snapshot_path, {
-            "schema_version": 1,
-            "captured_at": record["captured_at"],
-            "generation_uuid": generation_uuid,
-            "entries": current,
-        }, mode=0o600)
+        try:
+            atomic_write_json(self.snapshot_path, {
+                "schema_version": 1,
+                "captured_at": record["captured_at"],
+                "generation_uuid": generation_uuid,
+                "entries": current,
+            }, mode=0o600)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot persist settings snapshot: {exc}") from exc
         return changes
