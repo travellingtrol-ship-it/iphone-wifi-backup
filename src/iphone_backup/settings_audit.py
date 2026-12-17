@@ -119,7 +119,7 @@ class SettingsAudit:
                 os.close(fd)
             if created:
                 fsync_directory(self.state_directory)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
 
 
