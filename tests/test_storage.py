@@ -184,3 +184,33 @@ def test_durable_rename_restores_entry_if_source_name_is_exchanged(
     assert (source / "payload").read_text() == "replacement"
     assert (parked / "payload").read_text() == "original"
     assert not destination.exists()
+
+
+def test_safe_remove_tree_preflights_nested_mounts_before_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability_module
+    import iphone_backup.storage as storage_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    staging = root / ".staging" / "partial"
+    staging.mkdir(parents=True)
+    early_file = staging / "a-first-file"
+    early_file.write_text("preserve")
+    nested = staging / "z-nested-bind-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/z-nested-bind-mount") else 1
+
+    monkeypatch.setattr(durability_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+
+    with pytest.raises(StorageOperationError, match="mount preflight"):
+        safe_remove_tree(root, staging)
+
+    assert early_file.read_text() == "preserve"
+    assert (nested / "outside-data").read_text() == "preserve"
