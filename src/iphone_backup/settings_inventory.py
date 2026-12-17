@@ -24,7 +24,7 @@ class PyiosbackupSettingsInventory:
             with self.verifier.open_backup(backup_directory, device_udid) as backup:
                 for entry in backup.iter_files():
                     domain = str(entry.domain).strip("/")
-                    relative_path = str(entry.relative_path).replace("\\\\", "/").lstrip("/")
+                    relative_path = str(entry.relative_path).replace("\\", "/").lstrip("/")
                     key = f"{domain}/{relative_path}"
                     # The shared filter is the authoritative allowlist and path validator.
                     if not filter_settings_inventory({key: "0" * 64}):
