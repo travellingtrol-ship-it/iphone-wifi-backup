@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import BackupConfig
-from .durability import open_directory_nofollow
+from .durability import ensure_directory_path_nofollow
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
 from .locking import ExclusiveRunLock, LockBusyError
@@ -165,8 +165,7 @@ class BackupRestorer:
             raise RestoreError("selected backup durability evidence is for a different filesystem type")
         state_directory_fd = -1
         try:
-            self.config.state_directory.mkdir(parents=True, exist_ok=True)
-            state_directory_fd = open_directory_nofollow(self.config.state_directory)
+            state_directory_fd = ensure_directory_path_nofollow(self.config.state_directory)
             with tempfile.TemporaryDirectory(
                 prefix="iphone-restore-", dir=f"/proc/self/fd/{state_directory_fd}"
             ) as private_directory:
