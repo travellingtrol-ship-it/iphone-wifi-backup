@@ -18,6 +18,7 @@ from .generation import GenerationError, GenerationMarker, read_marker, update_m
 from .models import (
     DurabilityEvidence,
     PersistentState,
+    PendingSettingsAudit,
     SchedulerState,
     Slot,
     TransactionPhase,
@@ -186,6 +187,7 @@ class TransactionManager:
                 transaction=tx,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
             )
         try:
             self.state_store.update(transform)
@@ -240,6 +242,7 @@ class TransactionManager:
                     transaction=tx,
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    pending_settings_audit=state.pending_settings_audit,
                 )
             )
         except StateStoreError as exc:
@@ -491,6 +494,12 @@ class TransactionManager:
                         transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
+                        pending_settings_audit=PendingSettingsAudit(
+                            generation_uuid=tx.candidate_uuid,
+                            active_path=tx.active_path,
+                            device_udid=tx.device_udid,
+                            captured_at=now,
+                        ),
                     )
                 self.state_store.update(commit)
                 tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None)
