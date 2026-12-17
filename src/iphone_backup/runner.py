@@ -199,7 +199,7 @@ class BackupRunner:
             storage = assess_storage(free, state, now, self.config.timezone_name, min_free_bytes=self.config.min_free_bytes, alert_free_bytes=self.config.alert_free_bytes)
             alert_results = self.alerts.daily_alert(free, now)
             for channel_result in alert_results:
-                if not channel_result.success:
+                if not channel_result.delivered:
                     self.logger.error("alert delivery failed for channel %s", channel_result.channel)
             if not storage.proceed:
                 self.logger.warning("backup postponed: %s", storage.reason)
