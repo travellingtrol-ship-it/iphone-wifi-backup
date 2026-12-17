@@ -8,7 +8,7 @@ import stat
 from pathlib import Path
 from typing import Iterable
 
-from .durability import DurabilityError, fsync_directory
+from .durability import DurabilityError, fsync_directory, mount_id_for_fd, preflight_tree_mounts
 
 
 
@@ -174,6 +174,7 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
         opened_root = os.fstat(current_fd)
         if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
             raise StorageOperationError("backup root changed while opening")
+        root_mount_id = mount_id_for_fd(current_fd)
         for part in relative.parts:
             next_fd = -1
             try:
@@ -181,6 +182,8 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
                 opened = os.fstat(next_fd)
                 if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_info.st_dev:
                     raise StorageOperationError("directory component is not on the backup filesystem")
+                if mount_id_for_fd(next_fd) != root_mount_id:
+                    raise StorageOperationError("directory component crosses a mount boundary")
                 os.close(current_fd)
                 current_fd = next_fd
                 next_fd = -1
@@ -192,7 +195,7 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
         return result
     except StorageOperationError:
         raise
-    except OSError as exc:
+    except (OSError, DurabilityError) as exc:
         raise StorageOperationError(f"cannot securely open directory beneath backup root: {exc}") from exc
     finally:
         if current_fd >= 0:
@@ -242,6 +245,19 @@ def durable_rename(root: Path, source: Path, destination: Path) -> None:
         parent_info = os.fstat(destination_fd)
         if src_info.st_dev != parent_info.st_dev:
             raise StorageOperationError("rename would cross filesystem boundaries")
+        if mount_id_for_fd(source_fd) != mount_id_for_fd(destination_fd):
+            raise StorageOperationError("rename parents cross mount boundaries")
+        if stat.S_ISDIR(src_info.st_mode):
+            source_entry_fd = os.open(
+                source.name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=source_fd,
+            )
+            try:
+                if mount_id_for_fd(source_entry_fd) != mount_id_for_fd(source_fd):
+                    raise StorageOperationError("rename source is a nested mountpoint")
+            finally:
+                os.close(source_entry_fd)
         _rename_noreplace(source_fd, source.name, destination_fd, destination.name)
         moved_info = os.stat(destination.name, dir_fd=destination_fd, follow_symlinks=False)
         if (moved_info.st_dev, moved_info.st_ino) != (src_info.st_dev, src_info.st_ino):
