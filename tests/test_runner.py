@@ -11,7 +11,7 @@ import pytest
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
-from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
+from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState, WriterState
 from iphone_backup.runner import BackupRunner
 from iphone_backup.transaction import TransactionError
 
@@ -228,7 +228,6 @@ def test_runner_recovers_markerless_preparing_transaction_after_writer_exit(
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
-    runner._backup_writer_process_running = lambda: False
     transaction_id = str(uuid4())
     candidate = config.backup_root / ".staging" / transaction_id / config.device_udid
     transaction = TransactionRecord(
@@ -264,7 +263,7 @@ def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
-    runner._backup_writer_process_running = lambda: True
+    monkeypatch.setattr("iphone_backup.runner.os.killpg", lambda pgid, sig: None)
     transaction_id = str(uuid4())
     candidate = config.backup_root / ".staging" / transaction_id / config.device_udid
     transaction = TransactionRecord(
@@ -279,6 +278,8 @@ def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
         candidate_uuid=str(uuid4()),
         device_udid=config.device_udid,
         full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
     )
     runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
     candidate.mkdir(parents=True)
