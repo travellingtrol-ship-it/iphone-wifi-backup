@@ -370,6 +370,7 @@ class SettingsAudit:
             generation_uuid = str(UUID(generation_uuid))
         except ValueError as exc:
             raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        self._ensure_state_directory()
         return self._record_for_generation(generation_uuid)
 
     def capture_failure(
