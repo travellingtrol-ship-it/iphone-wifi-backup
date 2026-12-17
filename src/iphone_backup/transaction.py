@@ -25,6 +25,7 @@ from .models import (
     TransactionRecord,
     VerificationEvidence,
     VerificationLevel,
+    WriterState,
 )
 from .state_store import StateStore, StateStoreError
 from .storage import (
