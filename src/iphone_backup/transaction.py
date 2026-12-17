@@ -1020,7 +1020,7 @@ class TransactionManager:
                         self._operator(tx, "candidate is missing or duplicated during rollback")
                     ensure_directory(self.root, Path(tx.rejected_path).parent)
                     durable_rename(self.root, Path(sources[0]), Path(tx.rejected_path))
-                    self._assert_candidate(tx, tx.rejected_path)
+                    self._assert_candidate(tx, tx.rejected_path, require_durability=False)
                 tx = self._phase(tx, TransactionPhase.CANDIDATE_REJECTED)
                 continue
 
