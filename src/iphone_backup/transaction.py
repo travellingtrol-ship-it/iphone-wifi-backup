@@ -192,6 +192,22 @@ class TransactionManager:
             self._operator(tx, f"previous generation has no recorded durability barrier at {path_value}")
         return marker
 
+    def _verify_previous_generation(self, tx: TransactionRecord, path_value: str) -> None:
+        """Independently decrypt and verify the previous generation before restoration."""
+        marker = self._assert_previous(tx, path_value)
+        try:
+            actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            self._operator(tx, f"previous generation verification could not be completed at {path_value}: {exc}")
+        if (
+            not isinstance(actual, VerificationEvidence)
+            or actual.level not in _VERIFIED_LEVELS
+            or not actual.manifest_ok
+            or actual.file_count != marker.verification.file_count
+            or actual.level != marker.verification.level
+        ):
+            self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
+
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
         def transform(state: PersistentState) -> PersistentState:
             if state.transaction is None or state.transaction.transaction_id != tx.transaction_id:
@@ -514,9 +530,27 @@ class TransactionManager:
             if tx.phase is TransactionPhase.INSTALLED_VERIFIED:
                 if tx.durability is None:
                     self._operator(tx, "candidate has no recorded filesystem durability barrier")
-                self._verify_candidate(tx, tx.active_path)
+                try:
+                    self._verify_candidate(tx, tx.active_path)
+                except TransactionError as candidate_error:
+                    if tx.previous_uuid is None:
+                        self._operator(
+                            tx,
+                            f"first-generation candidate cannot be verified; no previous generation exists: {candidate_error}",
+                        )
+                    try:
+                        self._verify_previous_generation(tx, tx.rollback_path)
+                    except NeedsOperatorError as previous_error:
+                        self._operator(
+                            tx,
+                            f"candidate verification failed ({candidate_error}); previous generation also failed independent verification ({previous_error})",
+                        )
+                    # No scheduler credit has been written yet. Restore only a
+                    # previous generation that has just passed fresh verification.
+                    tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+                    return self._continue_rollback(tx)
                 if tx.previous_uuid is not None:
-                    self._assert_previous(tx, tx.rollback_path)
+                    self._verify_previous_generation(tx, tx.rollback_path)
                 now = self.clock()
                 if now.tzinfo is None or now.utcoffset() is None:
                     raise TransactionError("transaction clock must return a timezone-aware timestamp")
@@ -586,7 +620,15 @@ class TransactionManager:
 
     def _continue_retirement(self, tx: TransactionRecord) -> str:
         self._validate_storage()
-        self._verify_candidate(tx, tx.active_path)
+        try:
+            self._verify_candidate(tx, tx.active_path)
+        except NeedsOperatorError:
+            raise
+        except TransactionError as exc:
+            self._operator(
+                tx,
+                f"committed active generation cannot be freshly verified; previous generation is preserved: {exc}",
+            )
         while True:
             self._validate_storage()
             self._assert_candidate(tx, tx.active_path)
@@ -811,10 +853,10 @@ class TransactionManager:
                     active = self._exists(tx.active_path)
                     parked = self._exists(tx.rollback_path)
                     if active and not parked:
-                        self._assert_previous(tx, tx.active_path)
+                        self._verify_previous_generation(tx, tx.active_path)
                         self._sync_visible_rename(tx.rollback_path, tx.active_path)
                     elif not active and parked:
-                        self._assert_previous(tx, tx.rollback_path)
+                        self._verify_previous_generation(tx, tx.rollback_path)
                         ensure_directory(self.root, Path(tx.active_path).parent)
                         durable_rename(self.root, Path(tx.rollback_path), Path(tx.active_path))
                         self._assert_previous(tx, tx.active_path)
