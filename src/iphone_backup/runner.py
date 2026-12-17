@@ -31,9 +31,9 @@ from .notifications import (
 )
 from .scheduler import plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
-from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError, SettingsInventoryError
+from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
-from .storage import StorageGuard, available_bytes, durable_rename, ensure_directory
+from .storage import StorageGuard, StorageIdentityError, StorageOperationError, available_bytes, durable_rename, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
@@ -631,7 +631,7 @@ class BackupRunner:
         except AdoptionError as exc:
             self.logger.error("existing generation could not be adopted: %s", exc)
             return "legacy-adoption-failed"
-        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError) as exc:
+        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
             if self._committed_transaction_needs_recovery():
                 self.logger.exception("backup committed; transaction retirement/recovery remains pending")
                 return "backup-committed-retirement-pending"
