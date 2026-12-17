@@ -18,7 +18,7 @@ from .backup_tool import (
 )
 from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
-from .generation import GenerationMarker, write_marker
+from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import PersistentState, Slot, TransactionPhase, TransactionRecord
 from .monitor import assess_storage
@@ -31,7 +31,7 @@ from .notifications import (
 from .scheduler import plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
 from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
-from .state_store import StateStore
+from .state_store import StateStore, StateStoreError
 from .storage import StorageGuard, available_bytes, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
@@ -122,6 +122,7 @@ class BackupRunner:
                 transaction=state.transaction,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
             )
         )
 
@@ -168,6 +169,53 @@ class BackupRunner:
         self.logger.warning("removed incomplete PREPARING candidate after confirming no backup writer remains")
         return result
 
+
+    def _complete_pending_settings_audit(self) -> bool:
+        """Retry the audit for a committed generation before any later backup."""
+        pending = self.state_store.load().pending_settings_audit
+        if pending is None:
+            return True
+        try:
+            active_path = Path(pending.active_path)
+            marker = read_marker(active_path)
+            if marker.generation_uuid != pending.generation_uuid:
+                raise SettingsAuditError("pending audit generation no longer matches the active backup")
+            if marker.device_udid.casefold() != pending.device_udid.casefold():
+                raise SettingsAuditError("pending audit device identity does not match the active backup")
+            inventory = self.settings_inventory.inventory(active_path, pending.device_udid)
+            changes = self.settings_audit.capture(
+                inventory,
+                generation_uuid=pending.generation_uuid,
+                captured_at=pending.captured_at,
+            )
+
+            def clear(state: PersistentState) -> PersistentState:
+                current = state.pending_settings_audit
+                if current is None:
+                    return state
+                if current.generation_uuid != pending.generation_uuid:
+                    raise SettingsAuditError("pending settings audit identity changed during completion")
+                return PersistentState(
+                    revision=state.revision,
+                    scheduler=state.scheduler,
+                    transaction=state.transaction,
+                    last_storage_alert_at=state.last_storage_alert_at,
+                    last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    pending_settings_audit=None,
+                )
+            self.state_store.update(clear)
+            self.logger.info(
+                "settings audit completed for generation %s: %s identifiable artifacts, %s changes",
+                pending.generation_uuid, len(inventory), len(changes),
+            )
+            return True
+        except (GenerationError, SettingsInventoryError, SettingsAuditError, StateStoreError):
+            self.logger.exception(
+                "settings audit remains pending for committed generation %s",
+                pending.generation_uuid,
+            )
+            return False
+
     def run_once(self, now: datetime | None = None) -> str:
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
@@ -192,6 +240,9 @@ class BackupRunner:
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
                 return f"recovered:{recovery}"
+
+            if not self._complete_pending_settings_audit():
+                return "settings-audit-pending"
 
             if not self.notifications_configured:
                 self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
@@ -312,22 +363,8 @@ class BackupRunner:
                 device_udid,
                 device.host,
             )
-            try:
-                inventory = self.settings_inventory.inventory(active_path, device_udid)
-                changes = self.settings_audit.capture(
-                    inventory,
-                    generation_uuid=candidate_uuid,
-                    captured_at=self.transaction_manager.clock(),
-                )
-                self.logger.info(
-                    "settings audit recorded: %s identifiable artifacts, %s changes",
-                    len(inventory),
-                    len(changes),
-                )
-            except (SettingsInventoryError, SettingsAuditError):
-                self.logger.exception("backup committed, but settings audit could not be completed")
-                return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:settings-audit-failed"
-            return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
+            if not self._complete_pending_settings_audit():
+                return "backup-complete:settings-audit-pending"
 
         except ShutdownIncompleteError as exc:
             self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
