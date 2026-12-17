@@ -325,6 +325,21 @@ def safe_remove_tree(root: Path, path: Path) -> None:
         parent_fd = _open_directory_beneath(root, path.parent)
     except StorageOperationError:
         if not path.parent.exists():
+            # The transaction may have crashed before staging creation, or a
+            # prior cleanup may have removed the parent but failed its barrier.
+            # Flush the nearest existing ancestor before treating absence as final.
+            ancestor = path.parent
+            while ancestor != root and not ancestor.exists():
+                ancestor = ancestor.parent
+            ancestor_fd = _open_directory_beneath(root, ancestor)
+            try:
+                os.fsync(ancestor_fd)
+            except OSError as exc:
+                raise StorageOperationError(
+                    f"cannot confirm absent staging parent is durable: {exc}"
+                ) from exc
+            finally:
+                os.close(ancestor_fd)
             return
         raise
     root_fd = -1
@@ -337,6 +352,8 @@ def safe_remove_tree(root: Path, path: Path) -> None:
         try:
             path_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
+            # Retry the parent-directory barrier after an interrupted removal.
+            os.fsync(parent_fd)
             return
         if not stat.S_ISDIR(path_info.st_mode) or stat.S_ISLNK(path_info.st_mode):
             raise StorageOperationError("staging path must be a real directory")
