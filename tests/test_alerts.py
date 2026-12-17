@@ -72,7 +72,7 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
     assert len(sent) == 2
     assert len(dispatcher.sent) == 1
     assert "Storage:" in dispatcher.sent[0][0].body
-    assert "Full backup:" in dispatcher.sent[0].body
+    assert "Full backup:" in dispatcher.sent[0][0].body
     assert store.load().last_storage_alert_at == now
     assert store.load().last_full_backup_alert_at == now
     assert alerts.storage_alert(70 * 1024**3, now) == []
@@ -112,10 +112,12 @@ def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> Non
             self.calls = []
         def send(self, notification, *, channels=None):
             self.calls.append(set(channels or ()))
-            return [
-                ChannelResult("email", True) if "email" in (channels or set()) else None,
-                ChannelResult("iphone", False, "offline") if "iphone" in (channels or set()) else None,
-            ]
+            results = []
+            if "email" in (channels or set()):
+                results.append(ChannelResult("email", True))
+            if "iphone" in (channels or set()):
+                results.append(ChannelResult("iphone", False, "offline"))
+            return results
 
     dispatcher = PartialDispatcher()
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
