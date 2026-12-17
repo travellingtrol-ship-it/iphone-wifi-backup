@@ -11,9 +11,10 @@ class FakeDispatcher:
     def __init__(self):
         self.sent = []
 
-    def send(self, notification):
-        self.sent.append(notification)
-        return [ChannelResult("email", True), ChannelResult("iphone", True)]
+    def send(self, notification, *, channels=None):
+        self.sent.append((notification, channels))
+        selected = channels or {"email", "iphone"}
+        return [ChannelResult(name, True) for name in ("email", "iphone") if name in selected]
 
 
 def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
@@ -70,7 +71,7 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
 
     assert len(sent) == 2
     assert len(dispatcher.sent) == 1
-    assert "Storage:" in dispatcher.sent[0].body
+    assert "Storage:" in dispatcher.sent[0][0].body
     assert "Full backup:" in dispatcher.sent[0].body
     assert store.load().last_storage_alert_at == now
     assert store.load().last_full_backup_alert_at == now
@@ -84,8 +85,9 @@ def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Pat
     now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
 
     class FailedDispatcher:
-        def send(self, notification):
-            return [ChannelResult("email", False, "offline"), ChannelResult("iphone", False, "offline")]
+        def send(self, notification, *, channels=None):
+            selected = channels or {"email", "iphone"}
+            return [ChannelResult(name, False, "offline") for name in ("email", "iphone") if name in selected]
 
     failed = AlertService(store, FailedDispatcher(), timezone_name="Europe/Brussels")
     results = failed.daily_alert(75 * 1024**3, now)
@@ -98,3 +100,29 @@ def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Pat
     assert len(results) == 2
     assert len(dispatcher.sent) == 1
     assert store.load().last_storage_alert_at == now
+
+
+def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    class PartialDispatcher:
+        def __init__(self):
+            self.calls = []
+        def send(self, notification, *, channels=None):
+            self.calls.append(set(channels or ()))
+            return [
+                ChannelResult("email", True) if "email" in (channels or set()) else None,
+                ChannelResult("iphone", False, "offline") if "iphone" in (channels or set()) else None,
+            ]
+
+    dispatcher = PartialDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    first = alerts.daily_alert(75 * 1024**3, now)
+    second = alerts.daily_alert(75 * 1024**3, now)
+
+    assert [item.channel for item in first if item is not None] == ["email", "iphone"]
+    assert [item.channel for item in second] == ["iphone"]
+    assert dispatcher.calls == [{"email", "iphone"}, {"iphone"}]
+    assert alerts._channels_due_today(now) == {"iphone"}
