@@ -618,3 +618,32 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
     assert state.scheduler.last_success_at == last_success
     assert state.scheduler.pending_slot is Slot.A
     assert state.transaction is None
+
+
+def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(
+                last_success_at=now - timedelta(days=15),
+                last_full_a_at=now - timedelta(days=20),
+                last_full_b_at=now - timedelta(days=15),
+                last_slot=Slot.B,
+            )
+        ),
+        expected_revision=None,
+    )
+    alert_calls = []
+    runner.alerts.full_backup_age_alert = lambda when: alert_calls.append(when) or []
+    class MissingSSD(FakeStorageGuard):
+        def validate(self):
+            raise RuntimeError("simulated SSD disconnect")
+    runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
+
+    assert runner.run_once(now) == "failed"
+    assert alert_calls == [now]
