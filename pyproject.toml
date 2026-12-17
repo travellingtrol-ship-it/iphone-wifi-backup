@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = { text = "GPL-3.0-or-later" }
 authors = [{ name = "iPhone Wi-Fi Backup contributors" }]
 dependencies = [
-  "pymobiledevice3>=11.75.0,<12",
+  "pymobiledevice3==11.75.0",
   "pyiosbackup>=0.2.4,<0.3",
 ]
 
