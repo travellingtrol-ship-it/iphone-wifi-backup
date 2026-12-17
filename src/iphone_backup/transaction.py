@@ -319,6 +319,17 @@ class TransactionManager:
             raise TransactionError("writer lifecycle is not in NOT_STARTED state")
         self._persist(replace(tx, writer_state=WriterState.STARTING, writer_pgid=None))
 
+    def confirm_writer_stopped(self, transaction_id: str) -> None:
+        """Accept explicit operator attestation for a crash during unrecorded startup."""
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer-stop confirmation requires its PREPARING transaction")
+        if tx.writer_state is not WriterState.STARTING or tx.writer_pgid is not None:
+            raise TransactionError(
+                "manual writer-stop confirmation is only valid when startup began but no process group was persisted"
+            )
+        self._persist(replace(tx, writer_state=WriterState.STOPPED))
+
     def mark_writer_running(self, transaction_id: str, process_group_id: int) -> None:
         tx = self._tx()
         if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
