@@ -255,6 +255,67 @@ class BackupRunner:
             )
             return False
 
+    def initialize_state(
+        self, *, confirm_device_udid: str, confirm_backup_root: str
+    ) -> str:
+        """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
+        self.lock.acquire()
+        try:
+            self.storage_guard.validate()
+            if confirm_device_udid.casefold() != self.config.device_udid.casefold():
+                raise TransactionError("device UDID confirmation does not match configuration")
+            if confirm_backup_root != str(self.config.backup_root):
+                raise TransactionError("backup-root confirmation does not match the canonical configured path")
+            if self.state_store.has_persisted_state():
+                raise TransactionError("state journal already exists; initialization is only for first bootstrap")
+
+            ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            allowed_names = {"Backup-A", "Backup-B"}
+            with os.scandir(self.config.backup_root) as iterator:
+                names = {entry.name for entry in iterator}
+            unexpected = names - allowed_names
+            if unexpected:
+                raise TransactionError(
+                    "backup root contains transaction or unknown entries; manual reconciliation is required"
+                )
+
+            for slot in (Slot.A, Slot.B):
+                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                try:
+                    slot_info = slot_root.lstat()
+                except FileNotFoundError:
+                    continue
+                import stat
+                if stat.S_ISLNK(slot_info.st_mode) or not stat.S_ISDIR(slot_info.st_mode):
+                    raise TransactionError(f"{slot_root.name} must be a real directory")
+                children = list(slot_root.iterdir())
+                if not children:
+                    continue
+                if len(children) != 1 or children[0].name != self.config.device_udid:
+                    raise TransactionError(
+                        f"{slot_root.name} must contain only the configured device directory"
+                    )
+                device_path = children[0]
+                device_info = device_path.lstat()
+                if stat.S_ISLNK(device_info.st_mode) or not stat.S_ISDIR(device_info.st_mode):
+                    raise TransactionError(f"{slot_root.name} device path must be a real directory")
+                self.adopter.adopt(
+                    device_path,
+                    slot=slot,
+                    device_udid=self.config.device_udid,
+                )
+
+            initial = PersistentState(
+                scheduler=SchedulerState(pending_slot=Slot.A)
+            )
+            self.state_store.save(initial, expected_revision=None)
+            self.logger.info(
+                "initialized journal after verifying existing generations; next scheduled backup is a full A"
+            )
+            return "initialized:full-A-pending"
+        finally:
+            self.lock.release()
+
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
         """Run an explicitly confirmed operator resolution under the normal lock."""
         self.lock.acquire()
