@@ -243,11 +243,51 @@ class BackupRunner:
         }
 
     def _complete_pending_settings_audit(self) -> bool:
-        """Retry the audit for a committed generation before any later backup."""
+        """Complete a settings audit or durably record why its supplemental scan was incomplete."""
         pending = self.state_store.load().pending_settings_audit
         if pending is None:
             return True
+
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.pending_settings_audit
+            if current is None:
+                return state
+            if current.generation_uuid != pending.generation_uuid:
+                raise SettingsAuditError("pending settings audit identity changed during completion")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=state.scheduler,
+                transaction=state.transaction,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=None,
+            )
+
         try:
+            existing = self.settings_audit.record_for_generation(pending.generation_uuid)
+            if existing is not None:
+                if existing.get("status", "complete") == "incomplete":
+                    self.state_store.update(clear)
+                    self.logger.error(
+                        "settings audit for committed generation %s was previously recorded as incomplete (%s); backup scheduling may continue",
+                        pending.generation_uuid,
+                        existing.get("error_type", "unknown"),
+                    )
+                    return True
+                existing_entries = existing.get("current_entries")
+                if not isinstance(existing_entries, dict):
+                    raise SettingsAuditError("existing settings audit record has no inventory")
+                captured_at = datetime.fromisoformat(
+                    str(existing.get("captured_at", "")).replace("Z", "+00:00")
+                )
+                self.settings_audit.capture(
+                    existing_entries,
+                    generation_uuid=pending.generation_uuid,
+                    captured_at=captured_at,
+                )
+                self.state_store.update(clear)
+                return True
+
             active_path = Path(pending.active_path)
             marker = read_marker(active_path)
             if marker.generation_uuid != pending.generation_uuid:
@@ -255,33 +295,47 @@ class BackupRunner:
             if marker.device_udid.casefold() != pending.device_udid.casefold():
                 raise SettingsAuditError("pending audit device identity does not match the active backup")
             inventory = self.settings_inventory.inventory(active_path, pending.device_udid)
+        except SettingsInventoryError as exc:
+            try:
+                self.settings_audit.capture_failure(
+                    generation_uuid=pending.generation_uuid,
+                    slot=pending.slot.value,
+                    captured_at=pending.captured_at,
+                    error_type=type(exc).__name__,
+                )
+                self.state_store.update(clear)
+            except (SettingsAuditError, StateStoreError):
+                self.logger.exception(
+                    "could not record incomplete settings audit for generation %s",
+                    pending.generation_uuid,
+                )
+                return False
+            self.logger.error(
+                "settings audit for committed generation %s is incomplete (%s); the encrypted backup remains committed and later backups may proceed",
+                pending.generation_uuid,
+                type(exc).__name__,
+            )
+            return True
+        except (GenerationError, SettingsAuditError, StateStoreError):
+            self.logger.exception(
+                "settings audit remains pending for committed generation %s",
+                pending.generation_uuid,
+            )
+            return False
+
+        try:
             changes = self.settings_audit.capture(
                 inventory,
                 generation_uuid=pending.generation_uuid,
                 captured_at=pending.captured_at,
             )
-
-            def clear(state: PersistentState) -> PersistentState:
-                current = state.pending_settings_audit
-                if current is None:
-                    return state
-                if current.generation_uuid != pending.generation_uuid:
-                    raise SettingsAuditError("pending settings audit identity changed during completion")
-                return PersistentState(
-                    revision=state.revision,
-                    scheduler=state.scheduler,
-                    transaction=state.transaction,
-                    last_storage_alert_at=state.last_storage_alert_at,
-                    last_full_backup_alert_at=state.last_full_backup_alert_at,
-                    pending_settings_audit=None,
-                )
             self.state_store.update(clear)
             self.logger.info(
                 "settings audit completed for generation %s: %s identifiable artifacts, %s changes",
                 pending.generation_uuid, len(inventory), len(changes),
             )
             return True
-        except (GenerationError, SettingsInventoryError, SettingsAuditError, StateStoreError):
+        except (SettingsAuditError, StateStoreError):
             self.logger.exception(
                 "settings audit remains pending for committed generation %s",
                 pending.generation_uuid,
