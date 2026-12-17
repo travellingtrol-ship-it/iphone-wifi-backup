@@ -278,6 +278,8 @@ class BackupRunner:
         self.lock.acquire()
         try:
             self.storage_guard.validate()
+            if self._backup_writer_process_running():
+                raise TransactionError("a backup writer is already running; initialization cannot take ownership")
             if confirm_device_udid.casefold() != self.config.device_udid.casefold():
                 raise TransactionError("device UDID confirmation does not match configuration")
             if confirm_backup_root != str(self.config.backup_root):
@@ -359,8 +361,6 @@ class BackupRunner:
         writer_stopped = True
         try:
             self.storage_guard.validate()
-            if self._backup_writer_process_running():
-                raise TransactionError("a backup writer is already running; initialization cannot take ownership")
             if self._refuse_missing_journal_with_existing_data():
                 self.logger.critical(
                     "host transaction journal is missing while backup data exists; refusing automatic initialization"
