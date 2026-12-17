@@ -102,6 +102,11 @@ class BackupRunner:
             verification_runner=self.verifier.verify,
         )
 
+    def _validated_free_space(self, path: Path) -> int:
+        """Revalidate the configured external SSD identity at every transfer poll."""
+        self.storage_guard.validate()
+        return available_bytes(path)
+
     def _tool_version(self) -> str:
         try:
             return importlib.metadata.version("pymobiledevice3")
@@ -158,12 +163,12 @@ class BackupRunner:
             entries = list(Path("/proc").iterdir())
         except OSError:
             return True
-        expected_udid = self.config.device_udid.encode()
+        expected_udid = self.config.device_udid.casefold().encode()
         for entry in entries:
             if not entry.name.isdigit():
                 continue
             try:
-                command = (entry / "cmdline").read_bytes()
+                command = (entry / "cmdline").read_bytes().lower()
             except (OSError, PermissionError):
                 continue
             if (
@@ -357,7 +362,7 @@ class BackupRunner:
 
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
-                device_udid=device_udid,
+                device_udid=device.udid,
                 mobdev2_host=device.host,
                 timeout_seconds=self.config.backup_timeout_seconds,
                 space_check_interval_seconds=self.config.space_check_interval_seconds,
@@ -366,7 +371,7 @@ class BackupRunner:
                 kill_reap_seconds=self.config.kill_reap_seconds,
                 min_free_bytes=self.config.min_free_bytes,
             )
-            backup_tool = PymobiledeviceBackupTool(tool_config)
+            backup_tool = PymobiledeviceBackupTool(\n                tool_config, free_space_probe=self._validated_free_space\n            )
             writer_stopped = False
             try:
                 backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
