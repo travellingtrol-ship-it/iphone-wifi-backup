@@ -15,7 +15,7 @@ def _decode_mountinfo_path(value: str) -> str:
     """Decode mountinfo octal byte escapes while preserving UTF-8 path names."""
     raw = value.encode("utf-8")
     decoded = re.sub(
-        rb"\\\\([0-7]{3})",
+        rb"\\([0-7]{3})",
         lambda match: bytes((int(match.group(1), 8),)),
         raw,
     )
