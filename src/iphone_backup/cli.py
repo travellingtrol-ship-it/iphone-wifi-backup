@@ -13,6 +13,7 @@ from .durability import ensure_directory_path_nofollow
 from .generation import GenerationError, read_marker
 from .models import Slot
 from .runner import BackupRunner
+from .transaction import NeedsOperatorError, TransactionError
 from .restore import BackupRestorer, RestoreError
 from .state_store import StateStore
 from .storage import StorageIdentityError, StorageGuard, StorageOperationError, available_bytes
@@ -40,6 +41,12 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="repeat the exact destination UDID to authorize the destructive restore",
     )
+    resolve = subparsers.add_parser(
+        "resolve", help="explicitly resolve a transaction requiring operator intervention"
+    )
+    resolve.add_argument("--transaction-id", required=True)
+    resolve.add_argument("--confirm-transaction-id", required=True)
+    resolve.add_argument("--action", choices=("resume", "rollback"), required=True)
     return parser
 
 
@@ -99,6 +106,11 @@ def _status(config: BackupConfig) -> int:
         "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
         "transaction_phase": state.transaction.phase.value if state.transaction else None,
         "recovery_note": state.transaction.recovery_note if state.transaction else None,
+        "transaction_id": state.transaction.transaction_id if state.transaction else None,
+        "operator_resume_phase": (
+            state.transaction.operator_resume_phase.value
+            if state.transaction and state.transaction.operator_resume_phase else None
+        ),
         "storage_mounted": False,
         "free_bytes": None,
     }
@@ -179,6 +191,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         return _status(config)
+    if args.command == "resolve":
+        if args.transaction_id != args.confirm_transaction_id:
+            print("Transaction resolution refused: the confirmation ID does not match.")
+            return 2
+        try:
+            result = BackupRunner(config).resolve_transaction(
+                args.transaction_id, args.action
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Transaction resolution failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Transaction resolution failed: {type(exc).__name__}")
+            return 2
+        print(f"Transaction resolution result: {result}")
+        return 0
     if args.command == "verify":
         try:
             return _verify(config, Slot(args.slot))
