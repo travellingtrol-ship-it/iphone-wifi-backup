@@ -52,7 +52,7 @@ def assess_storage(
             free_bytes=free_bytes,
             proceed=True,
             warning=True,
-            alert_due=daily_alert_allowed(state.last_storage_alert_at, now, timezone_name),
+            alert_due=True,
             reason=f"between the configured {min_free_bytes / GIB:g} GiB reserve and {alert_free_bytes / GIB:g} GiB alert threshold; backup may proceed with warning",
         )
     return StorageAssessment(
