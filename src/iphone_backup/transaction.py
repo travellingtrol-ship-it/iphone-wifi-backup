@@ -250,16 +250,9 @@ class TransactionManager:
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("only a PREPARING transaction can be aborted this way")
         candidate_path = Path(tx.candidate_path)
-        safe_remove_tree(self.root, candidate_path)
-        try:
-            candidate_path.parent.rmdir()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                raise
-        else:
-            fsync_directory(candidate_path.parent.parent)
+        # Remove the complete transaction staging directory in one descriptor-pinned
+        # operation; a second pathname-based rmdir would reopen a symlink-swap race.
+        safe_remove_tree(self.root, candidate_path.parent)
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
