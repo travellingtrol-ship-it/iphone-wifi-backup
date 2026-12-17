@@ -562,49 +562,102 @@ class TransactionManager:
         self._delete_generation_tree(path, tx.previous_uuid or "", tx.slot)
 
     def _delete_generation_tree(self, root: Path, expected_uuid: str, slot: Slot) -> None:
-        """Delete a retired generation resumably, preserving its identity marker until last."""
+        """Delete a retired generation resumably through pinned directory descriptors."""
         root = self._path(str(root), must_exist=True)
-        root_info = root.lstat()
-        if not stat.S_ISDIR(root_info.st_mode) or root_info.st_dev != self.root.stat().st_dev:
-            raise NeedsOperatorError("quarantine is not a real directory on the backup filesystem")
-        marker_path = root / ".iphone-backup-generation.json"
-        if marker_path.exists():
+        parent_fd = -1
+        root_fd = -1
+        try:
+            parent_fd = self._open_parent_for_generation(root.parent)
+            root_info = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+                raise NeedsOperatorError("quarantine is not a real directory")
+            root_fd = os.open(
+                root.name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent_fd,
+            )
+            opened_root = os.fstat(root_fd)
+            if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                raise NeedsOperatorError("quarantine changed while opening")
+            if opened_root.st_dev != self.root.stat().st_dev:
+                raise NeedsOperatorError("quarantine is not on the backup filesystem")
+
+            marker_name = ".iphone-backup-generation.json"
+            try:
+                marker_info = os.stat(marker_name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                with os.scandir(root_fd) as iterator:
+                    remaining = next(iterator, None)
+                if remaining is not None:
+                    raise NeedsOperatorError("quarantine marker is missing but data remains")
+                os.rmdir(root.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                return
+            if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_nlink != 1:
+                raise NeedsOperatorError("quarantine marker is not a single-link regular file")
             marker = self._marker(str(root))
             if marker.generation_uuid != expected_uuid or marker.slot is not slot:
-                raise NeedsOperatorError("quarantine identity changed during deletion")
-        else:
-            if any(os.scandir(root)):
-                raise NeedsOperatorError("quarantine marker is missing but data remains")
-            os.rmdir(root)
-            fsync_directory(root.parent)
-            return
+                raise NeedsOperatorError("quarantine generation identity does not match retirement intent")
 
-        def remove_contents(directory: Path) -> None:
-            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
-            for entry in entries:
-                child = Path(entry.path)
-                if child == marker_path:
-                    continue
-                info = child.lstat()
-                if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
-                    raise NeedsOperatorError(f"unsafe entry in quarantine: {child}")
-                if stat.S_ISDIR(info.st_mode):
-                    remove_contents(child)
-                    os.rmdir(child)
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    os.unlink(child)
-                else:
-                    raise NeedsOperatorError(f"unsupported entry in quarantine: {child}")
-                fsync_directory(directory)
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
-        remove_contents(root)
-        marker = self._marker(str(root))
-        if marker.generation_uuid != expected_uuid or marker.slot is not slot:
-            raise NeedsOperatorError("quarantine identity changed before final marker removal")
-        os.unlink(marker_path)
-        fsync_directory(root)
-        os.rmdir(root)
-        fsync_directory(root.parent)
+            def remove_contents(directory_fd: int, display_path: Path) -> None:
+                with os.scandir(directory_fd) as iterator:
+                    names = sorted(entry.name for entry in iterator)
+                for name in names:
+                    if display_path == root and name == marker_name:
+                        continue
+                    child_path = display_path / name
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if info.st_dev != opened_root.st_dev or stat.S_ISLNK(info.st_mode):
+                        raise NeedsOperatorError(f"unsafe entry in quarantine: {child_path}")
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags, dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise NeedsOperatorError(f"quarantine directory changed: {child_path}")
+                            remove_contents(child_fd, child_path)
+                            os.fsync(child_fd)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(name, dir_fd=directory_fd)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        os.unlink(name, dir_fd=directory_fd)
+                    else:
+                        raise NeedsOperatorError(f"unsupported entry in quarantine: {child_path}")
+                    os.fsync(directory_fd)
+
+            remove_contents(root_fd, root)
+            final_marker = os.stat(marker_name, dir_fd=root_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(final_marker.st_mode)
+                or final_marker.st_nlink != 1
+                or (final_marker.st_dev, final_marker.st_ino) != (marker_info.st_dev, marker_info.st_ino)
+            ):
+                raise NeedsOperatorError("quarantine marker changed before final removal")
+            os.unlink(marker_name, dir_fd=root_fd)
+            os.fsync(root_fd)
+            final_root = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (final_root.st_dev, final_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                raise NeedsOperatorError("quarantine directory identity changed before removal")
+            os.rmdir(root.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        except NeedsOperatorError:
+            raise
+        except OSError as exc:
+            raise NeedsOperatorError(f"cannot safely retire quarantine generation: {exc}") from exc
+        finally:
+            if root_fd >= 0:
+                os.close(root_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def _open_parent_for_generation(self, parent: Path) -> int:
+        """Open a generation's parent under the backup root using pinned descriptors."""
+        parent = self._path(str(parent), must_exist=True)
+        from .storage import _open_directory_beneath
+        return _open_directory_beneath(self.root, parent)
 
     def _continue_rollback(self, tx: TransactionRecord) -> str:
         while True:
