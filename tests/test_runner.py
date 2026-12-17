@@ -604,10 +604,6 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
         ),
         expected_revision=None,
     )
-    before = runner._info_plist_signature(
-        config.backup_root / ".staging" / "preflight" / config.device_udid
-    )
-
     def noop_run(self, destination_parent, *, full, storage_mount):
         self.calls.append((self.config.device_udid, full, Path(destination_parent)))
 
