@@ -322,8 +322,15 @@ class TransactionManager:
     def confirm_writer_stopped(self, transaction_id: str) -> None:
         """Accept explicit operator attestation for a crash during unrecorded startup."""
         tx = self._tx()
-        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
-            raise TransactionError("writer-stop confirmation requires its PREPARING transaction")
+        if tx.transaction_id != transaction_id or tx.phase not in (
+            TransactionPhase.PREPARING, TransactionPhase.NEEDS_OPERATOR
+        ):
+            raise TransactionError("writer-stop confirmation requires its active transaction")
+        if (
+            tx.phase is TransactionPhase.NEEDS_OPERATOR
+            and tx.operator_resume_phase is not TransactionPhase.PREPARING
+        ):
+            raise TransactionError("manual writer-stop confirmation is not valid for this transaction phase")
         if tx.writer_state is not WriterState.STARTING or tx.writer_pgid is not None:
             raise TransactionError(
                 "manual writer-stop confirmation is only valid when startup began but no process group was persisted"
@@ -342,8 +349,10 @@ class TransactionManager:
 
     def mark_writer_stopped(self, transaction_id: str) -> None:
         tx = self._tx()
-        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
-            raise TransactionError("writer stop confirmation requires its PREPARING transaction")
+        if tx.transaction_id != transaction_id or tx.phase not in (
+            TransactionPhase.PREPARING, TransactionPhase.NEEDS_OPERATOR
+        ):
+            raise TransactionError("writer stop confirmation requires its active transaction")
         if tx.writer_state not in (WriterState.STARTING, WriterState.RUNNING):
             if tx.writer_state is WriterState.STOPPED:
                 return
