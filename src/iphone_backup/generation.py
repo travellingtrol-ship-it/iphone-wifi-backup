@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from .durability import DurabilityError, atomic_write_json
+from .durability import DurabilityError
 from .models import DurabilityEvidence, Slot, VerificationEvidence
 
 
