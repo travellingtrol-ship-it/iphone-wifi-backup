@@ -111,7 +111,7 @@ class WorkingCopyBuilder:
         free = self.free_space_probe(self.storage_mount)
         if free - estimated < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
-                f"insufficient reserve for independent copy: need {estimated} bytes plus {self.min_free_bytes / 1024**3:g} GiB"
+                f"insufficient reserve for independent copy: {estimated} bytes required plus {self.min_free_bytes / 1024**3:g} GiB"
             )
 
         try:
