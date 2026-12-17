@@ -130,7 +130,7 @@ class StateStore:
                 os.close(parent_fd)
 
     def _check_encoded_size(self, state: PersistentState) -> None:
-        payload = (json.dumps(state.to_dict(), sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        payload = (json.dumps(state.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
         if len(payload) > MAX_STATE_BYTES:
             raise StateStoreError(
                 f"encoded state would exceed the maximum permitted size ({MAX_STATE_BYTES} bytes)"
