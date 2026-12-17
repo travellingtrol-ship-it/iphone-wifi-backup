@@ -83,10 +83,10 @@ def test_config_reports_malformed_numeric_values(
 ) -> None:
     text = config_text(tmp_path)
     if replacement.startswith("min_free_gib"):
-        text += "\\n[storage_extra]\\n"
-        text = text.replace("[storage]", "[storage]\\n" + replacement)
+        text += "\n[storage_extra]\n"
+        text = text.replace("[storage]", "[storage]\n" + replacement)
     else:
-        text = text.replace("[schedule]", "[schedule]\\n" + replacement)
+        text = text.replace("[schedule]", "[schedule]\n" + replacement)
     path = tmp_path / "config.toml"
     path.write_text(text)
     with pytest.raises(ConfigurationError, match=message):
