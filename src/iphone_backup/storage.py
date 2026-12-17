@@ -1,6 +1,7 @@
 """External SSD identity, safe path handling and durable namespace operations."""
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import stat
@@ -198,6 +199,27 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
             os.close(current_fd)
 
 
+
+def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, destination_name: str) -> None:
+    """Linux renameat2(RENAME_NOREPLACE): never replace a concurrently-created destination."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise StorageOperationError("renameat2 is unavailable; refusing a race-prone rename")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        source_fd,
+        os.fsencode(source_name),
+        destination_fd,
+        os.fsencode(destination_name),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), source_name, destination_name)
+
+
 def durable_rename(root: Path, source: Path, destination: Path) -> None:
     """Rename through pinned parent descriptors and fsync both namespace parents."""
     source = path_under_root(root, source, allow_missing=False)
@@ -220,7 +242,19 @@ def durable_rename(root: Path, source: Path, destination: Path) -> None:
         parent_info = os.fstat(destination_fd)
         if src_info.st_dev != parent_info.st_dev:
             raise StorageOperationError("rename would cross filesystem boundaries")
-        os.rename(source.name, destination.name, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        _rename_noreplace(source_fd, source.name, destination_fd, destination.name)
+        moved_info = os.stat(destination.name, dir_fd=destination_fd, follow_symlinks=False)
+        if (moved_info.st_dev, moved_info.st_ino) != (src_info.st_dev, src_info.st_ino):
+            # The source name was exchanged after inspection. Return the moved
+            # entry only if the original source name is still vacant; otherwise
+            # preserve both paths and require operator reconciliation.
+            try:
+                _rename_noreplace(destination_fd, destination.name, source_fd, source.name)
+            except OSError as exc:
+                raise StorageOperationError(
+                    "rename source identity changed; moved entry preserved at destination for operator recovery"
+                ) from exc
+            raise StorageOperationError("rename source identity changed during operation; moved entry restored")
         os.fsync(source_fd)
         if destination.parent != source.parent:
             os.fsync(destination_fd)
