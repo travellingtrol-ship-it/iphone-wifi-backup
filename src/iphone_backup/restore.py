@@ -77,6 +77,8 @@ class BackupRestorer:
                 or not stat.S_ISDIR(backup_info.st_mode)
                 or slot_info.st_dev != backup_root_info.st_dev
                 or backup_info.st_dev != backup_root_info.st_dev
+                or os.path.ismount(slot_root)
+                or os.path.ismount(backup_path)
             ):
                 raise RestoreError("selected backup path crosses a filesystem boundary or is not a directory")
             slot_identity = (slot_info.st_dev, slot_info.st_ino)
