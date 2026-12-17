@@ -427,6 +427,9 @@ class BackupRunner:
             current = self.state_store.load().transaction
             if current is None or current.transaction_id != transaction_id:
                 raise TransactionError("transaction ID does not match persisted state")
+            if action == "confirm-writer-stopped":
+                self.transaction_manager.confirm_writer_stopped(transaction_id)
+                return "writer-stopped-confirmed"
             if not self._writer_exit_confirmed(current):
                 raise TransactionError("backup writer process group is still active or its exit is unknown")
             return self.transaction_manager.resolve_operator_state(transaction_id, action)
