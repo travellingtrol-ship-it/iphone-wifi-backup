@@ -61,7 +61,7 @@ def test_discovery_returns_none_when_device_is_absent(monkeypatch) -> None:
 
 
 def test_discovery_wraps_api_failures_without_leaking_details(monkeypatch) -> None:
-    async def browse(*, udid, only_paired):
+    async def browse(*, only_paired):
         raise RuntimeError("private connection detail")
         yield None
 
