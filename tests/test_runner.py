@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from iphone_backup.config import BackupConfig, NotificationConfig
-from iphone_backup.generation import GenerationMarker, write_marker
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
 from iphone_backup.runner import BackupRunner
@@ -487,3 +487,58 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
+
+
+def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_full_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    payloads = {}
+    for slot in (Slot.A, Slot.B):
+        path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+        path.mkdir(parents=True)
+        for name, data in (
+            ("Manifest.plist", b"manifest"),
+            ("Manifest.db", b"database"),
+            ("Info.plist", b"info"),
+            ("Status.plist", b"status"),
+            ("preserve.bin", f"slot-{slot.value}".encode()),
+        ):
+            (path / name).write_bytes(data)
+        payloads[slot] = (path, (path / "preserve.bin").read_bytes())
+
+    result = runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+    )
+
+    assert result == "initialized:full-A-pending"
+    state = runner.state_store.load()
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.scheduler.last_success_at is None
+    for slot, (path, payload) in payloads.items():
+        marker = read_marker(path)
+        assert marker.slot is slot
+        assert marker.durability is not None
+        assert (path / "preserve.bin").read_bytes() == payload
+
+
+def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    stale = config.backup_root / ".rollback" / "interrupted"
+    stale.mkdir(parents=True)
+
+    with pytest.raises(TransactionError, match="transaction or unknown entries"):
+        runner.initialize_state(
+            confirm_device_udid=config.device_udid,
+            confirm_backup_root=str(config.backup_root),
+        )
+
+    assert not (config.state_directory / "state.json").exists()
