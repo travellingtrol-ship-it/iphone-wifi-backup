@@ -415,9 +415,11 @@ def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
     manager.verification_runner = lambda path, device_udid: VerificationEvidence()
     with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
         manager.promote()
+    # Candidate verification occurs before parking, so the active generation
+    # never leaves its slot when the staged candidate fails verification.
     assert Path(tx.active_path).is_dir()
-    assert Path(tx.rollback_path).is_dir()
-    assert not Path(tx.candidate_path).exists()
+    assert not Path(tx.rollback_path).exists()
+    assert Path(tx.candidate_path).is_dir()
     assert store.load().transaction is not None
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
 
