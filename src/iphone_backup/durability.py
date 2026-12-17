@@ -41,6 +41,33 @@ def open_directory_nofollow(path: Path) -> int:
         raise
 
 
+def ensure_directory_path_nofollow(path: Path, *, mode: int = 0o700) -> int:
+    """Create/open every directory component relative to pinned descriptors."""
+    absolute = Path(os.path.abspath(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open("/", flags)
+    try:
+        for component in absolute.parts[1:]:
+            try:
+                os.mkdir(component, mode=mode, dir_fd=fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise DurabilityError(f"state parent is not a real directory: {absolute}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def fsync_directory(path: Path) -> None:
     """Flush directory entries through a pinned, no-follow directory descriptor."""
     try:
@@ -59,9 +86,8 @@ def atomic_write_json(path: Path, value: dict[str, Any], *, mode: int = 0o600) -
     """Atomically replace JSON using a pinned parent descriptor and durable fsyncs."""
     path = Path(os.path.abspath(path))
     parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    parent_fd = open_directory_nofollow(parent)
+    parent_fd = ensure_directory_path_nofollow(parent)
     temporary = f".{path.name}.{secrets.token_hex(12)}.tmp"
     fd = -1
     try:
