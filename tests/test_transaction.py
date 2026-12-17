@@ -17,6 +17,7 @@ from iphone_backup.models import (
     TransactionRecord,
     VerificationEvidence,
     VerificationLevel,
+    WriterState,
 )
 from iphone_backup.state_store import StateStore
 from iphone_backup.storage import durable_rename
