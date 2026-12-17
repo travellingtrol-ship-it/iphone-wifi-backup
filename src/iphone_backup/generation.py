@@ -139,7 +139,7 @@ def write_marker(root: Path, marker: GenerationMarker) -> Path:
             pass
         else:
             raise GenerationError("generation marker already exists")
-        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
         file_fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -259,7 +259,7 @@ def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_u
             or marker.transaction_id != existing.transaction_id
         ):
             raise GenerationError("generation identity changed before marker update")
-        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
         temp_fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
