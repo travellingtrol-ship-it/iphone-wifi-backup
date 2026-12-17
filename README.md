@@ -44,7 +44,7 @@ Generation markers retain both verification and filesystem-durability evidence. 
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
-The restore command checks the source generation, its durability marker and encrypted manifest before connecting to the target. It requires the destination UDID to be repeated as confirmation. The backup folder is copied for restore so the retained generation is not intentionally used as a mutable restore workspace. **No physical restore has yet been performed.**
+The restore command checks the source generation and durability marker, then copies the backup to a private temporary directory on the internal disk. It verifies that private snapshot and restores from its read-only copy, so later changes to the external generation cannot alter the data being restored. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. **No physical restore has yet been performed.**
 
 ## Configuration
 
