@@ -164,11 +164,15 @@ def test_durable_rename_restores_entry_if_source_name_is_exchanged(
     parked = root / "parked-original"
     destination = root / "destination"
     real_rename = storage_module._rename_noreplace
+    exchanged = False
 
     def exchange_source_then_rename(src_fd, src_name, dst_fd, dst_name):
-        source.rename(parked)
-        source.mkdir()
-        (source / "payload").write_text("replacement")
+        nonlocal exchanged
+        if not exchanged:
+            exchanged = True
+            source.rename(parked)
+            source.mkdir()
+            (source / "payload").write_text("replacement")
         return real_rename(src_fd, src_name, dst_fd, dst_name)
 
     monkeypatch.setattr(storage_module, "_rename_noreplace", exchange_source_then_rename)
