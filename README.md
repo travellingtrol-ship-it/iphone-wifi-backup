@@ -67,8 +67,8 @@ When an existing A/B backup root is present but the new host journal is absent, 
 After independent review and explicit installation approval, initialize the replacement by confirming both the configured device and the canonical backup-root path:
 
 ```bash
-iphone-backup --config ~/.config/iphone-backup/config.toml initialize \\
-  --confirm-device-udid "<configured-iphone-udid>" \\
+iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
+  --confirm-device-udid "<configured-iphone-udid>" \
   --confirm-backup-root "<canonical-backup-root>"
 ```
 
@@ -80,9 +80,9 @@ For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its trans
 - `--action resume` is available only after commit; committed data is never rolled back.
 
 ```bash
-iphone-backup --config ~/.config/iphone-backup/config.toml resolve \\
-  --transaction-id "<transaction-id>" \\
-  --confirm-transaction-id "<transaction-id>" \\
+iphone-backup --config ~/.config/iphone-backup/config.toml resolve \
+  --transaction-id "<transaction-id>" \
+  --confirm-transaction-id "<transaction-id>" \
   --action rollback
 ```
 
