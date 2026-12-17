@@ -122,16 +122,21 @@ def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
                 pass
             except OSError as exc:
                 raise StorageOperationError(f"cannot create directory {current_path}: {exc}") from exc
+            next_fd = -1
             try:
-                next_fd = os.open(part, flags, dir_fd=current_fd)
-            except OSError as exc:
-                raise StorageOperationError(f"directory component is not safely openable: {current_path}: {exc}") from exc
-            opened = os.fstat(next_fd)
-            if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_dev:
-                os.close(next_fd)
-                raise StorageOperationError(f"directory component is not a real directory on the backup filesystem: {current_path}")
-            os.close(current_fd)
-            current_fd = next_fd
+                try:
+                    next_fd = os.open(part, flags, dir_fd=current_fd)
+                except OSError as exc:
+                    raise StorageOperationError(f"directory component is not safely openable: {current_path}: {exc}") from exc
+                opened = os.fstat(next_fd)
+                if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_dev:
+                    raise StorageOperationError(f"directory component is not a real directory on the backup filesystem: {current_path}")
+                os.close(current_fd)
+                current_fd = next_fd
+                next_fd = -1
+            finally:
+                if next_fd >= 0:
+                    os.close(next_fd)
         return target
     finally:
         os.close(current_fd)
@@ -146,6 +151,7 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
     except ValueError as exc:
         raise StorageOperationError("directory escapes backup root") from exc
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    current_fd = -1
     try:
         root_info = root.lstat()
         if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
@@ -153,25 +159,30 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
         current_fd = os.open(root, flags)
         opened_root = os.fstat(current_fd)
         if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
-            os.close(current_fd)
             raise StorageOperationError("backup root changed while opening")
         for part in relative.parts:
-            next_fd = os.open(part, flags, dir_fd=current_fd)
-            opened = os.fstat(next_fd)
-            if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_info.st_dev:
-                os.close(next_fd)
-                raise StorageOperationError("directory component is not on the backup filesystem")
-            os.close(current_fd)
-            current_fd = next_fd
-        return current_fd
+            next_fd = -1
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+                opened = os.fstat(next_fd)
+                if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_info.st_dev:
+                    raise StorageOperationError("directory component is not on the backup filesystem")
+                os.close(current_fd)
+                current_fd = next_fd
+                next_fd = -1
+            finally:
+                if next_fd >= 0:
+                    os.close(next_fd)
+        result = current_fd
+        current_fd = -1
+        return result
     except StorageOperationError:
         raise
     except OSError as exc:
-        try:
-            os.close(current_fd)
-        except (OSError, UnboundLocalError):
-            pass
         raise StorageOperationError(f"cannot securely open directory beneath backup root: {exc}") from exc
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
 
 
 def durable_rename(root: Path, source: Path, destination: Path) -> None:
