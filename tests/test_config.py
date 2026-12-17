@@ -140,7 +140,8 @@ ntfy_topic = "private-topic"
 '''
     path = tmp_path / "config.toml"
     path.write_text(text)
-    with pytest.raises(ConfigurationError, match="server is malformed"):
+    expected = "server is malformed" if port == "bad-port" else "invalid port"
+    with pytest.raises(ConfigurationError, match=expected):
         BackupConfig.load(path)
 
 
