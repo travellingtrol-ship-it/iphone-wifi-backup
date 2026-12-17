@@ -896,7 +896,9 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         confirm_backup_root=str(config.backup_root),
         confirm_writer_stopped=True,
     )
-    runner.discovery = FakeDiscovery(config.device_udid.upper())
+    runner.discovery = FakeDiscovery(
+        config.device_udid.upper(), config.discovery_timeout_seconds
+    )
 
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
