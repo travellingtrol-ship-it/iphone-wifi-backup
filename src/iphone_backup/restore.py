@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Callable
 
@@ -18,6 +20,51 @@ from .verification import EncryptedBackupVerifier, VerificationError
 
 class RestoreError(RuntimeError):
     """A restore could not be safely started or completed."""
+
+
+def _tree_inventory(root: Path) -> tuple[tuple[object, ...], ...]:
+    """Inventory a tree without following links; detect source mutation during copying."""
+    records: list[tuple[object, ...]] = []
+    root = Path(root)
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+        raise RestoreError("restore snapshot source is not a real directory")
+    root_device = root_info.st_dev
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        directory = Path(current)
+        for name in sorted(dirs + files):
+            item = directory / name
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_dev != root_device:
+                raise RestoreError("restore source contains a symlink or crosses a filesystem boundary")
+            if stat.S_ISDIR(info.st_mode):
+                kind = "directory"
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                kind = "file"
+            else:
+                raise RestoreError("restore source contains a special file or hard link")
+            records.append((
+                item.relative_to(root).as_posix(), kind, info.st_dev, info.st_ino,
+                info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ))
+    return tuple(records)
+
+
+def _make_readonly_snapshot(source: Path, destination: Path) -> None:
+    """Copy a verified restore source into a private tree and make it read-only."""
+    before = _tree_inventory(source)
+    shutil.copytree(source, destination, symlinks=True, copy_function=shutil.copy2)
+    after = _tree_inventory(source)
+    if before != after:
+        raise RestoreError("restore source changed while its private snapshot was being created")
+    _tree_inventory(destination)
+    for current, dirs, files in os.walk(destination, topdown=False, followlinks=False):
+        directory = Path(current)
+        for name in files:
+            (directory / name).chmod(0o400, follow_symlinks=False)
+        for name in dirs:
+            (directory / name).chmod(0o500, follow_symlinks=False)
+        directory.chmod(0o500)
 
 
 class BackupRestorer:
@@ -99,48 +146,55 @@ class BackupRestorer:
         if marker.durability.filesystem_type != filesystem_type:
             raise RestoreError("selected backup durability evidence is for a different filesystem type")
         try:
-            self.verifier.verify(backup_path, source_udid)
-        except VerificationError as exc:
-            raise RestoreError("selected encrypted backup did not pass manifest verification") from exc
+            self.config.state_directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="iphone-restore-", dir=self.config.state_directory
+            ) as private_directory:
+                snapshot_parent = Path(private_directory)
+                snapshot_backup = snapshot_parent / source_udid
+                try:
+                    _make_readonly_snapshot(backup_path, snapshot_backup)
+                    snapshot_marker = read_marker(snapshot_backup)
+                    if snapshot_marker.generation_uuid != marker.generation_uuid:
+                        raise RestoreError("private restore snapshot has a different generation identity")
+                    evidence = self.verifier.verify(snapshot_backup, source_udid)
+                    if (
+                        evidence.file_count != marker.verification.file_count
+                        or evidence.level != marker.verification.level
+                    ):
+                        raise RestoreError("private restore snapshot verification differs from its generation marker")
+                except RestoreError:
+                    raise
+                except (OSError, GenerationError, VerificationError, shutil.Error) as exc:
+                    raise RestoreError("could not create and verify a private restore snapshot") from exc
 
-        discovery = self.discovery_factory(target_udid)
-        try:
-            device = discovery.discover()
-        except DeviceDiscoveryError as exc:
-            raise RestoreError("target iPhone could not be discovered over paired Wi-Fi") from exc
-        if device is None or device.udid != target_udid:
-            raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
+                discovery = self.discovery_factory(target_udid)
+                try:
+                    device = discovery.discover()
+                except DeviceDiscoveryError as exc:
+                    raise RestoreError("target iPhone could not be discovered over paired Wi-Fi") from exc
+                if device is None or device.udid.casefold() != target_udid.casefold():
+                    raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
 
-        try:
-            password = self.verifier.backup_password()
-        except VerificationError as exc:
-            raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
+                try:
+                    password = self.verifier.backup_password()
+                except VerificationError as exc:
+                    raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
 
-        try:
-            slot_root = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
-            backup_path = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
-            slot_now = slot_root.lstat()
-            backup_now = backup_path.lstat()
-            if (
-                (slot_now.st_dev, slot_now.st_ino) != slot_identity
-                or (backup_now.st_dev, backup_now.st_ino) != backup_identity
-            ):
-                raise RestoreError("selected backup path identity changed before restore")
+                try:
+                    asyncio.run(self._restore_async(
+                        host=device.host,
+                        target_udid=target_udid,
+                        source_udid=source_udid,
+                        slot_root=snapshot_parent,
+                        password=password,
+                    ))
+                except Exception as exc:
+                    raise RestoreError(f"encrypted restore failed ({type(exc).__name__})") from exc
         except RestoreError:
             raise
-        except (StorageOperationError, OSError) as exc:
-            raise RestoreError("selected backup path became unsafe before restore") from exc
-
-        try:
-            asyncio.run(self._restore_async(
-                host=device.host,
-                target_udid=target_udid,
-                source_udid=source_udid,
-                slot_root=slot_root,
-                password=password,
-            ))
-        except Exception as exc:
-            raise RestoreError(f"encrypted restore failed ({type(exc).__name__})") from exc
+        except OSError as exc:
+            raise RestoreError("private restore snapshot could not be created on the internal disk") from exc
 
     async def _restore_async(
         self,
