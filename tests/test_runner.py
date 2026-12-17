@@ -1,5 +1,6 @@
 import shutil
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from pathlib import Path
@@ -38,7 +39,7 @@ class FakeVerifier:
 
     def open_backup(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
-        return SimpleNamespace(iter_files=lambda: iter(()))
+        return nullcontext(SimpleNamespace(iter_files=lambda: iter(())))
 
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
