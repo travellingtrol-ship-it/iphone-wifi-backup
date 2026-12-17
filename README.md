@@ -58,6 +58,8 @@ Replace the placeholders with the actual iPhone UDID, external SSD filesystem UU
 
 The encryption password is retrieved from GNOME Secret Service using the configured service name and device UDID. Email and iPhone push settings are configured together. For push, the iPhone must have the ntfy app subscribed to the configured private topic, and its token is stored separately in Secret Service.
 
+The systemd user service calls a stable shim at `~/.local/bin/iphone-backup`, independent of the chosen virtual-environment location. During the eventual installation, the setup step must create that shim pointing to the selected environment's `bin/iphone-backup` executable. Changing the environment later requires updating the shim.
+
 ## Commands
 
 After the package is installed in the dedicated Python environment and the private configuration is prepared:
