@@ -179,3 +179,24 @@ def test_capture_creates_a_new_audit_directory_before_reconciliation(tmp_path: P
     assert audit_dir.is_dir()
     assert audit.log_path.is_file()
     assert audit.snapshot_path.is_file()
+
+
+def test_reconciliation_rejects_malformed_latest_complete_record(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture(
+        {pref: "a" * 64},
+        generation_uuid=generation,
+        captured_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+    )
+    record = json.loads(audit.log_path.read_text().splitlines()[-1])
+    record["schema_version"] = 999
+    audit.log_path.write_text(json.dumps(record) + "\\n")
+
+    with pytest.raises(SettingsAuditError, match="invalid schema"):
+        audit.capture(
+            {pref: "b" * 64},
+            generation_uuid=str(uuid4()),
+            captured_at=datetime(2026, 12, 17, 8, 5, tzinfo=timezone.utc),
+        )
