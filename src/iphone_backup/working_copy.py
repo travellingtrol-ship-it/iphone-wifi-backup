@@ -46,11 +46,12 @@ class WorkingCopyBuilder:
         self.min_free_bytes = min_free_bytes
         self.free_space_probe = free_space_probe
 
-    def _check_space(self) -> None:
+    def _check_space(self, *, required_bytes: int = 0) -> None:
         free = self.free_space_probe(self.storage_mount)
-        if free < self.min_free_bytes:
+        if required_bytes < 0 or free - required_bytes < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
-                f"working-copy operation stopped below configured minimum reserve ({free} bytes free)"
+                f"working-copy operation would breach configured minimum reserve "
+                f"({free} bytes free, {required_bytes} bytes required)"
             )
 
     def _measure_source(self, source: Path) -> tuple[int, int]:
@@ -236,7 +237,7 @@ class WorkingCopyBuilder:
                         block = os.read(src_file, 1024 * 1024)
                         if not block:
                             break
-                        self._check_space()
+                        self._check_space(required_bytes=len(block))
                         digest.update(block)
                         view = memoryview(block)
                         while view:
