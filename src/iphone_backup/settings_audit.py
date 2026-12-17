@@ -154,7 +154,7 @@ class SettingsAudit:
     def _append_log(self, record: dict) -> None:
         parent_fd = -1
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
         if len(payload) > self.MAX_LOG_SEGMENT_BYTES:
             raise SettingsAuditError("one settings audit record exceeds the maximum segment size")
         try:
@@ -174,7 +174,7 @@ class SettingsAudit:
             if current_size + len(payload) > self.MAX_LOG_SEGMENT_BYTES:
                 archive_numbers = []
                 for name in os.listdir(parent_fd):
-                    match = re.fullmatch(r"settings-changes-(\\d{8})\\.jsonl", name)
+                    match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
                     if match:
                         archive_numbers.append(int(match.group(1)))
                 archive_name = f"settings-changes-{max(archive_numbers, default=0) + 1:08d}.jsonl"
@@ -249,10 +249,10 @@ class SettingsAudit:
             raise SettingsAuditError(f"cannot read settings audit segment {name}: {exc}") from exc
         if len(raw) > self.MAX_LOG_SEGMENT_BYTES:
             raise SettingsAuditError(f"settings audit segment exceeds its size limit: {name}")
-        if raw and not raw.endswith(b"\\n"):
+        if raw and not raw.endswith(b"\n"):
             if not repair_tail:
                 raise SettingsAuditError(f"archived settings audit segment has an incomplete record: {name}")
-            last_complete = raw.rfind(b"\\n") + 1
+            last_complete = raw.rfind(b"\n") + 1
             write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
                 write_fd = os.open(name, write_flags, dir_fd=parent_fd)
@@ -294,7 +294,7 @@ class SettingsAudit:
                 raise SettingsAuditError(f"cannot list settings audit segments: {exc}") from exc
             archives = []
             for name in names:
-                match = re.fullmatch(r"settings-changes-(\\d{8})\\.jsonl", name)
+                match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
                 if match:
                     archives.append((int(match.group(1)), name))
             records: list[dict] = []
