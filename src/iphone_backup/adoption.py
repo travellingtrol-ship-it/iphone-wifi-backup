@@ -40,6 +40,7 @@ class LegacyGenerationAdopter:
         if not path.is_dir() or path.is_symlink():
             raise AdoptionError("legacy generation must be a real directory")
 
+        filesystem_type = self.storage_guard.validate()
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
@@ -57,7 +58,7 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
             if marker.slot is not slot or marker.device_udid != device_udid:
                 raise AdoptionError("existing generation marker belongs to another slot or device")
-            needs_barrier = marker.durability is None
+            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
         else:
             evidence = self._verify(path, device_udid)
             marker = GenerationMarker(
@@ -78,7 +79,6 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
             needs_barrier = True
 
-        filesystem_type = self.storage_guard.validate()
         if needs_barrier:
             barrier = durable_candidate(path, filesystem_type=filesystem_type)
             durability = DurabilityEvidence(
