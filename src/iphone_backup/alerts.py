@@ -117,6 +117,7 @@ class AlertService:
                 transaction=current.transaction,
                 last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
                 last_full_backup_alert_at=now if full_due else current.last_full_backup_alert_at,
+                pending_settings_audit=current.pending_settings_audit,
             )
         self.state_store.update(update)
 
