@@ -694,3 +694,65 @@ def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
     assert result == "recovered:committed"
     assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
     assert runner.state_store.load().transaction is None
+
+
+def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.settings_inventory import SettingsInventoryError
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    generation_uuid = str(uuid4())
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=generation_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now,
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=1,
+                completed_at=now,
+            ),
+        ),
+    )
+    runner.state_store.save(
+        PersistentState(
+            pending_settings_audit=PendingSettingsAudit(
+                generation_uuid=generation_uuid,
+                active_path=str(active),
+                device_udid=config.device_udid,
+                captured_at=now,
+            )
+        ),
+        expected_revision=None,
+    )
+    monkeypatch.setattr(
+        runner.settings_inventory,
+        "inventory",
+        lambda *args, **kwargs: (_ for _ in ()).throw(SettingsInventoryError("unreadable preference")),
+    )
+
+    assert runner._complete_pending_settings_audit() is True
+    assert runner.state_store.load().pending_settings_audit is None
+    record = runner.settings_audit.record_for_generation(generation_uuid)
+    assert record is not None
+    assert record["status"] == "incomplete"
+    assert record["error_type"] == "SettingsInventoryError"
