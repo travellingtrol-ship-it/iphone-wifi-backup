@@ -58,7 +58,7 @@ def test_fsync_tree_rejects_mount_boundary_by_device(
     payload.write_text("payload")
     import iphone_backup.durability as durability
 
-    real_fstat = os.fstat
+    real_lstat = os.lstat
 
     class DifferentDevice:
         def __init__(self, info):
@@ -69,13 +69,13 @@ def test_fsync_tree_rejects_mount_boundary_by_device(
         def st_dev(self):
             return self._info.st_dev + 1
 
-    def fake_fstat(fd: int):
-        info = real_fstat(fd)
-        if os.readlink(f"/proc/self/fd/{fd}").endswith("/payload"):
+    def fake_lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if Path(path) == payload:
             return DifferentDevice(info)
         return info
 
-    monkeypatch.setattr(durability.os, "fstat", fake_fstat)
+    monkeypatch.setattr(durability.os, "lstat", fake_lstat)
     with pytest.raises(DurabilityError, match="different filesystem"):
         fsync_tree(root)
 
