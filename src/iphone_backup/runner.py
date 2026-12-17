@@ -482,8 +482,14 @@ class BackupRunner:
                 kill_reap_seconds=self.config.kill_reap_seconds,
                 min_free_bytes=self.config.min_free_bytes,
             )
+            self.transaction_manager.mark_writer_starting(transaction_id)
             backup_tool = PymobiledeviceBackupTool(
-                tool_config, free_space_probe=self._validated_free_space
+                tool_config,
+                free_space_probe=self._validated_free_space,
+                on_started=lambda pgid: self.transaction_manager.mark_writer_running(
+                    transaction_id, pgid
+                ),
+                on_stopped=lambda: self.transaction_manager.mark_writer_stopped(transaction_id),
             )
             info_signature_before = self._info_plist_signature(candidate_path)
             writer_stopped = False
