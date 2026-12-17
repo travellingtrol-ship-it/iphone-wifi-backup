@@ -9,10 +9,10 @@ def config_text(tmp_path: Path) -> str:
     mount = tmp_path / "external"
     return f'''
 [device]
-udid = "00008150-000A23663C80201C"
+udid = "00000000000000000000000000000000"
 
 [storage]
-filesystem_uuid = "0e7cdf2f-0092-4493-a019-46137f0fc84c"
+filesystem_uuid = "11111111-2222-4333-8444-555555555555"
 mountpoint = "{mount}"
 backup_root = "{mount}/iPhone-Backups"
 
@@ -32,7 +32,7 @@ def test_config_loads_paths_and_threshold_defaults(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(config_text(tmp_path))
     config = BackupConfig.load(path)
-    assert config.device_udid == "00008150-000A23663C80201C"
+    assert config.device_udid == "00000000000000000000000000000000"
     assert config.min_free_bytes == 50 * 1024**3
     assert config.alert_free_bytes == 100 * 1024**3
     assert config.timezone_name == "Europe/Brussels"
@@ -56,8 +56,8 @@ def test_config_rejects_state_on_external_backup_disk(tmp_path: Path) -> None:
 def test_config_rejects_unknown_key(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text(config_text(tmp_path).replace(
-        'udid = "00008150-000A23663C80201C"',
-        'udid = "00008150-000A23663C80201C"\nextra = true',
+        'udid = "00000000000000000000000000000000"',
+        'udid = "00000000000000000000000000000000"\nextra = true',
     ))
     with pytest.raises(ConfigurationError, match="unknown"):
         BackupConfig.load(path)
