@@ -487,6 +487,10 @@ class BackupRunner:
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
+            # Settings auditing is supplemental, but an unreadable allowlisted
+            # payload is a candidate-integrity failure. Detect it before commit
+            # so a permanently unreadable artifact cannot poison future audits.
+            self.settings_inventory.inventory(candidate_path, device_udid)
             evidence = self.verifier.verify(candidate_path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=candidate_uuid,
