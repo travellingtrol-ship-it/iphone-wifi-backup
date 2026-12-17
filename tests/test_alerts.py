@@ -76,3 +76,25 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
     assert store.load().last_full_backup_alert_at == now
     assert alerts.storage_alert(70 * 1024**3, now) == []
     assert alerts.full_backup_age_alert(now) == []
+
+
+def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    class FailedDispatcher:
+        def send(self, notification):
+            return [ChannelResult("email", False, "offline"), ChannelResult("iphone", False, "offline")]
+
+    failed = AlertService(store, FailedDispatcher(), timezone_name="Europe/Brussels")
+    results = failed.daily_alert(75 * 1024**3, now)
+    assert results and not any(item.delivered for item in results)
+    assert store.load().last_storage_alert_at is None
+
+    dispatcher = FakeDispatcher()
+    retry = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    results = retry.daily_alert(75 * 1024**3, now)
+    assert len(results) == 2
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_storage_alert_at == now
