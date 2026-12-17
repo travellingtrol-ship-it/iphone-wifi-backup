@@ -757,3 +757,72 @@ def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_r
     assert record is not None
     assert record["status"] == "incomplete"
     assert record["error_type"] == "SettingsInventoryError"
+
+
+def test_recovery_confirms_persisted_process_group_is_gone_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    txid = str(uuid4())
+    candidate = config.backup_root / ".staging" / txid / config.device_udid
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    transaction = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    monkeypatch.setattr(
+        "iphone_backup.runner.os.killpg",
+        lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError()),
+    )
+
+    assert runner.run_once(datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)) == "device-unavailable"
+    assert runner.state_store.load().transaction is None
+    assert not candidate.parent.exists()
+
+
+def test_ambiguous_writer_start_is_preserved_until_operator_confirms_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    txid = str(uuid4())
+    candidate = config.backup_root / ".staging" / txid / config.device_udid
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    transaction = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.STARTING,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+
+    assert runner.run_once(datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)) == "writer-still-running"
+    assert candidate.is_dir()
+    assert runner.resolve_transaction(txid, "confirm-writer-stopped") == "writer-stopped-confirmed"
+    assert runner.run_once(datetime(2026, 12, 17, 8, 1, tzinfo=timezone.utc)) == "device-unavailable"
+    assert runner.state_store.load().transaction is None
