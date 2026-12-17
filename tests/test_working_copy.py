@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import errno
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -150,4 +152,34 @@ def test_working_copy_rejects_source_directory_mutation_during_copy(tmp_path: Pa
     with pytest.raises(WorkingCopyError, match="source directory changed"):
         builder.build(source, destination)
     assert (source / "late-added-zero-byte-file").exists()
+    assert not destination.exists()
+
+
+def test_working_copy_closes_source_fd_when_destination_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    real_open = os.open
+    opened_source_fds = []
+
+    def failing_open(path, flags, *args, **kwargs):
+        if Path(path) == destination:
+            raise OSError(errno.EACCES, "simulated destination open failure")
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == source:
+            opened_source_fds.append(fd)
+        return fd
+
+    monkeypatch.setattr("iphone_backup.working_copy.os.open", failing_open)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+    with pytest.raises(OSError, match="simulated destination open failure"):
+        builder.build(source, destination)
+
+    assert len(opened_source_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened_source_fds[0])
     assert not destination.exists()
