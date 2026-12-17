@@ -398,6 +398,9 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
         previous_uuid=previous_uuid,
     )
     manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
     candidate_path.parent.mkdir(parents=True)
     make_generation(
         candidate_path,
@@ -491,6 +494,9 @@ def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) 
         full_backup=True,
     )
     manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
     make_generation(
         candidate,
         generation_uuid=candidate_uuid,
@@ -721,6 +727,7 @@ def test_abort_preparing_removes_only_its_transaction_private_staging_tree(
         last_full_backup_alert_at=state.last_full_backup_alert_at,
         pending_settings_audit=state.pending_settings_audit,
     ))
+    (Path(tx.candidate_path) / ".iphone-backup-generation.json").unlink()
 
     assert manager.abort_preparing(writer_stopped=True) == "aborted"
     assert not Path(tx.candidate_path).exists()
