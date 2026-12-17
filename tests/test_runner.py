@@ -556,6 +556,7 @@ def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
         runner.initialize_state(
             confirm_device_udid=config.device_udid,
             confirm_backup_root=str(config.backup_root),
+            confirm_writer_stopped=True,
         )
 
     assert not (config.state_directory / "state.json").exists()
