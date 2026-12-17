@@ -170,6 +170,19 @@ class BackupRunner:
         return result
 
 
+    def _committed_transaction_needs_recovery(self) -> bool:
+        """Distinguish a post-commit retirement failure from a failed backup attempt."""
+        try:
+            transaction = self.state_store.load().transaction
+        except Exception:
+            return False
+        return transaction is not None and transaction.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }
+
     def _complete_pending_settings_audit(self) -> bool:
         """Retry the audit for a committed generation before any later backup."""
         pending = self.state_store.load().pending_settings_audit
@@ -380,6 +393,9 @@ class BackupRunner:
             self.logger.error("existing generation could not be adopted: %s", exc)
             return "legacy-adoption-failed"
         except (BackupToolError, WorkingCopyError, VerificationError, TransactionError) as exc:
+            if self._committed_transaction_needs_recovery():
+                self.logger.exception("backup committed; transaction retirement/recovery remains pending")
+                return "backup-committed-retirement-pending"
             if transaction_started and writer_stopped:
                 try:
                     self._abort_preparing_if_safe(writer_stopped)
@@ -388,6 +404,9 @@ class BackupRunner:
             self.logger.error("backup attempt failed: %s", exc)
             return "failed"
         except Exception:
+            if self._committed_transaction_needs_recovery():
+                self.logger.exception("backup committed; transaction retirement/recovery remains pending")
+                return "backup-committed-retirement-pending"
             if transaction_started and writer_stopped:
                 try:
                     self._abort_preparing_if_safe(writer_stopped)
