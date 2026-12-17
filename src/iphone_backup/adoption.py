@@ -107,8 +107,24 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
             needs_barrier = True
 
+        barrier = None
         if needs_barrier:
             barrier = durable_candidate(path, filesystem_type=filesystem_type)
+            self.storage_guard.validate()
+            revalidate_path_identity()
+
+        # Publish no durability claim until a fresh verification after the
+        # durability barrier agrees with the evidence recorded in the marker.
+        # An interrupted or mismatched adoption remains visibly incomplete
+        # (durability=None) and can be retried without stale evidence.
+        fresh = self._verify(path, device_udid)
+        revalidate_path_identity()
+        if fresh.file_count != marker.verification.file_count:
+            raise AdoptionError("legacy generation file count changed during adoption")
+        if fresh.level != marker.verification.level:
+            raise AdoptionError("legacy generation verification level changed during adoption")
+
+        if barrier is not None:
             durability = DurabilityEvidence(
                 method=str(barrier["method"]),
                 filesystem_type=str(barrier["filesystem_type"]),
@@ -124,14 +140,8 @@ class LegacyGenerationAdopter:
                 expected_generation_uuid=marker.generation_uuid,
                 expected_transaction_id=marker.transaction_id,
             )
-        self.storage_guard.validate()
-        revalidate_path_identity()
-        fresh = self._verify(path, device_udid)
-        revalidate_path_identity()
-        if fresh.file_count != marker.verification.file_count:
-            raise AdoptionError("legacy generation file count changed during adoption")
-        if fresh.level != marker.verification.level:
-            raise AdoptionError("legacy generation verification level changed during adoption")
+            self.storage_guard.validate()
+            revalidate_path_identity()
         return marker
 
     def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
