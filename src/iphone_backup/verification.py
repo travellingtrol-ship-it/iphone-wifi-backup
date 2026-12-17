@@ -171,8 +171,14 @@ class EncryptedBackupVerifier:
             if backup.target_identifier.casefold() != expected_udid.casefold():
                 raise VerificationError("decrypted backup manifest identifies a different iPhone")
         except VerificationError:
+            connection = getattr(manifest_db, "_conn", None)
+            if connection is not None:
+                connection.close()
             raise
         except Exception as exc:
+            connection = getattr(manifest_db, "_conn", None)
+            if connection is not None:
+                connection.close()
             # Avoid propagating library exception text that might include sensitive metadata.
             raise VerificationError(
                 f"encrypted manifest could not be decrypted ({type(exc).__name__})"
