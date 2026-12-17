@@ -135,6 +135,7 @@ class StateStore:
                 transaction=state.transaction,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
             )
             try:
                 atomic_write_json(self.path, updated.to_dict(), mode=0o600)
@@ -155,6 +156,7 @@ class StateStore:
                 transaction=proposed.transaction,
                 last_storage_alert_at=proposed.last_storage_alert_at,
                 last_full_backup_alert_at=proposed.last_full_backup_alert_at,
+                pending_settings_audit=proposed.pending_settings_audit,
             )
             try:
                 atomic_write_json(self.path, updated.to_dict(), mode=0o600)
