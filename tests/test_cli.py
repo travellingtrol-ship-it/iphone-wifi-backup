@@ -51,5 +51,5 @@ def test_status_reports_unmounted_if_ssd_disappears_during_free_space_check(
 
     assert cli_module._status(config) == 0
     status = json.loads(capsys.readouterr().out)
-    assert status["storage_mounted"] is True
+    assert status["storage_mounted"] is False
     assert status["free_bytes"] is None
