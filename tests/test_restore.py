@@ -251,7 +251,7 @@ def test_restore_refuses_unexpected_device_on_lockdown_connection(
 
 def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path) -> None:
     config = make_config(tmp_path)
-    original = create_backup(config)
+    create_backup(config)
     outside = tmp_path / "outside"
     outside.mkdir()
     decoy = outside / config.device_udid
