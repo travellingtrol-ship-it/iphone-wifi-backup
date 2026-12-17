@@ -301,7 +301,7 @@ def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path)
         )
 
     assert verifier.verified == []
-    assert original.exists()
+    assert (parked / config.device_udid).exists()
 
 
 def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path) -> None:
