@@ -165,9 +165,16 @@ def test_working_copy_closes_source_fd_when_destination_open_fails(
     destination.parent.mkdir(parents=True)
     real_open = os.open
     opened_source_fds = []
+    failed_destination_open = False
 
     def failing_open(path, flags, *args, **kwargs):
-        if path == destination.name and kwargs.get("dir_fd") is not None:
+        nonlocal failed_destination_open
+        if (
+            path == destination.name
+            and kwargs.get("dir_fd") is not None
+            and not failed_destination_open
+        ):
+            failed_destination_open = True
             raise OSError(errno.EACCES, "simulated destination open failure")
         fd = real_open(path, flags, *args, **kwargs)
         if Path(path) == source:
