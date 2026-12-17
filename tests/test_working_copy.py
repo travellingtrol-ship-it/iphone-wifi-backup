@@ -167,7 +167,7 @@ def test_working_copy_closes_source_fd_when_destination_open_fails(
     opened_source_fds = []
 
     def failing_open(path, flags, *args, **kwargs):
-        if Path(path) == destination:
+        if path == destination.name and kwargs.get("dir_fd") is not None:
             raise OSError(errno.EACCES, "simulated destination open failure")
         fd = real_open(path, flags, *args, **kwargs)
         if Path(path) == source:
@@ -218,3 +218,32 @@ def test_working_copy_rejects_same_device_nested_bind_mount(
 
     with pytest.raises(WorkingCopyError, match="nested mountpoint"):
         builder.estimate_bytes(source)
+
+
+def test_working_copy_rejects_nested_mount_destination_parent_before_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+    from iphone_backup.storage import StorageOperationError
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination_parent = root / ".staging" / "tx"
+    destination_parent.mkdir(parents=True)
+    destination = destination_parent / "device-1"
+    real_open_beneath = working_copy_module._open_directory_beneath
+
+    def reject_destination_mount(backup_root: Path, directory: Path) -> int:
+        if Path(directory) == destination_parent:
+            raise StorageOperationError("directory component crosses a mount boundary")
+        return real_open_beneath(backup_root, directory)
+
+    monkeypatch.setattr(working_copy_module, "_open_directory_beneath", reject_destination_mount)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(StorageOperationError, match="mount boundary"):
+        builder.build(source, destination)
+
+    assert not destination.exists()
+    assert (source / "Manifest.plist").read_bytes() == b"manifest"
