@@ -213,6 +213,23 @@ class WorkingCopyBuilder:
             source_info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
             if source_info.st_dev != root_device or stat.S_ISLNK(source_info.st_mode):
                 raise WorkingCopyError(f"unsafe source entry during copy: {name}")
+            if name == MARKER_NAME:
+                if not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1:
+                    raise WorkingCopyError("generation marker is not a single-link regular file")
+                marker_fd = os.open(
+                    name,
+                    getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=source_fd,
+                )
+                try:
+                    marker_opened = os.fstat(marker_fd)
+                    if (marker_opened.st_dev, marker_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
+                        raise WorkingCopyError("generation marker changed during copy")
+                    if mount_id_for_fd(marker_fd) != root_mount_id:
+                        raise WorkingCopyError("generation marker is on a nested mount")
+                finally:
+                    os.close(marker_fd)
+                continue
             if stat.S_ISDIR(source_info.st_mode):
                 os.mkdir(name, mode=stat.S_IMODE(source_info.st_mode), dir_fd=destination_fd)
                 child_source = -1
@@ -273,8 +290,6 @@ class WorkingCopyBuilder:
                         raise WorkingCopyError(f"source file changed during copy: {name}")
                     if mount_id_for_fd(src_file) != root_mount_id:
                         raise WorkingCopyError(f"nested mountpoint in incremental source: {name}")
-                    if name == MARKER_NAME:
-                        continue
                     if os.listxattr(src_file):
                         raise WorkingCopyError(f"extended attributes are unsupported: {name}")
                     while True:
