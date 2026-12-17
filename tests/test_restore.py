@@ -358,3 +358,28 @@ def test_restore_accepts_case_variation_in_authenticated_udid(
     )
 
     assert calls["restore_args"]["source"] == config.device_udid
+
+
+
+def test_restore_default_discovery_uses_configured_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.restore as restore_module
+
+    config = make_config(tmp_path)
+    seen = {}
+
+    class CapturingDiscovery:
+        def __init__(self, udid, *, timeout_seconds):
+            seen["udid"] = udid
+            seen["timeout_seconds"] = timeout_seconds
+
+    monkeypatch.setattr(restore_module, "BonjourDeviceDiscovery", CapturingDiscovery)
+    restorer = BackupRestorer(config, FakeVerifier(), storage_guard=FakeGuard())
+
+    restorer.discovery_factory("target-device")
+
+    assert seen == {
+        "udid": "target-device",
+        "timeout_seconds": config.discovery_timeout_seconds,
+    }
