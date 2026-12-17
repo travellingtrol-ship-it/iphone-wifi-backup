@@ -153,7 +153,8 @@ class BackupConfig:
             raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
         if notification_config.ntfy_server:
             parsed_ntfy = urlparse(notification_config.ntfy_server)
-            if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or parsed_ntfy.username or parsed_ntfy.password\n                    or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
+            if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or parsed_ntfy.username or parsed_ntfy.password
+                    or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
                 raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
         if notification_config.ntfy_topic and ("/" in notification_config.ntfy_topic or notification_config.ntfy_topic in {".", ".."}):
             raise ConfigurationError("notifications.ntfy_topic must be a single path component")
