@@ -56,7 +56,7 @@ class LegacyGenerationAdopter:
                 marker = read_marker(path)
             except GenerationError as exc:
                 raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
-            if marker.slot is not slot or marker.device_udid != device_udid:
+            if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
                 raise AdoptionError("existing generation marker belongs to another slot or device")
             needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
         else:
