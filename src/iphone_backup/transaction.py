@@ -201,8 +201,13 @@ class TransactionManager:
         updated = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, recovery_note=reason[:1000])
         try:
             self._persist(updated)
-        except TransactionError:
-            pass
+        except TransactionError as exc:
+            # Never hide failure to persist the operator-required state. Keep the
+            # NeedsOperatorError type so callers preserve all transaction paths
+            # instead of treating this as an ordinary retryable backup failure.
+            raise NeedsOperatorError(
+                f"{reason}; additionally, could not persist NEEDS_OPERATOR state: {exc}"
+            ) from exc
         raise NeedsOperatorError(reason)
 
 
