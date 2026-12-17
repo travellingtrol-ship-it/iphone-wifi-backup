@@ -138,10 +138,10 @@ class BackupRestorer:
 
         source_udid = self.config.device_udid
         slot_root = self.config.backup_root / f"Backup-{slot.value}"
-        backup_path = resolve_device_backup_path(
-            self.config.backup_root, slot_root, source_udid
-        )
         try:
+            backup_path = resolve_device_backup_path(
+                self.config.backup_root, slot_root, source_udid
+            )
             backup_root_info = self.config.backup_root.lstat()
             if stat.S_ISLNK(backup_root_info.st_mode) or not stat.S_ISDIR(backup_root_info.st_mode):
                 raise RestoreError("backup root is not a real directory")
