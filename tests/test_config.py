@@ -184,3 +184,20 @@ def test_config_rejects_state_directory_symlink_into_external_ssd(tmp_path: Path
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="internal disk"):
         BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    "lock_suffix",
+    ["", "/state.json", "/state.json.lock", "/runner.log", "/nested/runner.lock"],
+)
+def test_config_rejects_lock_path_collisions_and_nested_paths(
+    tmp_path: Path, lock_suffix: str
+) -> None:
+    text = config_text(tmp_path).replace(
+        f'lock_path = "{tmp_path}/internal/state/runner.lock"',
+        f'lock_path = "{tmp_path}/internal/state{lock_suffix}"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="dedicated file"):
+        BackupConfig.load(path)
