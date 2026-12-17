@@ -95,8 +95,9 @@ class SettingsAudit:
             child_info = os.fstat(child_fd)
             if not stat.S_ISDIR(child_info.st_mode) or child_info.st_mode & 0o077:
                 raise SettingsAuditError("settings audit directory must be a private mode-0700 directory")
-            if created:
-                os.fsync(parent_fd)
+            # Always repeat the parent barrier: a prior attempt may have
+            # created or rotated the log but failed before syncing the entry.
+            os.fsync(parent_fd)
         except (OSError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot create or durably open settings audit directory: {exc}") from exc
         finally:
