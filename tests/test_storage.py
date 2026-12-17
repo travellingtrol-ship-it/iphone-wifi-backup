@@ -124,3 +124,8 @@ def test_ensure_directory_rejects_symlink_component(tmp_path: Path) -> None:
     with pytest.raises(StorageOperationError):
         ensure_directory(root, root / "link" / "new")
     assert not (outside / "new").exists()
+
+
+def test_mountinfo_path_decoder_preserves_unicode_and_decodes_octal_escapes() -> None:
+    decoded = storage_module._decode_mountinfo_path("/media/Backup-é\\040Drive\\134folder")
+    assert decoded == "/media/Backup-é Drive\\folder"
