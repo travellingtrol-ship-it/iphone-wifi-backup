@@ -285,6 +285,7 @@ def test_runner_returns_error_for_unsafe_lock_path(
     runner = BackupRunner(config)
     target = tmp_path / "lock-target"
     target.write_text("")
+    config.lock_path.parent.mkdir(parents=True, exist_ok=True)
     config.lock_path.symlink_to(target)
 
     result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
