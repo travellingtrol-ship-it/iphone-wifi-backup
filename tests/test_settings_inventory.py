@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ class FakeVerifier:
 
     def open_backup(self, path, device_udid):
         assert device_udid == "device-1"
-        return self.backup
+        return nullcontext(self.backup)
 
 
 def test_inventory_hashes_only_identifiable_settings_artifacts(tmp_path: Path) -> None:
