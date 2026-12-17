@@ -134,3 +134,27 @@ def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pyt
     with pytest.raises(AdoptionError, match="is a mountpoint, or resides on another filesystem"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
     assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_mismatch_keeps_marker_incomplete_and_can_be_retried(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    calls = 0
+
+    def changing_verifier(directory, device_udid):
+        nonlocal calls
+        calls += 1
+        return evidence(2 if calls in (1, 3) else 3)
+
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), changing_verifier)
+    with pytest.raises(AdoptionError, match="file count changed"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    incomplete = read_marker(path)
+    assert incomplete.durability is None
+    assert incomplete.verification.file_count == 2
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert adopted.durability is not None
+    assert adopted.verification.file_count == 2
