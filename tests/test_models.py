@@ -7,6 +7,7 @@ from iphone_backup.models import (
     DurabilityEvidence,
     ModelError,
     PersistentState,
+    PendingSettingsAudit,
     SchedulerState,
     Slot,
     TransactionPhase,
@@ -50,6 +51,12 @@ def sample_state() -> PersistentState:
         scheduler=SchedulerState(last_success_at=now, pending_slot=Slot.B),
         transaction=tx,
         last_storage_alert_at=now,
+        pending_settings_audit=PendingSettingsAudit(
+            generation_uuid=str(uuid4()),
+            active_path="/mnt/backup/Backup-A/device-1",
+            device_udid="test-device",
+            captured_at=now,
+        ),
     )
 
 
