@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import iphone_backup.storage as storage_module
+
 import pytest
 
 from iphone_backup.storage import (
@@ -56,3 +58,35 @@ def test_durable_rename_rejects_existing_destination(tmp_path: Path) -> None:
 
 def test_available_bytes_reports_positive_capacity(tmp_path: Path) -> None:
     assert available_bytes(tmp_path) > 0
+
+
+def test_durable_rename_rejects_destination_parent_replaced_with_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    destination_parent = root / ".rollback"
+    source.mkdir(parents=True)
+    destination_parent.mkdir()
+    (source / "payload").write_text("data")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_open_directory = storage_module._open_directory_beneath
+    calls = 0
+
+    def swap_after_source_parent(root_arg, directory):
+        nonlocal calls
+        fd = real_open_directory(root_arg, directory)
+        calls += 1
+        if calls == 1:
+            parked = root / ".rollback-real"
+            destination_parent.rename(parked)
+            destination_parent.symlink_to(outside, target_is_directory=True)
+        return fd
+
+    monkeypatch.setattr(storage_module, "_open_directory_beneath", swap_after_source_parent)
+    with pytest.raises(StorageOperationError):
+        durable_rename(root, source, destination_parent / "generation")
+
+    assert (source / "payload").read_text() == "data"
+    assert not (outside / "generation").exists()
