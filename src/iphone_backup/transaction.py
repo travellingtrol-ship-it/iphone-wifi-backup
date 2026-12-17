@@ -379,6 +379,7 @@ class TransactionManager:
             raise TransactionError("candidate registration requires its persisted PREPARING transaction")
         if current.writer_state is not WriterState.STOPPED:
             raise TransactionError("candidate registration requires a persisted STOPPED writer state")
+        tx = current
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
@@ -469,6 +470,8 @@ class TransactionManager:
             TransactionPhase.RETIRING,
             TransactionPhase.DONE,
         }
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise NeedsOperatorError("writer process-group exit is not confirmed")
         if action == "resume":
             if resume_phase not in post_commit_phases:
                 raise TransactionError("forward resume is only permitted for a committed transaction")
@@ -520,6 +523,8 @@ class TransactionManager:
             return "idle"
         if tx.phase is TransactionPhase.NEEDS_OPERATOR:
             raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise NeedsOperatorError("writer process-group exit is not confirmed")
         if tx.phase in {
             TransactionPhase.CANDIDATE_READY,
             TransactionPhase.SWAP_INTENT,
