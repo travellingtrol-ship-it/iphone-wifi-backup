@@ -9,7 +9,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .config import BackupConfig, ConfigurationError
-from .durability import open_directory_nofollow
+from .durability import ensure_directory_path_nofollow
 from .generation import GenerationError, read_marker
 from .models import Slot
 from .runner import BackupRunner
@@ -48,7 +48,7 @@ class PinnedRotatingFileHandler(RotatingFileHandler):
     """Rotating log whose parent directory is held open without following symlinks."""
 
     def __init__(self, state_directory: Path, **kwargs):
-        self._state_directory_fd = open_directory_nofollow(state_directory)
+        self._state_directory_fd = ensure_directory_path_nofollow(state_directory)
         try:
             super().__init__(
                 f"/proc/self/fd/{self._state_directory_fd}/runner.log",
@@ -70,7 +70,6 @@ class PinnedRotatingFileHandler(RotatingFileHandler):
 
 
 def _configure_logging(config: BackupConfig) -> logging.Logger:
-    config.state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     logger = logging.getLogger("iphone_backup")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
