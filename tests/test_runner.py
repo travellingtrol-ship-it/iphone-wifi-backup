@@ -528,6 +528,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     result = runner.initialize_state(
         confirm_device_udid=config.device_udid,
         confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
     )
 
     assert result == "initialized:full-A-pending"
