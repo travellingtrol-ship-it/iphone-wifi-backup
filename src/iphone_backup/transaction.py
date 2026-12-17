@@ -127,7 +127,7 @@ class TransactionManager:
             self._operator(tx, f"candidate UUID mismatch at {path_value}")
         if marker.transaction_id != tx.transaction_id or marker.slot is not tx.slot:
             self._operator(tx, f"candidate transaction or slot mismatch at {path_value}")
-        if marker.device_udid != tx.device_udid or marker.full_backup != tx.full_backup:
+        if marker.device_udid.casefold() != tx.device_udid.casefold() or marker.full_backup != tx.full_backup:
             self._operator(tx, f"candidate device identity or backup mode mismatch at {path_value}")
         if tx.full_backup and marker.parent_uuid is not None:
             self._operator(tx, f"full candidate unexpectedly declares an incremental parent at {path_value}")
@@ -285,7 +285,7 @@ class TransactionManager:
             if tx.previous_uuid is None:
                 raise TransactionError("active generation exists but transaction has no previous UUID")
             previous_marker = self._assert_previous(tx, tx.active_path)
-            if previous_marker.device_udid != candidate_marker.device_udid:
+            if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
                 raise TransactionError("candidate and previous generation device identities differ")
         elif tx.previous_uuid is not None:
             raise TransactionError("previous generation UUID was supplied but active path is absent")
