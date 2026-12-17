@@ -60,6 +60,11 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="confirm that all legacy backup writers have stopped before cutover",
     )
+    initialize.add_argument(
+        "--archive-legacy-state",
+        action="store_true",
+        help="archive and import the stopped legacy schema-1 scheduler journal",
+    )
     return parser
 
 
@@ -215,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 confirm_device_udid=args.confirm_device_udid,
                 confirm_backup_root=args.confirm_backup_root,
                 confirm_writer_stopped=args.confirm_writer_stopped,
+                archive_legacy_state=args.archive_legacy_state,
             )
         except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
             print(f"Initialization failed: {exc}")

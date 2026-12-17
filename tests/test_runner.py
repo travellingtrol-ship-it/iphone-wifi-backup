@@ -906,3 +906,44 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     assert FakeBackupTool.calls[0][0] == legacy_name
     assert (legacy_path / ".iphone-backup-generation.json").is_file()
     assert not (config.backup_root / "Backup-A" / config.device_udid.upper()).exists()
+
+
+def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    config.state_directory.mkdir(parents=True)
+    legacy = {
+        "schema": 1,
+        "last_success": "2026-12-10T10:00:00+00:00",
+        "last_slot": "A",
+        "last_full_A": "2026-12-01T10:00:00+00:00",
+        "last_full_B": "2026-12-06T10:00:00+00:00",
+    }
+    runner.state_store.path.write_text(json.dumps(legacy))
+
+    with pytest.raises(TransactionError, match="archive-legacy-state"):
+        runner.initialize_state(
+            confirm_device_udid=config.device_udid,
+            confirm_backup_root=str(config.backup_root),
+            confirm_writer_stopped=True,
+        )
+
+    result = runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+        archive_legacy_state=True,
+    )
+
+    assert result == "initialized:legacy-state-imported"
+    archives = list(config.state_directory.glob("state.json.legacy.*"))
+    assert len(archives) == 1
+    assert json.loads(archives[0].read_text()) == legacy
+    scheduler = runner.state_store.load().scheduler
+    assert scheduler.last_success_at == datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.last_full_a_at == datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.last_full_b_at == datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.pending_slot is Slot.B

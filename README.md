@@ -73,6 +73,12 @@ iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
   --confirm-writer-stopped
 ```
 
+If the old runner's schema-1 `state.json` still exists at the configured state location, add
+`--archive-legacy-state` to that command. The new runner validates the old scheduler timestamps,
+preserves the original file as `state.json.legacy.<id>`, and imports the last-success/full-backup
+history. It refuses to archive an unrecognized or corrupt journal. This option is only for a
+confirmed-stopped legacy runner; it does not stop the old systemd service for you.
+
 Initialization requires an explicit confirmation that the legacy writer has stopped. It validates the SSD identity, checks the A/B directory layout, decrypts and verifies any existing A/B generations, adds generation/durability markers, and creates the internal journal with a full A backup pending immediately. It does not replace or delete backup payload data. If initialization is interrupted, rerunning it revalidates the existing generations and completes the journal bootstrap.
 
 For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:

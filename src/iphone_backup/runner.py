@@ -368,7 +368,7 @@ class BackupRunner:
 
     def initialize_state(
         self, *, confirm_device_udid: str, confirm_backup_root: str,
-        confirm_writer_stopped: bool,
+        confirm_writer_stopped: bool, archive_legacy_state: bool = False,
     ) -> str:
         """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
         self.lock.acquire()
@@ -382,8 +382,11 @@ class BackupRunner:
                 raise TransactionError("device UDID confirmation does not match configuration")
             if confirm_backup_root != str(self.config.backup_root):
                 raise TransactionError("backup-root confirmation does not match the canonical configured path")
-            if self.state_store.has_persisted_state():
-                raise TransactionError("state journal already exists; initialization is only for first bootstrap")
+            has_legacy_state = self.state_store.has_persisted_state()
+            if has_legacy_state and not archive_legacy_state:
+                raise TransactionError(
+                    "state journal already exists; use --archive-legacy-state only for the stopped legacy schema-1 runner"
+                )
 
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             allowed_names = {"Backup-A", "Backup-B"}
@@ -415,14 +418,27 @@ class BackupRunner:
                     device_udid=self.config.device_udid,
                 )
 
-            initial = PersistentState(
-                scheduler=SchedulerState(pending_slot=Slot.A)
-            )
+            legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
+            if legacy_state is None:
+                scheduler = SchedulerState(pending_slot=Slot.A)
+            else:
+                def legacy_time(value: str | None) -> datetime | None:
+                    return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
+
+                last_slot = Slot(legacy_state["last_slot"])
+                scheduler = SchedulerState(
+                    last_success_at=legacy_time(legacy_state["last_success"]),
+                    last_full_a_at=legacy_time(legacy_state["last_full_A"]),
+                    last_full_b_at=legacy_time(legacy_state["last_full_B"]),
+                    last_slot=last_slot,
+                    pending_slot=Slot.B if last_slot is Slot.A else Slot.A,
+                )
+            initial = PersistentState(scheduler=scheduler)
             self.state_store.save(initial, expected_revision=None)
             self.logger.info(
                 "initialized journal after verifying existing generations; next scheduled backup is a full A"
             )
-            return "initialized:full-A-pending"
+            return "initialized:legacy-state-imported" if legacy_state is not None else "initialized:full-A-pending"
         finally:
             self.lock.release()
 

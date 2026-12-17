@@ -11,8 +11,10 @@ import json
 import os
 import stat
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator
+from uuid import uuid4
 
 from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow, open_directory_nofollow
 from .models import PersistentState
@@ -126,6 +128,93 @@ class StateStore:
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise StateCorruptError("state path must be a single-link regular file")
                 return True
+            finally:
+                os.close(parent_fd)
+
+    def archive_legacy_state(self) -> dict:
+        """Validate and durably archive the legacy schema-1 scheduler journal.
+
+        The old runner used a separate process lock, so the caller must first
+        obtain explicit confirmation that the legacy service has stopped.
+        This method never overwrites the legacy file: it renames it alongside
+        the new journal and syncs the containing directory.
+        """
+        with self._lock(exclusive=True):
+            try:
+                parent_fd = open_directory_nofollow(self.path.parent)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"cannot safely open legacy state directory: {exc}") from exc
+            try:
+                try:
+                    info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    raise StateStoreError("legacy state file does not exist") from exc
+                except OSError as exc:
+                    raise StateStoreError(f"cannot inspect legacy state file: {exc}") from exc
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StateCorruptError("legacy state path must be a single-link regular file")
+                if info.st_size > MAX_STATE_BYTES:
+                    raise StateCorruptError("legacy state file exceeds the maximum permitted size")
+                flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(self.path.name, flags, dir_fd=parent_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        opened = os.fstat(stream.fileno())
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise StateCorruptError("legacy state file changed while opening")
+                        raw = stream.read(MAX_STATE_BYTES + 1)
+                except StateCorruptError:
+                    raise
+                except OSError as exc:
+                    raise StateStoreError(f"cannot read legacy state file: {exc}") from exc
+                if len(raw) > MAX_STATE_BYTES:
+                    raise StateCorruptError("legacy state file exceeds the maximum permitted size")
+                try:
+                    data = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise StateCorruptError(f"legacy state file is not valid JSON: {exc}") from exc
+                expected = {"schema", "last_success", "last_slot", "last_full_A", "last_full_B"}
+                if (
+                    not isinstance(data, dict)
+                    or set(data) != expected
+                    or type(data.get("schema")) is not int
+                    or data["schema"] != 1
+                    or data.get("last_slot") not in {"A", "B"}
+                ):
+                    raise StateCorruptError("state file is not the recognized legacy schema-1 journal")
+
+                def parse_timestamp(value: object, field: str, *, optional: bool = False) -> datetime | None:
+                    if value is None and optional:
+                        return None
+                    if not isinstance(value, str):
+                        raise StateCorruptError(f"legacy state field {field} must be a timestamp string")
+                    try:
+                        parsed = datetime.fromisoformat(value)
+                    except ValueError as exc:
+                        raise StateCorruptError(f"legacy state field {field} is not a valid timestamp") from exc
+                    if parsed.tzinfo is None or parsed.utcoffset() is None:
+                        raise StateCorruptError(f"legacy state field {field} must include a timezone")
+                    return parsed
+
+                last_success = parse_timestamp(data["last_success"], "last_success")
+                last_full_a = parse_timestamp(data["last_full_A"], "last_full_A", optional=True)
+                last_full_b = parse_timestamp(data["last_full_B"], "last_full_B", optional=True)
+                assert last_success is not None
+                if (last_full_a is not None and last_full_a > last_success) or (
+                    last_full_b is not None and last_full_b > last_success
+                ):
+                    raise StateCorruptError("legacy full-backup timestamp is later than last_success")
+
+                archive_name = f"{self.path.name}.legacy.{uuid4().hex}"
+                try:
+                    os.rename(
+                        self.path.name, archive_name,
+                        src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                    )
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    raise StateStoreError(f"cannot durably archive legacy state file: {exc}") from exc
+                return data
             finally:
                 os.close(parent_fd)
 
