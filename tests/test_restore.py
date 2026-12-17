@@ -383,3 +383,22 @@ def test_restore_default_discovery_uses_configured_timeout(
         "udid": "target-device",
         "timeout_seconds": config.discovery_timeout_seconds,
     }
+
+
+def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.lock_path.parent.mkdir(parents=True)
+    config.lock_path.mkdir()
+    restorer = BackupRestorer(
+        config,
+        FakeVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+
+    with pytest.raises(RestoreError, match="lock could not be acquired safely"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
