@@ -100,6 +100,21 @@ class TransactionManager:
     def _path(self, value: str, *, must_exist: bool = False) -> Path:
         return path_under_root(self.root, Path(value), allow_missing=not must_exist)
 
+    def _staging_root(self, tx: TransactionRecord) -> Path:
+        """Return this transaction's private staging directory and enforce its layout."""
+        candidate = self._path(tx.candidate_path)
+        relative = candidate.relative_to(self.root)
+        parts = relative.parts
+        if (
+            len(parts) not in (2, 3)
+            or parts[0] != ".staging"
+            or parts[1] != tx.transaction_id
+        ):
+            raise TransactionError(
+                "candidate must be inside its transaction-private .staging/<transaction_id> directory"
+            )
+        return candidate if len(parts) == 2 else candidate.parent
+
     def _exists(self, value: str) -> bool:
         path = self._path(value)
         try:
@@ -239,6 +254,7 @@ class TransactionManager:
         self._validate_storage()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("new transaction must begin in PREPARING")
+        self._staging_root(tx)
         if self.state_store.load().transaction is not None:
             raise TransactionError("another transaction is already active")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
@@ -277,10 +293,10 @@ class TransactionManager:
         tx = self._tx()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("only a PREPARING transaction can be aborted this way")
-        candidate_path = Path(tx.candidate_path)
-        # Remove the complete transaction staging directory in one descriptor-pinned
-        # operation; a second pathname-based rmdir would reopen a symlink-swap race.
-        safe_remove_tree(self.root, candidate_path.parent)
+        staging_root = self._staging_root(tx)
+        # Remove only this transaction's private staging directory. Never infer
+        # the cleanup target from an arbitrary candidate parent supplied in state.
+        safe_remove_tree(self.root, staging_root)
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
@@ -439,6 +455,9 @@ class TransactionManager:
                 if tx.previous_uuid is not None:
                     if active and not parked and staged:
                         self._assert_previous(tx, tx.active_path)
+                        # Validate the staged candidate before moving the only
+                        # active generation out of its slot.
+                        self._verify_candidate(tx, tx.candidate_path)
                         ensure_directory(self.root, Path(tx.rollback_path).parent)
                         durable_rename(self.root, Path(tx.active_path), Path(tx.rollback_path))
                         self._assert_previous(tx, tx.rollback_path)
@@ -764,6 +783,7 @@ class TransactionManager:
                                 continue
                             raise
                         if marker.generation_uuid == tx.candidate_uuid and marker.transaction_id == tx.transaction_id:
+                            self._assert_candidate(tx, value)
                             sources.append(value)
                 if rejected:
                     self._assert_candidate(tx, tx.rejected_path)
