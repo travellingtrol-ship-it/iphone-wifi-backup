@@ -520,3 +520,28 @@ def test_recovery_marks_unmarked_preparing_candidate_for_operator(tmp_path: Path
         manager.recover()
     assert (candidate / "partial").exists()
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = root / ".quarantine" / "manual-test"
+    generation_uuid = str(uuid4())
+    transaction_id = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=generation_uuid,
+        transaction_id=transaction_id,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("preserve")
+    (quarantine / "escape").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(NeedsOperatorError, match="unsafe entry"):
+        manager._delete_generation_tree(quarantine, generation_uuid, Slot.A)
+
+    assert (outside / "keep").read_text() == "preserve"
+    assert quarantine.is_dir()
+    assert store.load().transaction is not None
