@@ -125,32 +125,78 @@ def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
     return target
 
 
+def _open_directory_beneath(root: Path, directory: Path) -> int:
+    """Open a directory beneath root using pinned descriptors and O_NOFOLLOW."""
+    root = Path(os.path.abspath(root))
+    directory = Path(os.path.abspath(directory))
+    try:
+        relative = directory.relative_to(root)
+    except ValueError as exc:
+        raise StorageOperationError("directory escapes backup root") from exc
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+            raise StorageOperationError("backup root must be a real directory")
+        current_fd = os.open(root, flags)
+        opened_root = os.fstat(current_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            os.close(current_fd)
+            raise StorageOperationError("backup root changed while opening")
+        for part in relative.parts:
+            next_fd = os.open(part, flags, dir_fd=current_fd)
+            opened = os.fstat(next_fd)
+            if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_info.st_dev:
+                os.close(next_fd)
+                raise StorageOperationError("directory component is not on the backup filesystem")
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except StorageOperationError:
+        raise
+    except OSError as exc:
+        try:
+            os.close(current_fd)
+        except (OSError, UnboundLocalError):
+            pass
+        raise StorageOperationError(f"cannot securely open directory beneath backup root: {exc}") from exc
+
+
 def durable_rename(root: Path, source: Path, destination: Path) -> None:
-    """Rename on the same filesystem and fsync both affected parent directories."""
+    """Rename through pinned parent descriptors and fsync both namespace parents."""
     source = path_under_root(root, source, allow_missing=False)
     destination = path_under_root(root, destination)
     if source == destination:
         raise StorageOperationError("source and destination paths are identical")
+    source_fd = destination_fd = -1
     try:
-        src_info = source.lstat()
+        source_fd = _open_directory_beneath(root, source.parent)
+        destination_fd = _open_directory_beneath(root, destination.parent)
+        src_info = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
         if stat.S_ISLNK(src_info.st_mode):
             raise StorageOperationError("rename source cannot be a symlink")
-        if destination.exists() or destination.is_symlink():
+        try:
+            os.stat(destination.name, dir_fd=destination_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
             raise StorageOperationError(f"rename destination already exists: {destination}")
-        dst_parent = destination.parent
-        if not dst_parent.is_dir():
-            raise StorageOperationError(f"rename destination parent is missing: {dst_parent}")
-        parent_info = dst_parent.stat()
+        parent_info = os.fstat(destination_fd)
         if src_info.st_dev != parent_info.st_dev:
             raise StorageOperationError("rename would cross filesystem boundaries")
-        os.rename(source, destination)
-        fsync_directory(source.parent)
+        os.rename(source.name, destination.name, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        os.fsync(source_fd)
         if destination.parent != source.parent:
-            fsync_directory(destination.parent)
+            os.fsync(destination_fd)
     except StorageOperationError:
         raise
     except (OSError, DurabilityError) as exc:
         raise StorageOperationError(f"durable rename failed: {exc}") from exc
+    finally:
+        if destination_fd >= 0:
+            os.close(destination_fd)
+        if source_fd >= 0:
+            os.close(source_fd)
 
 
 def available_bytes(path: Path) -> int:
