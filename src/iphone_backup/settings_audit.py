@@ -387,10 +387,10 @@ class SettingsAudit:
             raise SettingsAuditError("generation_uuid must be a UUID") from exc
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise SettingsAuditError("captured_at must be timezone-aware")
+        self._ensure_state_directory()
         existing = self._record_for_generation(generation_uuid)
         if existing is not None:
             return
-        self._ensure_state_directory()
         self._append_log({
             "schema_version": 1,
             "status": "incomplete",
