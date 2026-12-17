@@ -154,23 +154,19 @@ class PymobiledeviceBackupTool:
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise BackupToolError(f"pymobiledevice3 executable is unavailable: {executable}")
         command = build_backup_command(self.config, destination_parent, full=full)
-        try:
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-            )
-        except OSError as exc:
-            raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
 
-        started = self.monotonic()
-        next_space_check = started
+        process = None
         previous_handlers: dict[int, object] = {}
+        pending_signal: int | None = None
 
         def handle_signal(signum, frame):
+            nonlocal pending_signal
+            # Popen can be interrupted before it returns the child handle. Record
+            # cancellation now, then stop/reap the child immediately after it is
+            # registered rather than leaving an untracked writer behind.
+            if process is None:
+                pending_signal = signum
+                return
             stop_process_group(
                 process,
                 graceful_seconds=self.config.graceful_stop_seconds,
@@ -184,6 +180,32 @@ class PymobiledeviceBackupTool:
                 for signum in (signal.SIGTERM, signal.SIGINT):
                     previous_handlers[signum] = signal.getsignal(signum)
                     signal.signal(signum, handle_signal)
+
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
+
+            if pending_signal is not None:
+                stop_process_group(
+                    process,
+                    graceful_seconds=self.config.graceful_stop_seconds,
+                    terminate_seconds=self.config.terminate_seconds,
+                    kill_reap_seconds=self.config.kill_reap_seconds,
+                )
+                raise BackupInterruptedError(
+                    f"backup interrupted by signal {pending_signal} during process startup"
+                )
+
+            started = self.monotonic()
+            next_space_check = started
             while True:
                 return_code = process.poll()
                 if return_code is not None:
@@ -220,7 +242,7 @@ class PymobiledeviceBackupTool:
                             terminate_seconds=self.config.terminate_seconds,
                             kill_reap_seconds=self.config.kill_reap_seconds,
                         )
-                        raise BackupToolError(f"cannot monitor SSD free space: {exc}") from exc
+                        raise BackupToolError(f"cannot monitor SSD identity/free space: {exc}") from exc
                     if free < self.config.min_free_bytes:
                         stop_process_group(
                             process,
@@ -234,7 +256,7 @@ class PymobiledeviceBackupTool:
                     next_space_check = now + self.config.space_check_interval_seconds
                 self.sleeper(self.config.poll_interval_seconds)
         except BaseException:
-            if process.poll() is None or _group_exists(process.pid):
+            if process is not None and (process.poll() is None or _group_exists(process.pid)):
                 stop_process_group(
                     process,
                     graceful_seconds=self.config.graceful_stop_seconds,
