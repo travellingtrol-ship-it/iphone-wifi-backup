@@ -1,5 +1,6 @@
 import shutil
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import pytest
 
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.device_discovery import DiscoveredDevice
-from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot
+from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState
 from iphone_backup.runner import BackupRunner
 
 
@@ -207,3 +208,70 @@ def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
 
     assert runner.run_once(now) == "notifications-not-configured"
     assert FakeBackupTool.calls == []
+
+
+def test_runner_recovers_markerless_preparing_transaction_after_writer_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner._backup_writer_process_running = lambda: False
+    candidate = config.backup_root / ".staging" / "interrupted" / config.device_udid
+    transaction = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / "interrupted" / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / "interrupted" / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / "interrupted" / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    runner.discovery.device = None
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "device-unavailable"
+    assert not candidate.exists()
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
+
+
+def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner._backup_writer_process_running = lambda: True
+    candidate = config.backup_root / ".staging" / "interrupted" / config.device_udid
+    transaction = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / "interrupted" / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / "interrupted" / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / "interrupted" / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "writer-still-running"
+    assert (candidate / "partial-payload").read_bytes() == b"partial"
+    assert runner.state_store.load().transaction.phase is TransactionPhase.PREPARING
