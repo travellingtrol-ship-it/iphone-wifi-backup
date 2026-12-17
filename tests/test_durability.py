@@ -82,3 +82,26 @@ def test_atomic_write_json_refuses_symlinked_parent_directory(tmp_path: Path) ->
         atomic_write_json(internal / "state" / "state.json", {"phase": "COMMITTED"})
 
     assert list(outside.iterdir()) == []
+
+
+
+@pytest.mark.skipif(not hasattr(os, "uname") or os.uname().sysname != "Linux",
+                    reason="durable_candidate requires Linux syncfs")
+def test_durable_candidate_uses_pinned_root_for_syncfs(tmp_path: Path, monkeypatch) -> None:
+    import iphone_backup.durability as durability
+
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "payload").write_text("payload")
+    seen = []
+
+    def record_sync(fd, *, label):
+        info = os.fstat(fd)
+        seen.append((info.st_dev, info.st_ino, label))
+
+    monkeypatch.setattr(durability, "sync_filesystem_fd", record_sync)
+    evidence = durability.durable_candidate(root, filesystem_type="ext4")
+
+    info = root.stat()
+    assert seen == [(info.st_dev, info.st_ino, str(root))]
+    assert evidence["regular_files"] == 1
