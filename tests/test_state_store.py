@@ -81,3 +81,22 @@ def test_state_store_rejects_symlinked_state_directory(tmp_path: Path) -> None:
     with pytest.raises(StateStoreError, match="safely open state directory|state lock operation"):
         store.load()
     assert list(outside.iterdir()) == []
+
+
+def test_state_store_detects_directory_symlink_swap_after_construction(tmp_path: Path) -> None:
+    internal = tmp_path / "internal"
+    state_directory = internal / "state"
+    state_directory.mkdir(parents=True)
+    outside = tmp_path / "external"
+    outside.mkdir()
+    store = StateStore(state_directory / "state.json")
+
+    parked = internal / "state-real"
+    state_directory.rename(parked)
+    state_directory.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(StateStoreError):
+        store.load()
+
+    assert list(outside.iterdir()) == []
+    assert parked.is_dir()
