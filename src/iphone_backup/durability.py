@@ -53,10 +53,15 @@ def ensure_directory_path_nofollow(path: Path, *, mode: int = 0o700) -> int:
     fd = os.open("/", flags)
     try:
         for component in absolute.parts[1:]:
+            created = False
             try:
                 os.mkdir(component, mode=mode, dir_fd=fd)
+                created = True
             except FileExistsError:
                 pass
+            if created:
+                # Persist the new directory entry in its parent before descending.
+                os.fsync(fd)
             next_fd = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
