@@ -247,7 +247,7 @@ class BackupRestorer:
             raise RestoreError("pymobiledevice3 restore API is unavailable") from exc
 
         async with await create_using_mobdev2(host) as lockdown:
-            if lockdown.udid.casefold() != target_udid.casefold()
+            if lockdown.udid.casefold() != target_udid.casefold():
                 raise RestoreError("Wi-Fi lockdown connection reached an unexpected target device")
             async with Mobilebackup2Service(lockdown) as service:
                 await service.restore(
