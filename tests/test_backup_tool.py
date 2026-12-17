@@ -165,3 +165,38 @@ def test_service_sigterm_runs_bounded_writer_shutdown_and_restores_handlers(
         tool.run(tmp_path, full=False, storage_mount=tmp_path)
     assert stopped == [process.pid]
     assert handlers[signal.SIGTERM] is not None
+
+
+def test_sigterm_during_popen_startup_is_applied_as_soon_as_child_is_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987658, None)
+    handlers = {}
+    stopped = []
+
+    def fake_signal(signum, handler):
+        previous = handlers.get(signum)
+        handlers[signum] = handler
+        return previous
+
+    def fake_popen(*args, **kwargs):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return process
+
+    def fake_stop(proc, **kwargs):
+        stopped.append(proc.pid)
+        proc.returncode = 0
+        return 0
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("iphone_backup.backup_tool.signal.signal", fake_signal)
+    monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", fake_stop)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 200 * 1024**3)
+
+    with pytest.raises(BackupInterruptedError, match="during process startup"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+
+    assert stopped == [process.pid]
+    assert process.returncode == 0
