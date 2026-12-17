@@ -32,12 +32,12 @@ class BonjourDeviceDiscovery:
             raise DeviceDiscoveryError("pymobiledevice3 Python API is unavailable") from exc
 
         async def first_match() -> DiscoveredDevice | None:
-            iterator = get_mobdev2_lockdowns(udid=self.device_udid, only_paired=True)
+            iterator = get_mobdev2_lockdowns(only_paired=True)
             try:
                 async for ip, lockdown in iterator:
                     async with lockdown:
                         actual_udid = lockdown.udid
-                        if actual_udid != self.device_udid:
+                        if actual_udid.casefold() != self.device_udid.casefold():
                             continue
                         return DiscoveredDevice(
                             udid=actual_udid,
