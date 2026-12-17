@@ -105,10 +105,13 @@ def _status(config: BackupConfig) -> int:
     }
     try:
         StorageGuard(config.storage_mountpoint, config.filesystem_uuid).validate()
-        result["storage_mounted"] = True
-        result["free_bytes"] = available_bytes(config.storage_mountpoint)
+        free_bytes = available_bytes(config.storage_mountpoint)
     except (StorageIdentityError, StorageOperationError, OSError):
-        pass
+        result["storage_mounted"] = False
+        result["free_bytes"] = None
+    else:
+        result["storage_mounted"] = True
+        result["free_bytes"] = free_bytes
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
