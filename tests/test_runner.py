@@ -194,9 +194,10 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
-    original_run = FakeBackupTool.run
-
     def failing_run(self, destination_parent, *, full, storage_mount):
+        # Simulate failure before a child process is created.
+        if self.on_stopped:
+            self.on_stopped()
         raise __import__("iphone_backup.backup_tool", fromlist=["BackupToolError"]).BackupToolError(
             "simulated transfer failure"
         )
