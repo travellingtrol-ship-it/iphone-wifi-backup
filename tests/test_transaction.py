@@ -902,6 +902,7 @@ def test_resume_preserves_retirement_phase_after_operator_intervention(tmp_path:
     current = store.load().transaction
     assert current is not None
     manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
     current = store.load().transaction
     assert current is not None
@@ -938,6 +939,7 @@ def test_missing_committed_active_generation_latches_needs_operator(tmp_path: Pa
     current = store.load().transaction
     assert current is not None
     manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
     current = store.load().transaction
     assert current is not None
@@ -962,7 +964,12 @@ def test_rollback_can_reject_marked_candidate_without_promotion_durability(tmp_p
     manager, store, _root, tx = setup_transaction(tmp_path)
     candidate = Path(tx.candidate_path)
     marker = read_marker(candidate)
-    update_marker(candidate, replace(marker, durability=None))
+    update_marker(
+        candidate,
+        replace(marker, durability=None),
+        expected_generation_uuid=marker.generation_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
     store.update(lambda state: replace(
         state,
         transaction=replace(

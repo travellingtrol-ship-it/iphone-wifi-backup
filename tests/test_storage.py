@@ -298,6 +298,7 @@ def test_storage_guard_validates_btrfs_using_mountinfo_source_device(
 
     monkeypatch.setattr(Path, "stat", fake_stat)
     monkeypatch.setattr(storage_module.os.path, "ismount", lambda path: True)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", lambda fd: 36)
 
     def fake_open(path, *args, **kwargs):
         if path == "/proc/self/mountinfo":
