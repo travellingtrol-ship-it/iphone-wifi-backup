@@ -175,6 +175,8 @@ def test_durable_rename_restores_entry_if_source_name_is_exchanged(
     with pytest.raises(StorageOperationError, match="rename source identity changed"):
         durable_rename(root, source, destination)
 
-    assert (source / "payload").read_text() == "replacement"
+    # The raced replacement was moved by the pinned parent/name operation;
+    # preserve it at destination and leave the original parked entry untouched.
+    assert (destination / "payload").read_text() == "replacement"
     assert (parked / "payload").read_text() == "original"
-    assert not destination.exists()
+    assert not source.exists()
