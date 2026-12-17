@@ -808,6 +808,7 @@ def test_ambiguous_writer_start_is_preserved_until_operator_confirms_stop(
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
+    runner.discovery.discover = lambda: None
     txid = str(uuid4())
     candidate = config.backup_root / ".staging" / txid / config.device_udid
     candidate.mkdir(parents=True)
