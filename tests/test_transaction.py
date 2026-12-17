@@ -141,6 +141,10 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     assert not Path(tx.rollback_path).exists()
     assert not Path(tx.quarantine_path).exists()
     assert store.load().transaction is None
+    pending_audit = store.load().pending_settings_audit
+    assert pending_audit is not None
+    assert pending_audit.generation_uuid == tx.candidate_uuid
+    assert pending_audit.active_path == tx.active_path
     scheduler = store.load().scheduler
     assert scheduler.last_success_at is not None
     assert scheduler.last_full_a_at is not None
