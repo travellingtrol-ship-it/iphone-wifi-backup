@@ -698,3 +698,34 @@ def test_recovery_does_not_advance_after_visible_rename_until_parent_barriers_su
     assert persisted.phase is TransactionPhase.SWAP_INTENT
     assert Path(tx.rollback_path).is_dir()
     assert not Path(tx.active_path).exists()
+
+
+def test_abort_preparing_removes_only_its_transaction_private_staging_tree(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    sibling = root / ".staging" / "another-transaction"
+    sibling.mkdir(parents=True)
+    (sibling / "keep").write_text("preserve")
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=state.scheduler,
+        transaction=replace(state.transaction, phase=TransactionPhase.PREPARING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not Path(tx.candidate_path).exists()
+    assert (sibling / "keep").read_text() == "preserve"
+
+
+def test_begin_preparing_rejects_candidate_outside_private_staging_layout(
+    tmp_path: Path,
+) -> None:
+    manager, _store, root, tx = setup_transaction(tmp_path)
+    malicious = replace(tx, candidate_path=str(root / "Backup-A" / "other-device"))
+
+    with pytest.raises(TransactionError, match="transaction-private"):
+        manager._staging_root(malicious)
