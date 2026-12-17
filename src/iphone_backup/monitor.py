@@ -33,31 +33,34 @@ def assess_storage(
     state: PersistentState,
     now: datetime,
     timezone_name: str,
+    *,
+    min_free_bytes: int = 50 * GIB,
+    alert_free_bytes: int = 100 * GIB,
 ) -> StorageAssessment:
     if free_bytes < 0:
         raise ValueError("free_bytes cannot be negative")
-    if free_bytes < 50 * GIB:
+    if free_bytes < min_free_bytes:
         return StorageAssessment(
             free_bytes=free_bytes,
             proceed=False,
             warning=True,
             alert_due=daily_alert_allowed(state.last_storage_alert_at, now, timezone_name),
-            reason="below the 50 GiB safety reserve; postpone backup",
+            reason=f"below the configured {min_free_bytes / GIB:g} GiB safety reserve; postpone backup",
         )
-    if free_bytes < 100 * GIB:
+    if free_bytes < alert_free_bytes:
         return StorageAssessment(
             free_bytes=free_bytes,
             proceed=True,
             warning=True,
             alert_due=daily_alert_allowed(state.last_storage_alert_at, now, timezone_name),
-            reason="between 50 and 100 GiB; backup may proceed with warning",
+            reason=f"between the configured {min_free_bytes / GIB:g} GiB reserve and {alert_free_bytes / GIB:g} GiB alert threshold; backup may proceed with warning",
         )
     return StorageAssessment(
         free_bytes=free_bytes,
         proceed=True,
         warning=False,
         alert_due=False,
-        reason="at least 100 GiB free",
+        reason=f"at least the configured {alert_free_bytes / GIB:g} GiB alert threshold is free",
     )
 
 
