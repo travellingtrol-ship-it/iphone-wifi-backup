@@ -226,7 +226,9 @@ class TransactionManager:
             raise TransactionError(f"cannot persist transaction phase {tx.phase.value}: {exc}") from exc
 
     def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
-        updated = replace(tx, phase=phase, recovery_note=None)
+        updated = replace(
+            tx, phase=phase, recovery_note=None, operator_resume_phase=None
+        )
         self._persist(updated)
         return updated
 
@@ -252,7 +254,15 @@ class TransactionManager:
         self._validate_storage()
 
     def _operator(self, tx: TransactionRecord, reason: str) -> None:
-        updated = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, recovery_note=reason[:1000])
+        resume_phase = tx.operator_resume_phase or tx.phase
+        updated = replace(
+            tx,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            recovery_note=reason[:1000],
+            operator_resume_phase=(
+                resume_phase if resume_phase is not TransactionPhase.NEEDS_OPERATOR else None
+            ),
+        )
         try:
             self._persist(updated)
         except TransactionError as exc:
