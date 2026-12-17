@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+from urllib.parse import urlparse
 
 
 _UUID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
@@ -149,25 +150,47 @@ class BackupConfig:
             raise ConfigurationError("sendmail is required when email delivery is configured")
         if bool(notification_config.ntfy_server) != bool(notification_config.ntfy_topic):
             raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
+        if notification_config.ntfy_server:
+            parsed_ntfy = urlparse(notification_config.ntfy_server)
+            if parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or parsed_ntfy.username or parsed_ntfy.password:
+                raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
+        if notification_config.ntfy_topic and ("/" in notification_config.ntfy_topic or notification_config.ntfy_topic in {".", ".."}):
+            raise ConfigurationError("notifications.ntfy_topic must be a single path component")
         email_configured = bool(notification_config.email_sender and notification_config.email_recipient and notification_config.sendmail)
         iphone_configured = bool(notification_config.ntfy_server and notification_config.ntfy_topic)
         if email_configured != iphone_configured:
             raise ConfigurationError("email and iPhone push channels must be configured together")
 
         def positive_number(table: dict[str, Any], key: str, default: float) -> float:
-            value = float(table.get(key, default))
+            try:
+                raw_value = table.get(key, default)
+                if isinstance(raw_value, bool):
+                    raise ValueError("boolean is not a number")
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ConfigurationError(f"{key} must be a valid number") from exc
             if value <= 0:
                 raise ConfigurationError(f"{key} must be positive")
             return value
 
-        min_free = int(storage.get("min_free_gib", 50)) * 1024**3
-        alert_free = int(storage.get("alert_free_gib", 100)) * 1024**3
+        def positive_integer(table: dict[str, Any], key: str, default: int) -> int:
+            try:
+                raw_value = table.get(key, default)
+                if isinstance(raw_value, bool):
+                    raise ValueError("boolean is not an integer")
+                value = int(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ConfigurationError(f"{key} must be a valid integer") from exc
+            if value <= 0:
+                raise ConfigurationError(f"{key} must be positive")
+            return value
+
+        min_free = positive_integer(storage, "min_free_gib", 50) * 1024**3
+        alert_free = positive_integer(storage, "alert_free_gib", 100) * 1024**3
         if min_free <= 0 or alert_free <= min_free:
             raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
 
-        backup_timeout = int(schedule.get("backup_timeout_seconds", 8 * 60 * 60))
-        if backup_timeout <= 0:
-            raise ConfigurationError("backup_timeout_seconds must be positive")
+        backup_timeout = positive_integer(schedule, "backup_timeout_seconds", 8 * 60 * 60)
 
         return cls(
             device_udid=udid,
