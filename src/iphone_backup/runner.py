@@ -21,7 +21,7 @@ from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
-from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord
+from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
     EmailNotifier,
@@ -172,45 +172,51 @@ class BackupRunner:
 
     def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
         current = self.state_store.load().transaction
-        if current is not None and current.phase is TransactionPhase.PREPARING and writer_stopped:
+        if current is None or current.phase is not TransactionPhase.PREPARING:
+            return
+        if not self._writer_exit_confirmed(current):
+            self.logger.critical("preserving PREPARING staging because writer exit is not proven")
+            return
+        if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
             self.transaction_manager.abort_preparing(writer_stopped=True)
 
-    def _backup_writer_process_running(self) -> bool:
-        """Conservatively detect a surviving pymobiledevice3 writer before aborting PREPARING."""
-        try:
-            entries = list(Path("/proc").iterdir())
-        except OSError:
+    def _writer_exit_confirmed(self, transaction: TransactionRecord) -> bool:
+        if transaction.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
             return True
-        expected_udid = self.config.device_udid.casefold().encode()
-        for entry in entries:
-            if not entry.name.isdigit():
-                continue
-            try:
-                command = (entry / "cmdline").read_bytes().lower()
-            except (OSError, PermissionError):
-                continue
-            if (
-                b"backup2" in command
-                and b"backup" in command
-                and b"--udid" in command
-                and expected_udid in command
-            ):
-                return True
-        return False
+        if transaction.writer_state is WriterState.STARTING or transaction.writer_pgid is None:
+            return False
+        try:
+            os.killpg(transaction.writer_pgid, 0)
+            return False
+        except ProcessLookupError:
+            self.transaction_manager.mark_writer_stopped(transaction.transaction_id)
+            return True
+        except OSError:
+            # Permission errors and other ambiguous outcomes mean the group may
+            # still exist; preserving staging is the only safe decision.
+            return False
 
     def _recover_interrupted_preparing(self) -> str | None:
         transaction = self.state_store.load().transaction
         if transaction is None or transaction.phase is not TransactionPhase.PREPARING:
             return None
-        candidate = Path(transaction.candidate_path)
+        if not self._writer_exit_confirmed(transaction):
+            self.logger.warning(
+                "backup writer process group is active or its exit cannot be proven; preserving PREPARING transaction"
+            )
+            return "writer-still-running"
+        current = self.state_store.load().transaction
+        if current is None:
+            return None
+        candidate = Path(current.candidate_path)
         marker = candidate / ".iphone-backup-generation.json"
         if marker.exists() or marker.is_symlink():
+            if current.writer_state is not WriterState.STOPPED:
+                self.logger.critical("candidate marker exists without persisted writer-stop confirmation")
+                return "writer-state-unknown"
             return None
-        if self._backup_writer_process_running():
-            self.logger.warning("an earlier backup writer is still present; preserving PREPARING transaction")
-            return "writer-still-running"
         result = self.transaction_manager.abort_preparing(writer_stopped=True)
-        self.logger.warning("removed incomplete PREPARING candidate after confirming no backup writer remains")
+        self.logger.warning("removed incomplete PREPARING candidate after persisted writer-stop confirmation")
         return result
 
 
@@ -274,14 +280,17 @@ class BackupRunner:
             return False
 
     def initialize_state(
-        self, *, confirm_device_udid: str, confirm_backup_root: str
+        self, *, confirm_device_udid: str, confirm_backup_root: str,
+        confirm_writer_stopped: bool,
     ) -> str:
         """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
         self.lock.acquire()
         try:
             self.storage_guard.validate()
-            if self._backup_writer_process_running():
-                raise TransactionError("a backup writer is already running; initialization cannot take ownership")
+            if not confirm_writer_stopped:
+                raise TransactionError(
+                    "initialization requires explicit confirmation that all legacy backup writers have stopped"
+                )
             if confirm_device_udid.casefold() != self.config.device_udid.casefold():
                 raise TransactionError("device UDID confirmation does not match configuration")
             if confirm_backup_root != str(self.config.backup_root):
@@ -341,8 +350,11 @@ class BackupRunner:
         self.lock.acquire()
         try:
             self.storage_guard.validate()
-            if action == "rollback" and self._backup_writer_process_running():
-                raise TransactionError("backup writer is still running; rollback cannot begin")
+            current = self.state_store.load().transaction
+            if current is None or current.transaction_id != transaction_id:
+                raise TransactionError("transaction ID does not match persisted state")
+            if not self._writer_exit_confirmed(current):
+                raise TransactionError("backup writer process group is still active or its exit is unknown")
             return self.transaction_manager.resolve_operator_state(transaction_id, action)
         finally:
             self.lock.release()
