@@ -139,7 +139,7 @@ class BackupRestorer:
             marker = read_marker(backup_path)
         except GenerationError as exc:
             raise RestoreError("selected backup has no valid generation marker") from exc
-        if marker.slot is not slot or marker.device_udid != source_udid:
+        if marker.slot is not slot or marker.device_udid.casefold() != source_udid.casefold():
             raise RestoreError("selected generation marker does not match the requested backup")
         if marker.durability is None:
             raise RestoreError("selected backup has no recorded filesystem durability evidence")
@@ -153,9 +153,19 @@ class BackupRestorer:
                 snapshot_parent = Path(private_directory)
                 snapshot_backup = snapshot_parent / source_udid
                 try:
-                    _make_readonly_snapshot(backup_path, snapshot_backup)
+                    current_slot = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+                    current_backup = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+                    if (current_slot.lstat().st_dev, current_slot.lstat().st_ino) != slot_identity:
+                        raise RestoreError("selected backup slot identity changed before snapshot creation")
+                    if (current_backup.lstat().st_dev, current_backup.lstat().st_ino) != backup_identity:
+                        raise RestoreError("selected backup identity changed before snapshot creation")
+                    _make_readonly_snapshot(current_backup, snapshot_backup)
+                    if (current_slot.lstat().st_dev, current_slot.lstat().st_ino) != slot_identity:
+                        raise RestoreError("selected backup slot identity changed during snapshot creation")
+                    if (current_backup.lstat().st_dev, current_backup.lstat().st_ino) != backup_identity:
+                        raise RestoreError("selected backup identity changed during snapshot creation")
                     snapshot_marker = read_marker(snapshot_backup)
-                    if snapshot_marker.generation_uuid != marker.generation_uuid:
+                    if snapshot_marker.generation_uuid != marker.generation_uuid or snapshot_marker.device_udid.casefold() != source_udid.casefold():
                         raise RestoreError("private restore snapshot has a different generation identity")
                     evidence = self.verifier.verify(snapshot_backup, source_udid)
                     if (
