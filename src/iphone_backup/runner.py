@@ -299,7 +299,7 @@ class BackupRunner:
             try:
                 self.settings_audit.capture_failure(
                     generation_uuid=pending.generation_uuid,
-                    slot=pending.slot.value,
+                    slot=marker.slot.value,
                     captured_at=pending.captured_at,
                     error_type=type(exc).__name__,
                 )
