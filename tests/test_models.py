@@ -134,3 +134,22 @@ def test_boolean_revision_is_rejected() -> None:
     data["revision"] = True
     with pytest.raises(ModelError, match="revision must be an integer"):
         PersistentState.from_dict(data)
+
+
+def test_transaction_roundtrip_preserves_writer_process_group_identity() -> None:
+    transaction = make_transaction()
+    transaction = replace(
+        transaction,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=43210,
+    )
+    restored = TransactionRecord.from_dict(transaction.to_dict())
+    assert restored.writer_state is WriterState.RUNNING
+    assert restored.writer_pgid == 43210
+
+
+def test_running_writer_requires_process_group_identity() -> None:
+    transaction = make_transaction()
+    with pytest.raises(ModelError, match="persisted process-group ID"):
+        replace(transaction, writer_state=WriterState.RUNNING)
