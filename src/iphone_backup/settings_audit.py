@@ -213,8 +213,9 @@ class SettingsAudit:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            if created:
-                os.fsync(parent_fd)
+            # The log entry or an earlier append may have been visible even
+            # when a previous parent barrier failed. Repeat the barrier always.
+            os.fsync(parent_fd)
         except SettingsAuditError:
             raise
         except (OSError, ValueError, DurabilityError) as exc:
