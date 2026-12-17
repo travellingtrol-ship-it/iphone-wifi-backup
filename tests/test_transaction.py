@@ -118,6 +118,9 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
         previous_uuid=previous_uuid,
     )
     manager.begin_preparing(tx)
+    manager.mark_writer_starting(tx.transaction_id)
+    manager.mark_writer_running(tx.transaction_id, 12345)
+    manager.mark_writer_stopped(tx.transaction_id)
     candidate_path.parent.mkdir(parents=True)
     make_generation(
         candidate_path,
