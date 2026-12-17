@@ -86,7 +86,7 @@ class SecretToolTokenProvider:
         except (OSError, subprocess.SubprocessError) as exc:
             raise NotificationError("notification token lookup failed") from exc
         token = result.stdout.rstrip("\r\n")
-        if not token or "\\r" in token or "\\n" in token:
+        if not token or "\r" in token or "\n" in token:
             raise NotificationError("notification token is empty or contains invalid line breaks")
         return token
 
