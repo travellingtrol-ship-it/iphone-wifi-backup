@@ -204,8 +204,8 @@ def fsync_tree(root: Path) -> int:
     return file_count
 
 
-def sync_filesystem(path: Path) -> None:
-    """Call Linux syncfs for the filesystem containing *path*."""
+def sync_filesystem_fd(fd: int, *, label: str = "candidate") -> None:
+    """Call Linux syncfs on an already-open, identity-pinned filesystem descriptor."""
     if os.name != "posix":
         raise DurabilityError("syncfs requires a supported POSIX/Linux platform")
     libc = ctypes.CDLL(None, use_errno=True)
@@ -214,13 +214,20 @@ def sync_filesystem(path: Path) -> None:
         raise DurabilityError("libc does not expose syncfs; refusing durability claim")
     syncfs_fn.argtypes = [ctypes.c_int]
     syncfs_fn.restype = ctypes.c_int
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    if syncfs_fn(fd) != 0:
+        error = ctypes.get_errno()
+        raise DurabilityError(f"syncfs failed for {label}: {OSError(error, os.strerror(error))}")
+
+
+def sync_filesystem(path: Path) -> None:
+    """Call Linux syncfs for the filesystem containing *path*."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        if syncfs_fn(fd) != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), str(path))
+        fd = os.open(path, flags)
     except OSError as exc:
-        raise DurabilityError(f"syncfs failed for {path}: {exc}") from exc
+        raise DurabilityError(f"cannot safely open filesystem path {path}: {exc}") from exc
+    try:
+        sync_filesystem_fd(fd, label=str(path))
     finally:
         os.close(fd)
 
@@ -231,11 +238,26 @@ def durable_candidate(root: Path, *, filesystem_type: str) -> dict[str, int | st
     filesystem_type must come from the validated mount identity, not caller guesswork.
     """
     root = Path(root)
-    count = fsync_tree(root)
-    sync_filesystem(root)
-    return {
-        "method": "fsync-files-and-directories+syncfs",
-        "filesystem_type": filesystem_type,
-        "regular_files": count,
-        "completed_unix_ns": __import__("time").time_ns(),
-    }
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        before = root.lstat()
+        root_fd = os.open(root, flags)
+    except OSError as exc:
+        raise DurabilityError(f"cannot pin candidate filesystem root: {root}: {exc}") from exc
+    try:
+        opened = os.fstat(root_fd)
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise DurabilityError("candidate root changed while pinning filesystem descriptor")
+        count = fsync_tree(root)
+        sync_filesystem_fd(root_fd, label=str(root))
+        final = _lstat(root)
+        if (final.st_dev, final.st_ino) != (opened.st_dev, opened.st_ino):
+            raise DurabilityError("candidate root identity changed during filesystem durability barrier")
+        return {
+            "method": "fsync-files-and-directories+syncfs",
+            "filesystem_type": filesystem_type,
+            "regular_files": count,
+            "completed_unix_ns": __import__("time").time_ns(),
+        }
+    finally:
+        os.close(root_fd)
