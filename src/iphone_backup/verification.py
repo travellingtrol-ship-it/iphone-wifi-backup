@@ -149,6 +149,7 @@ class EncryptedBackupVerifier:
                 if parsed_manifest.is_encrypted:
                     decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
                 connection = sqlite3.connect(":memory:")
+                connection.row_factory = sqlite3.Row
                 try:
                     if not hasattr(connection, "deserialize"):
                         raise VerificationError(
