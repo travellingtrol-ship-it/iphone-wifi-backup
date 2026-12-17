@@ -52,6 +52,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     initialize.add_argument("--confirm-device-udid", required=True)
     initialize.add_argument("--confirm-backup-root", required=True)
+    initialize.add_argument(
+        "--confirm-writer-stopped",
+        action="store_true",
+        help="confirm that all legacy backup writers have stopped before cutover",
+    )
     return parser
 
 
@@ -201,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             result = BackupRunner(config).initialize_state(
                 confirm_device_udid=args.confirm_device_udid,
                 confirm_backup_root=args.confirm_backup_root,
+                confirm_writer_stopped=args.confirm_writer_stopped,
             )
         except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
             print(f"Initialization failed: {exc}")
