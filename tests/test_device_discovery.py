@@ -37,7 +37,7 @@ def install_fake_api(monkeypatch, async_generator_factory):
 def test_discovery_returns_only_requested_paired_udid(monkeypatch) -> None:
     matching = FakeLockdown("device-1")
 
-    async def browse(*, only_paired):
+    async def browse(*, only_paired, timeout):
         assert only_paired is True
         yield "192.0.2.20", FakeLockdown("other-device")
         yield "192.0.2.21", matching
@@ -52,7 +52,7 @@ def test_discovery_returns_only_requested_paired_udid(monkeypatch) -> None:
 
 
 def test_discovery_returns_none_when_device_is_absent(monkeypatch) -> None:
-    async def browse(*, only_paired):
+    async def browse(*, only_paired, timeout):
         if False:
             yield None
 
@@ -61,7 +61,7 @@ def test_discovery_returns_none_when_device_is_absent(monkeypatch) -> None:
 
 
 def test_discovery_wraps_api_failures_without_leaking_details(monkeypatch) -> None:
-    async def browse(*, only_paired):
+    async def browse(*, only_paired, timeout):
         raise RuntimeError("private connection detail")
         yield None
 
@@ -83,7 +83,7 @@ def test_discovery_rejects_call_inside_existing_event_loop() -> None:
 def test_discovery_matches_udid_case_insensitively(monkeypatch) -> None:
     matching = FakeLockdown("abcdef0123456789ABCDEF0123456789")
 
-    async def browse(*, only_paired):
+    async def browse(*, only_paired, timeout):
         assert only_paired is True
         yield "192.0.2.22", matching
 
@@ -91,3 +91,17 @@ def test_discovery_matches_udid_case_insensitively(monkeypatch) -> None:
     found = BonjourDeviceDiscovery("ABCDEF0123456789abcdef0123456789").discover()
     assert found is not None
     assert found.udid == matching.udid
+
+
+def test_discovery_passes_configured_timeout_to_bonjour_browser(monkeypatch) -> None:
+    seen = {}
+
+    async def browse(*, only_paired, timeout):
+        seen["only_paired"] = only_paired
+        seen["timeout"] = timeout
+        if False:
+            yield None
+
+    install_fake_api(monkeypatch, browse)
+    assert BonjourDeviceDiscovery("device-1", timeout_seconds=12.5).discover() is None
+    assert seen == {"only_paired": True, "timeout": 12.5}
