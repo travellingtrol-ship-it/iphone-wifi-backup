@@ -6,6 +6,8 @@ import os
 import stat
 from pathlib import Path
 
+from .durability import open_directory_nofollow
+
 
 class LockError(RuntimeError):
     """The runner lock could not be acquired or validated."""
@@ -26,11 +28,19 @@ class ExclusiveRunLock:
         if self._fd is not None:
             raise LockError("lock object is already acquired")
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        parent_fd = -1
+        fd = -1
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(self.path, flags, 0o600)
+            parent_fd = open_directory_nofollow(self.path.parent)
+            fd = os.open(self.path.name, flags, 0o600, dir_fd=parent_fd)
         except OSError as exc:
-            raise LockError(f"cannot open runner lock: {exc}") from exc
+            if fd >= 0:
+                os.close(fd)
+            raise LockError(f"cannot safely open runner lock: {exc}") from exc
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
