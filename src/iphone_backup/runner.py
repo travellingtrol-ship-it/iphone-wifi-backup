@@ -178,6 +178,15 @@ class BackupRunner:
             self.logger.critical("preserving PREPARING staging because writer exit is not proven")
             return
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
+            if marker.exists() or marker.is_symlink():
+                # Marker publication may have succeeded even if registration or
+                # its final state write failed. Preserve the candidate so restart
+                # can revalidate and complete registration idempotently.
+                self.logger.critical(
+                    "preserving marked PREPARING candidate for restartable registration recovery"
+                )
+                return
             self.transaction_manager.abort_preparing(writer_stopped=True)
 
     def _writer_exit_confirmed(self, transaction: TransactionRecord) -> bool:
