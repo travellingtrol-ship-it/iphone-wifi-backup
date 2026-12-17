@@ -19,7 +19,7 @@ from .backup_tool import (
 from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationMarker, write_marker
-from .locking import ExclusiveRunLock, LockBusyError
+from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import PersistentState, Slot, TransactionPhase, TransactionRecord
 from .monitor import assess_storage
 from .notifications import (
@@ -176,6 +176,9 @@ class BackupRunner:
             self.lock.acquire()
         except LockBusyError:
             return "busy"
+        except LockError as exc:
+            self.logger.error("cannot acquire runner lock: %s", exc)
+            return "error"
 
         transaction_started = False
         writer_stopped = True
