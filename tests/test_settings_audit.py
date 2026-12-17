@@ -90,3 +90,35 @@ def test_capture_is_idempotent_for_same_generation_after_interrupted_snapshot(
     audit.capture({path: "a" * 64}, generation_uuid=generation, captured_at=now)
     records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
     assert len(records) == 1
+
+
+def test_interrupted_snapshot_write_is_reconciled_before_next_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first, interrupted, next_generation = str(uuid4()), str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+
+    real_atomic_write = audit_module.atomic_write_json
+
+    def fail_snapshot(path: Path, value: dict, *, mode: int = 0o600) -> None:
+        if Path(path) == audit.snapshot_path:
+            raise OSError("simulated snapshot disk error")
+        real_atomic_write(path, value, mode=mode)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", fail_snapshot)
+    with pytest.raises(SettingsAuditError, match="persist settings snapshot"):
+        audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", real_atomic_write)
+    changes = audit.capture({pref: "c" * 64}, generation_uuid=next_generation, captured_at=now)
+
+    assert len(changes) == 1
+    assert changes[0]["previous_sha256"] == "b" * 64
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert records[-1]["generation_uuid"] == next_generation
+    assert records[-1]["changes"][0]["previous_sha256"] == "b" * 64
