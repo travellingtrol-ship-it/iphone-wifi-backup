@@ -157,3 +157,26 @@ def test_running_writer_requires_process_group_identity() -> None:
     assert transaction is not None
     with pytest.raises(ModelError, match="persisted process-group ID"):
         replace(transaction, writer_state=WriterState.RUNNING)
+
+
+def test_transaction_round_trips_writer_boot_identity_and_accepts_legacy_missing_field() -> None:
+    transaction = TransactionRecord(
+        transaction_id="11111111-2222-4333-8444-555555555555",
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path="/mnt/backup/.staging/tx/device",
+        active_path="/mnt/backup/Backup-A/device",
+        rollback_path="/mnt/backup/.rollback/tx/device",
+        rejected_path="/mnt/backup/.rejected/tx/device",
+        quarantine_path="/mnt/backup/.quarantine/tx/device",
+        candidate_uuid="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        device_udid="device",
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+        writer_boot_id="99999999-8888-4777-8666-555555555555",
+    )
+    serialized = transaction.to_dict()
+    assert TransactionRecord.from_dict(serialized).writer_boot_id == transaction.writer_boot_id
+    serialized.pop("writer_boot_id")
+    assert TransactionRecord.from_dict(serialized).writer_boot_id is None

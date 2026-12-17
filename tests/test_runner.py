@@ -835,3 +835,40 @@ def test_ambiguous_writer_start_is_preserved_until_operator_confirms_stop(
     assert runner.resolve_transaction(txid, "confirm-writer-stopped") == "writer-stopped-confirmed"
     assert runner.run_once(datetime(2026, 12, 17, 8, 1, tzinfo=timezone.utc)) == "device-unavailable"
     assert runner.state_store.load().transaction is None
+
+
+def test_recovery_treats_confirmed_boot_change_as_writer_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    transaction_id = str(uuid4())
+    transaction = TransactionRecord(
+        transaction_id=transaction_id,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(config.backup_root / ".staging" / transaction_id / config.device_udid),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+        writer_boot_id="11111111-2222-4333-8444-555555555555",
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    monkeypatch.setattr("iphone_backup.runner.current_boot_id", lambda: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    monkeypatch.setattr(
+        "iphone_backup.runner.os.killpg",
+        lambda *args: pytest.fail("must not probe a reused process-group ID after reboot"),
+    )
+
+    assert runner._writer_exit_confirmed(transaction) is True
+    persisted = runner.state_store.load().transaction
+    assert persisted is not None
+    assert persisted.writer_state is WriterState.STOPPED
+    assert persisted.writer_boot_id is None

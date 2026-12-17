@@ -37,7 +37,7 @@ from .storage import (
     StorageGuard, StorageIdentityError, StorageOperationError, available_bytes,
     durable_rename, ensure_directory, resolve_device_backup_path,
 )
-from .transaction import NeedsOperatorError, TransactionError, TransactionManager
+from .transaction import NeedsOperatorError, TransactionError, TransactionManager, current_boot_id
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
 
@@ -208,6 +208,16 @@ class BackupRunner:
             return True
         if transaction.writer_state is WriterState.STARTING or transaction.writer_pgid is None:
             return False
+        observed_boot_id = current_boot_id()
+        if (
+            transaction.writer_boot_id is not None
+            and observed_boot_id is not None
+            and observed_boot_id != transaction.writer_boot_id
+        ):
+            # A process group ID is not meaningful across host reboots; the
+            # old writer cannot survive a confirmed boot transition.
+            self.transaction_manager.mark_writer_stopped(transaction.transaction_id)
+            return True
         try:
             os.killpg(transaction.writer_pgid, 0)
             return False

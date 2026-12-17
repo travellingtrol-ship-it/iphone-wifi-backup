@@ -47,6 +47,15 @@ class NeedsOperatorError(TransactionError):
     """Observed filesystem identities do not permit an unambiguous recovery."""
 
 
+def current_boot_id() -> str | None:
+    """Return Linux's current boot UUID, or None when it cannot be established."""
+    try:
+        from uuid import UUID
+        return str(UUID(Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()))
+    except (OSError, ValueError):
+        return None
+
+
 _VERIFIED_LEVELS = {
     VerificationLevel.ENCRYPTED_MANIFEST,
     VerificationLevel.PAYLOAD_AUDIT,
@@ -323,7 +332,9 @@ class TransactionManager:
             raise TransactionError("writer start requires its persisted PREPARING transaction")
         if tx.writer_state is not WriterState.NOT_STARTED:
             raise TransactionError("writer lifecycle is not in NOT_STARTED state")
-        self._persist(replace(tx, writer_state=WriterState.STARTING, writer_pgid=None))
+        self._persist(replace(
+            tx, writer_state=WriterState.STARTING, writer_pgid=None, writer_boot_id=None
+        ))
 
     def confirm_writer_stopped(self, transaction_id: str) -> None:
         """Accept explicit operator attestation for a crash during unrecorded startup."""
@@ -348,7 +359,7 @@ class TransactionManager:
                 recovery_note=None,
                 operator_resume_phase=None,
             )
-        self._persist(replace(tx, writer_state=WriterState.STOPPED))
+        self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
 
     def mark_writer_running(self, transaction_id: str, process_group_id: int) -> None:
         tx = self._tx()
@@ -356,9 +367,12 @@ class TransactionManager:
             raise TransactionError("writer start confirmation requires its PREPARING transaction")
         if tx.writer_state is not WriterState.STARTING:
             raise TransactionError("writer process group arrived outside STARTING state")
-        self._persist(
-            replace(tx, writer_state=WriterState.RUNNING, writer_pgid=process_group_id)
-        )
+        self._persist(replace(
+            tx,
+            writer_state=WriterState.RUNNING,
+            writer_pgid=process_group_id,
+            writer_boot_id=current_boot_id(),
+        ))
 
     def mark_writer_stopped(self, transaction_id: str) -> None:
         tx = self._tx()
@@ -370,7 +384,7 @@ class TransactionManager:
             if tx.writer_state is WriterState.STOPPED:
                 return
             raise TransactionError("writer stop confirmation arrived outside an active writer lifecycle")
-        self._persist(replace(tx, writer_state=WriterState.STOPPED))
+        self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
 
     def abort_preparing(self, *, writer_stopped: bool) -> str:
         """Remove only this transaction's incomplete staging tree after writer exit is proven."""

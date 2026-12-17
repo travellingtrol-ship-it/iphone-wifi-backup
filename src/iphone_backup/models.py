@@ -200,6 +200,7 @@ class TransactionRecord:
     operator_resume_phase: TransactionPhase | None = None
     writer_state: WriterState = WriterState.NOT_STARTED
     writer_pgid: int | None = None
+    writer_boot_id: str | None = None
     durability: DurabilityEvidence | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
@@ -234,6 +235,7 @@ class TransactionRecord:
             raise ModelError("writer_pgid must be a positive integer or null")
         if self.writer_state is WriterState.RUNNING and self.writer_pgid is None:
             raise ModelError("a running writer must have a persisted process-group ID")
+        _uuid(self.writer_boot_id, "writer_boot_id", optional=True)
         if self.writer_state in (WriterState.NOT_STARTED, WriterState.STARTING) and self.writer_pgid is not None:
             raise ModelError("a writer process-group ID is valid only after process startup")
         paths = (self.candidate_path, self.active_path, self.rollback_path,
@@ -263,6 +265,7 @@ class TransactionRecord:
             "operator_resume_phase": self.operator_resume_phase.value if self.operator_resume_phase else None,
             "writer_state": self.writer_state.value,
             "writer_pgid": self.writer_pgid,
+            "writer_boot_id": self.writer_boot_id,
             "durability": self.durability.to_dict() if self.durability else None,
             "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
             "verification": self.verification.to_dict(),
@@ -273,7 +276,7 @@ class TransactionRecord:
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
                      "device_udid", "full_backup", "previous_uuid", "recovery_note",
-                     "operator_resume_phase", "writer_state", "writer_pgid",
+                     "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
                      "durability", "created_at", "verification"}, "transaction")
         try:
             return cls(
@@ -296,6 +299,7 @@ class TransactionRecord:
                 ),
                 writer_state=WriterState(data.get("writer_state", WriterState.NOT_STARTED.value)),
                 writer_pgid=data.get("writer_pgid"),
+                writer_boot_id=data.get("writer_boot_id"),
                 durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
                 created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
                 verification=VerificationEvidence.from_dict(data.get("verification", {})),
