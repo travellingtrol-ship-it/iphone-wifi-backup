@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import BackupConfig
+from .durability import open_directory_nofollow
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
 from .locking import ExclusiveRunLock, LockBusyError
@@ -162,10 +163,12 @@ class BackupRestorer:
             raise RestoreError("selected backup has no recorded filesystem durability evidence")
         if marker.durability.filesystem_type != filesystem_type:
             raise RestoreError("selected backup durability evidence is for a different filesystem type")
+        state_directory_fd = -1
         try:
             self.config.state_directory.mkdir(parents=True, exist_ok=True)
+            state_directory_fd = open_directory_nofollow(self.config.state_directory)
             with tempfile.TemporaryDirectory(
-                prefix="iphone-restore-", dir=self.config.state_directory
+                prefix="iphone-restore-", dir=f"/proc/self/fd/{state_directory_fd}"
             ) as private_directory:
                 snapshot_parent = Path(private_directory)
                 snapshot_backup = snapshot_parent / source_udid
@@ -230,6 +233,9 @@ class BackupRestorer:
             raise
         except OSError as exc:
             raise RestoreError("private restore snapshot could not be created on the internal disk") from exc
+        finally:
+            if state_directory_fd >= 0:
+                os.close(state_directory_fd)
 
     async def _restore_async(
         self,
