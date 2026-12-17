@@ -167,54 +167,53 @@ class SettingsAudit:
                 return []
             except OSError as exc:
                 raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
-            raise SettingsAuditError("settings audit log is not a safe regular file")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            fd = os.open(self.log_path.name, flags, dir_fd=parent_fd)
-            with os.fdopen(fd, "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise SettingsAuditError("settings audit log changed while opening")
-                raw = stream.read(32 * 1024 * 1024 + 1)
-        except SettingsAuditError:
-            raise
-        except OSError as exc:
-            raise SettingsAuditError(f"cannot read settings audit log: {exc}") from exc
-        if len(raw) > 32 * 1024 * 1024:
-            raise SettingsAuditError("settings audit log exceeds its size limit")
-        if raw and not raw.endswith(b"\n"):
-            # A process may have stopped during the final append. Discard only
-            # that incomplete trailing record; complete, fsynced lines remain.
-            last_complete = raw.rfind(b"\n") + 1
-            write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
+                raise SettingsAuditError("settings audit log is not a safe regular file")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
-                write_fd = os.open(self.log_path.name, write_flags, dir_fd=parent_fd)
-                try:
-                    current = os.fstat(write_fd)
-                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                        raise SettingsAuditError("settings audit log changed before tail repair")
-                    os.ftruncate(write_fd, last_complete)
-                    os.fsync(write_fd)
-                finally:
-                    os.close(write_fd)
+                fd = os.open(self.log_path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError("settings audit log changed while opening")
+                    raw = stream.read(32 * 1024 * 1024 + 1)
             except SettingsAuditError:
                 raise
             except OSError as exc:
-                raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
-            raw = raw[:last_complete]
-        records: list[dict] = []
-        try:
-            for line in raw.splitlines():
-                if not line:
-                    continue
-                record = json.loads(line.decode("utf-8"))
-                if not isinstance(record, dict):
-                    raise ValueError("record is not an object")
-                records.append(record)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            raise SettingsAuditError(f"settings audit log contains a malformed complete record: {exc}") from exc
-        return records
+                raise SettingsAuditError(f"cannot read settings audit log: {exc}") from exc
+            if len(raw) > 32 * 1024 * 1024:
+                raise SettingsAuditError("settings audit log exceeds its size limit")
+            if raw and not raw.endswith(b"\n"):
+                # Discard only an incomplete trailing record after an interrupted append.
+                last_complete = raw.rfind(b"\n") + 1
+                write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                try:
+                    write_fd = os.open(self.log_path.name, write_flags, dir_fd=parent_fd)
+                    try:
+                        current = os.fstat(write_fd)
+                        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                            raise SettingsAuditError("settings audit log changed before tail repair")
+                        os.ftruncate(write_fd, last_complete)
+                        os.fsync(write_fd)
+                    finally:
+                        os.close(write_fd)
+                except SettingsAuditError:
+                    raise
+                except OSError as exc:
+                    raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
+                raw = raw[:last_complete]
+            records: list[dict] = []
+            try:
+                for line in raw.splitlines():
+                    if not line:
+                        continue
+                    record = json.loads(line.decode("utf-8"))
+                    if not isinstance(record, dict):
+                        raise ValueError("record is not an object")
+                    records.append(record)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                raise SettingsAuditError(f"settings audit log contains a malformed complete record: {exc}") from exc
+            return records
         finally:
             os.close(parent_fd)
 
