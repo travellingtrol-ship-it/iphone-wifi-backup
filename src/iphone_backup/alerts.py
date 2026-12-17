@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .durability import atomic_write_json
+from .durability import atomic_write_json, open_directory_nofollow
 from .models import PersistentState
 from .monitor import GIB, assess_full_backup_age, assess_storage
 from .notifications import Notification, NotificationDispatcher
@@ -35,28 +35,35 @@ class AlertService:
     def _channel_deliveries(self) -> dict[str, datetime]:
         path = self.state_store.path.with_name("alert-delivery.json")
         try:
-            info = path.lstat()
-        except FileNotFoundError:
-            return {}
-        except OSError as exc:
-            raise RuntimeError("alert delivery state cannot be inspected safely") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise RuntimeError("alert delivery state must be a single-link regular file")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("alert delivery state directory cannot be opened safely") from exc
         try:
-            fd = os.open(path, flags)
-            with os.fdopen(fd, "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise RuntimeError("alert delivery state changed while opening")
-                raw_bytes = stream.read(65537)
-            if len(raw_bytes) > 65536:
-                raise RuntimeError("alert delivery state exceeds its size limit")
-            raw = json.loads(raw_bytes.decode("utf-8"))
-        except RuntimeError:
-            raise
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("alert delivery state cannot be read safely") from exc
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {}
+            except OSError as exc:
+                raise RuntimeError("alert delivery state cannot be inspected safely") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("alert delivery state must be a single-link regular file")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise RuntimeError("alert delivery state changed while opening")
+                    raw_bytes = stream.read(65537)
+                if len(raw_bytes) > 65536:
+                    raise RuntimeError("alert delivery state exceeds its size limit")
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except RuntimeError:
+                raise
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("alert delivery state cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
         if not isinstance(raw, dict) or raw.get("schema_version") != 1:
             raise RuntimeError("alert delivery state has an unsupported schema")
         deliveries: dict[str, datetime] = {}
