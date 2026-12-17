@@ -130,6 +130,44 @@ class BackupRunner:
         if current is not None and current.phase is TransactionPhase.PREPARING and writer_stopped:
             self.transaction_manager.abort_preparing(writer_stopped=True)
 
+    def _backup_writer_process_running(self) -> bool:
+        """Conservatively detect a surviving pymobiledevice3 writer before aborting PREPARING."""
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError:
+            return True
+        expected_udid = self.config.device_udid.encode()
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                command = (entry / "cmdline").read_bytes()
+            except (OSError, PermissionError):
+                continue
+            if (
+                b"backup2" in command
+                and b"backup" in command
+                and b"--udid" in command
+                and expected_udid in command
+            ):
+                return True
+        return False
+
+    def _recover_interrupted_preparing(self) -> str | None:
+        transaction = self.state_store.load().transaction
+        if transaction is None or transaction.phase is not TransactionPhase.PREPARING:
+            return None
+        candidate = Path(transaction.candidate_path)
+        marker = candidate / ".iphone-backup-generation.json"
+        if marker.exists() or marker.is_symlink():
+            return None
+        if self._backup_writer_process_running():
+            self.logger.warning("an earlier backup writer is still present; preserving PREPARING transaction")
+            return "writer-still-running"
+        result = self.transaction_manager.abort_preparing(writer_stopped=True)
+        self.logger.warning("removed incomplete PREPARING candidate after confirming no backup writer remains")
+        return result
+
     def run_once(self, now: datetime | None = None) -> str:
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
@@ -144,6 +182,9 @@ class BackupRunner:
         try:
             self.storage_guard.validate()
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            interrupted = self._recover_interrupted_preparing()
+            if interrupted == "writer-still-running":
+                return "writer-still-running"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
