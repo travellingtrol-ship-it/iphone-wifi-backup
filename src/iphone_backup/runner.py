@@ -255,6 +255,15 @@ class BackupRunner:
             )
             return False
 
+    def resolve_transaction(self, transaction_id: str, action: str) -> str:
+        """Run an explicitly confirmed operator resolution under the normal lock."""
+        self.lock.acquire()
+        try:
+            self.storage_guard.validate()
+            return self.transaction_manager.resolve_operator_state(transaction_id, action)
+        finally:
+            self.lock.release()
+
     def run_once(self, now: datetime | None = None) -> str:
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None:
@@ -371,7 +380,9 @@ class BackupRunner:
                 kill_reap_seconds=self.config.kill_reap_seconds,
                 min_free_bytes=self.config.min_free_bytes,
             )
-            backup_tool = PymobiledeviceBackupTool(\n                tool_config, free_space_probe=self._validated_free_space\n            )
+            backup_tool = PymobiledeviceBackupTool(
+                tool_config, free_space_probe=self._validated_free_space
+            )
             writer_stopped = False
             try:
                 backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
