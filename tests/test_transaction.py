@@ -521,7 +521,7 @@ def test_operator_state_persistence_failure_is_reported_and_preserves_operator_e
         manager._operator(tx, "candidate identity is ambiguous")
 
 
-def test_recovery_marks_unmarked_preparing_candidate_for_operator(tmp_path: Path) -> None:
+def test_recovery_aborts_unmarked_candidate_when_writer_never_started(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
     store = StateStore(tmp_path / "internal" / "state.json")
@@ -547,10 +547,9 @@ def test_recovery_marks_unmarked_preparing_candidate_for_operator(tmp_path: Path
     manager.begin_preparing(tx)
     candidate.mkdir(parents=True)
     (candidate / "partial").write_bytes(b"unfinished")
-    with pytest.raises(NeedsOperatorError):
-        manager.recover()
-    assert (candidate / "partial").exists()
-    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert manager.recover() == "aborted"
+    assert not candidate.exists()
+    assert store.load().transaction is None
 
 
 def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data(
