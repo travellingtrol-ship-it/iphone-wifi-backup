@@ -28,9 +28,9 @@ The package is split by responsibility:
 - `device_discovery.py` — paired-UDID Bonjour discovery.
 - `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks.
 - `working_copy.py` — independent incremental staging with symlink/hardlink/special-file rejection and byte verification.
-- `verification.py` — encrypted-manifest decryption and device-identity checks through `pyiosbackup`.
+- `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
 - `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
-- `transaction.py` — journalled PREPARING, candidate registration, promotion, rollback, retirement and recovery.
+- `transaction.py` — journalled PREPARING, candidate registration, promotion, rollback, retirement, recovery and phase-aware operator resolution.
 - `scheduler.py`, `monitor.py`, `alerts.py`, `notifications.py` — cadence, thresholds, daily alert throttles, email and authenticated ntfy push.
 - `settings_inventory.py`, `settings_audit.py` — hashes of selected settings artifacts; preference values are not stored.
 - `restore.py` — explicit-confirmation restore through the pymobiledevice3 Python API, retrieving the encryption password from Secret Service rather than process arguments.
@@ -59,6 +59,34 @@ Replace the placeholders with the actual iPhone UDID, external SSD filesystem UU
 The encryption password is retrieved from GNOME Secret Service using the configured service name and device UDID. Email and iPhone push settings are configured together. For push, the iPhone must have the ntfy app subscribed to the configured private topic, and its token is stored separately in Secret Service.
 
 The service has no arbitrary whole-run start deadline; the backup writer itself has a configured timeout and bounded shutdown. The systemd user service calls a stable shim at `~/.local/bin/iphone-backup`, independent of the chosen virtual-environment location. During the eventual installation, the setup step must create that shim pointing to the selected environment's `bin/iphone-backup` executable. Changing the environment later requires updating the shim.
+
+## First-run cutover and operator recovery
+
+When an existing A/B backup root is present but the new host journal is absent, the unattended runner refuses to initialize an empty journal over that data. This prevents a lost journal from being mistaken for a fresh installation.
+
+After independent review and explicit installation approval, initialize the replacement by confirming both the configured device and the canonical backup-root path:
+
+```bash
+iphone-backup --config ~/.config/iphone-backup/config.toml initialize \\
+  --confirm-device-udid "<configured-iphone-udid>" \\
+  --confirm-backup-root "<canonical-backup-root>"
+```
+
+Initialization validates the SSD identity, checks the A/B directory layout, decrypts and verifies any existing A/B generations, adds generation/durability markers, and creates the internal journal with a full A backup pending immediately. It does not replace or delete backup payload data. If initialization is interrupted, rerunning it revalidates the existing generations and completes the journal bootstrap.
+
+For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:
+
+- `--action rollback` is available only before commit and independently verifies the previous generation before restoring it.
+- `--action resume` is available only after commit; committed data is never rolled back.
+
+```bash
+iphone-backup --config ~/.config/iphone-backup/config.toml resolve \\
+  --transaction-id "<transaction-id>" \\
+  --confirm-transaction-id "<transaction-id>" \\
+  --action rollback
+```
+
+A committed transaction must use `--action resume` after the underlying verification problem is corrected.
 
 ## Commands
 
