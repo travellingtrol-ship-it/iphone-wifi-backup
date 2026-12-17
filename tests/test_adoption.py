@@ -120,3 +120,17 @@ def test_adoption_refreshes_durability_evidence_for_current_filesystem(tmp_path:
     assert adopted.generation_uuid == stale.generation_uuid
     assert adopted.durability is not None
     assert adopted.durability.filesystem_type == "ext4"
+
+
+def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.adoption as adoption_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    monkeypatch.setattr(adoption_module.os.path, "ismount", lambda candidate: Path(candidate) == path)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    with pytest.raises(AdoptionError, match="mountpoint or resides on another filesystem"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
