@@ -558,7 +558,7 @@ def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data
     (outside / "keep").write_text("preserve")
     (quarantine / "escape").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(NeedsOperatorError, match="unsafe entry"):
+    with pytest.raises(NeedsOperatorError, match="symlink in protected tree"):
         manager._delete_generation_tree(quarantine, generation_uuid, Slot.A)
 
     assert (outside / "keep").read_text() == "preserve"
