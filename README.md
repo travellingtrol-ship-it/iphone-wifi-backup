@@ -17,7 +17,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
 - Warn once daily when more than ten days have elapsed since the last successful full backup.
-- Keep a dated, hash-only log of identifiable preference/configuration artifact changes.
+- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit and retried before any later backup; retries are immutable and use the original logged inventory.
 - No iCloud dependency.
 
 ## Implementation components
@@ -58,7 +58,7 @@ Replace the placeholders with the actual iPhone UDID, external SSD filesystem UU
 
 The encryption password is retrieved from GNOME Secret Service using the configured service name and device UDID. Email and iPhone push settings are configured together. For push, the iPhone must have the ntfy app subscribed to the configured private topic, and its token is stored separately in Secret Service.
 
-The systemd user service calls a stable shim at `~/.local/bin/iphone-backup`, independent of the chosen virtual-environment location. During the eventual installation, the setup step must create that shim pointing to the selected environment's `bin/iphone-backup` executable. Changing the environment later requires updating the shim.
+The service has no arbitrary whole-run start deadline; the backup writer itself has a configured timeout and bounded shutdown. The systemd user service calls a stable shim at `~/.local/bin/iphone-backup`, independent of the chosen virtual-environment location. During the eventual installation, the setup step must create that shim pointing to the selected environment's `bin/iphone-backup` executable. Changing the environment later requires updating the shim.
 
 ## Commands
 
