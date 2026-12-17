@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .config import BackupConfig, ConfigurationError
+from .durability import open_directory_nofollow
 from .generation import GenerationError, read_marker
 from .models import Slot
 from .runner import BackupRunner
@@ -41,14 +43,40 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+
+class PinnedRotatingFileHandler(RotatingFileHandler):
+    """Rotating log whose parent directory is held open without following symlinks."""
+
+    def __init__(self, state_directory: Path, **kwargs):
+        self._state_directory_fd = open_directory_nofollow(state_directory)
+        try:
+            super().__init__(
+                f"/proc/self/fd/{self._state_directory_fd}/runner.log",
+                **kwargs,
+            )
+        except BaseException:
+            os.close(self._state_directory_fd)
+            self._state_directory_fd = -1
+            raise
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            fd = getattr(self, "_state_directory_fd", -1)
+            if fd >= 0:
+                self._state_directory_fd = -1
+                os.close(fd)
+
+
 def _configure_logging(config: BackupConfig) -> logging.Logger:
     config.state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     logger = logging.getLogger("iphone_backup")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    file_handler = RotatingFileHandler(
-        config.state_directory / "runner.log",
+    file_handler = PinnedRotatingFileHandler(
+        config.state_directory,
         maxBytes=5 * 1024 * 1024,
         backupCount=5,
         encoding="utf-8",
