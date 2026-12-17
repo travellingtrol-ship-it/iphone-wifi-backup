@@ -153,3 +153,19 @@ def test_config_requires_absolute_secret_tool_path(tmp_path: Path) -> None:
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="secret_tool must be an absolute path"):
         BackupConfig.load(path)
+
+
+@pytest.mark.parametrize("port", ["bad-port", "0", "65536"])
+def test_config_rejects_invalid_ntfy_ports(tmp_path: Path, port: str) -> None:
+    text = config_text(tmp_path) + f'''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://ntfy.example.test:{port}"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="server is malformed"):
+        BackupConfig.load(path)
