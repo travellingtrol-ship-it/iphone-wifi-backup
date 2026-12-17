@@ -432,11 +432,14 @@ def test_runner_transfer_space_probe_revalidates_ssd_identity(
             calls.append("identity")
             return "ext4"
 
+        def validate_path_on_mount(self, path):
+            calls.append(("mount", Path(path)))
+
     runner.storage_guard = CountingGuard(config.storage_mountpoint, config.filesystem_uuid)
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: calls.append("space") or 123)
 
     assert runner._validated_free_space(config.storage_mountpoint) == 123
-    assert calls == ["identity", "space"]
+    assert calls == ["identity", ("mount", config.backup_root), "space"]
 
 
 def test_transfer_failure_removes_only_partial_staging_and_preserves_active_generation(

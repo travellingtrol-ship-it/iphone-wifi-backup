@@ -109,6 +109,9 @@ class BackupRunner:
     def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
         """Revalidate SSD identity and send a throttled warning if transfer space is low."""
         self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.config.backup_root)
         free = available_bytes(path)
         if free < self.config.alert_free_bytes:
             try:
