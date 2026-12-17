@@ -108,6 +108,17 @@ class BackupConfig:
         executable = Path(str(required(tools, "pymobiledevice3", "tools"))).expanduser()
         secret_tool = str(tools.get("secret_tool", "/usr/bin/secret-tool"))
         keyring_service = str(tools.get("keyring_service", "iphone-backup"))
+
+        try:
+            # Canonicalize existing symlink components before path containment checks.
+            # StateStore and the runner lock additionally reopen every component
+            # with O_NOFOLLOW so a later symlink swap cannot redirect state writes.
+            mountpoint = mountpoint.resolve(strict=False)
+            backup_root = backup_root.resolve(strict=False)
+            state_dir = state_dir.resolve(strict=False)
+            lock_path = lock_path.resolve(strict=False)
+        except OSError as exc:
+            raise ConfigurationError(f"cannot resolve configured paths safely: {exc}") from exc
         if not Path(secret_tool).is_absolute():
             raise ConfigurationError("tools.secret_tool must be an absolute path")
         if not keyring_service.strip():
