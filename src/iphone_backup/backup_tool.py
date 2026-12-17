@@ -143,39 +143,55 @@ class PymobiledeviceBackupTool:
         free_space_probe: Callable[[Path], int] = available_bytes,
         monotonic: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
+        on_started: Callable[[int], None] | None = None,
+        on_stopped: Callable[[], None] | None = None,
     ):
         self.config = config
         self.free_space_probe = free_space_probe
         self.monotonic = monotonic
         self.sleeper = sleeper
+        self.on_started = on_started
+        self.on_stopped = on_stopped
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
-        executable = self.config.executable
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            raise BackupToolError(f"pymobiledevice3 executable is unavailable: {executable}")
-        command = build_backup_command(self.config, destination_parent, full=full)
-
         process = None
         previous_handlers: dict[int, object] = {}
         pending_signal: int | None = None
+        stopped_notified = False
 
-        def handle_signal(signum, frame):
-            nonlocal pending_signal
-            # Popen can be interrupted before it returns the child handle. Record
-            # cancellation now, then stop/reap the child immediately after it is
-            # registered rather than leaving an untracked writer behind.
-            if process is None:
-                pending_signal = signum
+        def notify_stopped() -> None:
+            nonlocal stopped_notified
+            if stopped_notified:
                 return
-            stop_process_group(
-                process,
-                graceful_seconds=self.config.graceful_stop_seconds,
-                terminate_seconds=self.config.terminate_seconds,
-                kill_reap_seconds=self.config.kill_reap_seconds,
-            )
-            raise BackupInterruptedError(f"backup interrupted by signal {signum}")
+            if self.on_stopped is not None:
+                self.on_stopped()
+            stopped_notified = True
+
+        def stop_and_notify() -> None:
+            if process is not None and (process.poll() is None or _group_exists(process.pid)):
+                stop_process_group(
+                    process,
+                    graceful_seconds=self.config.graceful_stop_seconds,
+                    terminate_seconds=self.config.terminate_seconds,
+                    kill_reap_seconds=self.config.kill_reap_seconds,
+                )
+            notify_stopped()
 
         try:
+            executable = self.config.executable
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                notify_stopped()
+                raise BackupToolError(f"pymobiledevice3 executable is unavailable: {executable}")
+            command = build_backup_command(self.config, destination_parent, full=full)
+
+            def handle_signal(signum, frame):
+                nonlocal pending_signal
+                if process is None:
+                    pending_signal = signum
+                    return
+                stop_and_notify()
+                raise BackupInterruptedError(f"backup interrupted by signal {signum}")
+
             if threading.current_thread() is threading.main_thread():
                 for signum in (signal.SIGTERM, signal.SIGINT):
                     previous_handlers[signum] = signal.getsignal(signum)
@@ -191,15 +207,18 @@ class PymobiledeviceBackupTool:
                     close_fds=True,
                 )
             except OSError as exc:
+                notify_stopped()
                 raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
 
+            try:
+                if self.on_started is not None:
+                    self.on_started(process.pid)
+            except Exception as exc:
+                stop_and_notify()
+                raise BackupToolError("cannot persist backup writer process-group identity") from exc
+
             if pending_signal is not None:
-                stop_process_group(
-                    process,
-                    graceful_seconds=self.config.graceful_stop_seconds,
-                    terminate_seconds=self.config.terminate_seconds,
-                    kill_reap_seconds=self.config.kill_reap_seconds,
-                )
+                stop_and_notify()
                 raise BackupInterruptedError(
                     f"backup interrupted by signal {pending_signal} during process startup"
                 )
@@ -216,18 +235,14 @@ class PymobiledeviceBackupTool:
                             terminate_seconds=self.config.terminate_seconds,
                             kill_reap_seconds=self.config.kill_reap_seconds,
                         )
+                    notify_stopped()
                     if return_code != 0:
                         raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
                     return return_code
 
                 now = self.monotonic()
                 if now - started >= self.config.timeout_seconds:
-                    stop_process_group(
-                        process,
-                        graceful_seconds=self.config.graceful_stop_seconds,
-                        terminate_seconds=self.config.terminate_seconds,
-                        kill_reap_seconds=self.config.kill_reap_seconds,
-                    )
+                    stop_and_notify()
                     raise BackupTimeoutError(
                         f"backup exceeded {self.config.timeout_seconds} seconds"
                     )
@@ -236,33 +251,19 @@ class PymobiledeviceBackupTool:
                     try:
                         free = self.free_space_probe(storage_mount)
                     except Exception as exc:
-                        stop_process_group(
-                            process,
-                            graceful_seconds=self.config.graceful_stop_seconds,
-                            terminate_seconds=self.config.terminate_seconds,
-                            kill_reap_seconds=self.config.kill_reap_seconds,
-                        )
+                        stop_and_notify()
                         raise BackupToolError(f"cannot monitor SSD identity/free space: {exc}") from exc
                     if free < self.config.min_free_bytes:
-                        stop_process_group(
-                            process,
-                            graceful_seconds=self.config.graceful_stop_seconds,
-                            terminate_seconds=self.config.terminate_seconds,
-                            kill_reap_seconds=self.config.kill_reap_seconds,
-                        )
+                        stop_and_notify()
                         raise LowSpaceError(
                             f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
                 self.sleeper(self.config.poll_interval_seconds)
         except BaseException:
-            if process is not None and (process.poll() is None or _group_exists(process.pid)):
-                stop_process_group(
-                    process,
-                    graceful_seconds=self.config.graceful_stop_seconds,
-                    terminate_seconds=self.config.terminate_seconds,
-                    kill_reap_seconds=self.config.kill_reap_seconds,
-                )
+            # Even on exceptional paths, persist STOPPED only after the process
+            # leader is reaped and the complete session process group is gone.
+            stop_and_notify()
             raise
         finally:
             for signum, previous_handler in previous_handlers.items():
