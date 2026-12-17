@@ -11,7 +11,7 @@ import pytest
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.generation import GenerationMarker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
-from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
+from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
 from iphone_backup.runner import BackupRunner
 
 
@@ -421,3 +421,67 @@ def test_runner_transfer_space_probe_revalidates_ssd_identity(
 
     assert runner._validated_free_space(config.storage_mountpoint) == 123
     assert calls == ["identity", "space"]
+
+
+def test_transfer_failure_removes_only_partial_staging_and_preserves_active_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.backup_tool import BackupToolError
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    (active / "Manifest.plist").write_bytes(b"manifest")
+    (active / "Manifest.db").write_bytes(b"database")
+    (active / "Info.plist").write_bytes(b"info")
+    (active / "Status.plist").write_bytes(b"status")
+    (active / "preserve.bin").write_bytes(b"verified previous payload")
+    previous_uuid = str(uuid4())
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now,
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now,
+            ),
+        ),
+    )
+
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        partial = Path(destination_parent) / self.config.device_udid
+        partial.mkdir(parents=True)
+        (partial / "partial-payload").write_bytes(b"interrupted transfer")
+        raise BackupToolError("simulated transfer failure")
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    result = runner.run_once(now)
+
+    assert result == "failed"
+    assert read_marker(active).generation_uuid == previous_uuid
+    assert (active / "preserve.bin").read_bytes() == b"verified previous payload"
+    assert not (config.backup_root / ".staging").exists()
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
