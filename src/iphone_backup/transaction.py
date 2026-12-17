@@ -658,12 +658,12 @@ class TransactionManager:
                         last_success_at=scheduler_time,
                         last_slot=tx.slot,
                         last_full_a_at=(
-                            max(now, scheduler.last_full_a_at)
+                            max(value for value in (now, scheduler.last_full_a_at) if value is not None)
                             if tx.full_backup and tx.slot is Slot.A
                             else scheduler.last_full_a_at
                         ),
                         last_full_b_at=(
-                            max(now, scheduler.last_full_b_at)
+                            max(value for value in (now, scheduler.last_full_b_at) if value is not None)
                             if tx.full_backup and tx.slot is Slot.B
                             else scheduler.last_full_b_at
                         ),
