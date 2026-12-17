@@ -311,6 +311,34 @@ class TransactionManager:
         except StateStoreError as exc:
             raise TransactionError(f"cannot persist PREPARING intent: {exc}") from exc
 
+    def mark_writer_starting(self, transaction_id: str) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer start requires its persisted PREPARING transaction")
+        if tx.writer_state is not WriterState.NOT_STARTED:
+            raise TransactionError("writer lifecycle is not in NOT_STARTED state")
+        self._persist(replace(tx, writer_state=WriterState.STARTING, writer_pgid=None))
+
+    def mark_writer_running(self, transaction_id: str, process_group_id: int) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer start confirmation requires its PREPARING transaction")
+        if tx.writer_state is not WriterState.STARTING:
+            raise TransactionError("writer process group arrived outside STARTING state")
+        self._persist(
+            replace(tx, writer_state=WriterState.RUNNING, writer_pgid=process_group_id)
+        )
+
+    def mark_writer_stopped(self, transaction_id: str) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer stop confirmation requires its PREPARING transaction")
+        if tx.writer_state not in (WriterState.STARTING, WriterState.RUNNING):
+            if tx.writer_state is WriterState.STOPPED:
+                return
+            raise TransactionError("writer stop confirmation arrived outside an active writer lifecycle")
+        self._persist(replace(tx, writer_state=WriterState.STOPPED))
+
     def abort_preparing(self, *, writer_stopped: bool) -> str:
         """Remove only this transaction's incomplete staging tree after writer exit is proven."""
         if not writer_stopped:
@@ -319,6 +347,8 @@ class TransactionManager:
         tx = self._tx()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("only a PREPARING transaction can be aborted this way")
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise TransactionError("staging cleanup requires a persisted STOPPED writer state")
         staging_root = self._staging_root(tx)
         # Remove only this transaction's private staging directory. Never infer
         # the cleanup target from an arbitrary candidate parent supplied in state.
@@ -347,6 +377,8 @@ class TransactionManager:
         current = self.state_store.load().transaction
         if current is None or current.transaction_id != tx.transaction_id or current.phase is not TransactionPhase.PREPARING:
             raise TransactionError("candidate registration requires its persisted PREPARING transaction")
+        if current.writer_state is not WriterState.STOPPED:
+            raise TransactionError("candidate registration requires a persisted STOPPED writer state")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
