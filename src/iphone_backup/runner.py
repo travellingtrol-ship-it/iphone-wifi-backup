@@ -106,10 +106,18 @@ class BackupRunner:
             verification_runner=self.verifier.verify,
         )
 
-    def _validated_free_space(self, path: Path) -> int:
-        """Revalidate the configured external SSD identity at every transfer poll."""
+    def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
+        """Revalidate SSD identity and send a throttled warning if transfer space is low."""
         self.storage_guard.validate()
-        return available_bytes(path)
+        free = available_bytes(path)
+        if free < self.config.alert_free_bytes:
+            try:
+                self.alerts.storage_alert(free, now or datetime.now(timezone.utc))
+            except Exception:
+                # A notification failure must not mask the reserve check that
+                # will stop the writer before it consumes the protected space.
+                self.logger.exception("could not send low-space warning during backup transfer")
+        return free
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
@@ -590,7 +598,7 @@ class BackupRunner:
             )
             backup_tool = PymobiledeviceBackupTool(
                 tool_config,
-                free_space_probe=self._validated_free_space,
+                free_space_probe=lambda path: self._validated_free_space(path, now),
                 on_started=lambda pgid: self.transaction_manager.mark_writer_running(
                     transaction_id, pgid
                 ),
