@@ -592,14 +592,22 @@ class TransactionManager:
         }:
             return self._continue_rollback(tx)
         if tx.phase is TransactionPhase.PREPARING:
-            if tx.writer_state in (WriterState.STARTING, WriterState.RUNNING):
-                self._operator(tx, "PREPARING transaction cannot establish that its backup writer has stopped")
-            if self._exists(tx.candidate_path):
+            marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
+            try:
+                marker_path.lstat()
+                marker_exists = True
+            except FileNotFoundError:
+                marker_exists = False
+            except OSError as exc:
+                self._operator(tx, f"candidate marker presence is ambiguous: {exc}")
+            if marker_exists:
                 if tx.writer_state is not WriterState.STOPPED:
                     self._operator(tx, "candidate marker exists without persisted writer-stop confirmation")
                 self._assert_candidate(tx, tx.candidate_path, require_durability=False)
                 self.register_candidate(tx)
                 return self.promote()
+            if tx.writer_state in (WriterState.STARTING, WriterState.RUNNING):
+                self._operator(tx, "PREPARING transaction cannot establish that its backup writer has stopped")
             self.abort_preparing(writer_stopped=True)
             return "aborted"
         if tx.phase is TransactionPhase.DONE:
