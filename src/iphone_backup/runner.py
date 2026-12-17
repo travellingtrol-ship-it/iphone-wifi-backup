@@ -91,6 +91,8 @@ class BackupRunner:
             self.state_store,
             self.dispatcher,
             timezone_name=config.timezone_name,
+            min_free_bytes=config.min_free_bytes,
+            alert_free_bytes=config.alert_free_bytes,
         )
         self.transaction_manager = TransactionManager(
             config.backup_root,
@@ -153,7 +155,7 @@ class BackupRunner:
 
             state = self.state_store.load()
             free = available_bytes(self.config.storage_mountpoint)
-            storage = assess_storage(free, state, now, self.config.timezone_name)
+            storage = assess_storage(free, state, now, self.config.timezone_name, min_free_bytes=self.config.min_free_bytes, alert_free_bytes=self.config.alert_free_bytes)
             alert_results = self.alerts.daily_alert(free, now)
             for channel_result in alert_results:
                 if not channel_result.success:
