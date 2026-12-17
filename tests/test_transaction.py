@@ -649,3 +649,28 @@ def test_retirement_preflights_bind_mounts_before_deleting_any_file(
 
     assert early_file.read_text() == "must remain untouched"
     assert (nested / "outside-data").read_text() == "preserve"
+
+
+def test_commit_survives_backward_wall_clock_adjustment(tmp_path: Path) -> None:
+    manager, store, _root, _tx = setup_transaction(tmp_path)
+    future = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    observed = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(
+            state.scheduler,
+            last_success_at=future,
+            last_full_b_at=future,
+        ),
+        transaction=state.transaction,
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    manager.clock = lambda: observed
+
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at == future
+    assert scheduler.last_full_b_at == future
+    assert scheduler.last_full_a_at == observed
