@@ -127,5 +127,5 @@ def test_ensure_directory_rejects_symlink_component(tmp_path: Path) -> None:
 
 
 def test_mountinfo_path_decoder_preserves_unicode_and_decodes_octal_escapes() -> None:
-    decoded = storage_module._decode_mountinfo_path("/media/Backup-é\\040Drive\\134folder")
-    assert decoded == "/media/Backup-é Drive\\folder"
+    decoded = storage_module._decode_mountinfo_path(r"/media/Backup-é\\040Drive\\134folder")
+    assert decoded == r"/media/Backup-é Drive\\folder"
