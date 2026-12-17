@@ -92,3 +92,40 @@ def test_dispatcher_reports_unconfigured_channels() -> None:
         Notification("Test", "Message")
     )
     assert all(not item.delivered for item in results)
+
+
+
+def test_ntfy_redirect_handler_refuses_cross_origin_redirects() -> None:
+    from iphone_backup.notifications import _NoRedirect
+
+    handler = _NoRedirect()
+    redirected = handler.redirect_request(
+        None, None, 307, "Temporary Redirect", {}, "https://attacker.example.test/collect"
+    )
+    assert redirected is None
+
+
+def test_ntfy_uses_redirect_blocking_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    class Response:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    class Opener:
+        def open(self, request, timeout):
+            captured["url"] = request.full_url
+            return Response()
+
+    def build_opener(handler):
+        captured["handler"] = handler
+        return Opener()
+
+    monkeypatch.setattr("iphone_backup.notifications.urllib.request.build_opener", build_opener)
+    notifier = NtfyNotifier("https://ntfy.example.test", "topic", lambda: "secret")
+    notifier.send(Notification("Test", "Body"))
+    assert captured["url"] == "https://ntfy.example.test/topic"
+    assert captured["handler"].redirect_request(None, None, 302, "Found", {}, "https://evil.test") is None
