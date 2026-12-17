@@ -164,8 +164,9 @@ class BackupConfig:
                 ntfy_port = parsed_ntfy.port
             except ValueError as exc:
                 raise ConfigurationError("notifications.ntfy_server is malformed") from exc
+            if ntfy_port is not None and not 1 <= ntfy_port <= 65535:
+                raise ConfigurationError("notifications.ntfy_server has an invalid port")
             if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or not ntfy_hostname
-                    or (ntfy_port is not None and not 1 <= ntfy_port <= 65535)
                     or parsed_ntfy.username or parsed_ntfy.password
                     or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
                 raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
