@@ -309,6 +309,9 @@ def safe_remove_tree(root: Path, path: Path) -> None:
     try:
         root_fd = _open_directory_beneath(root, root)
         root_dev = os.fstat(root_fd).st_dev
+        root_mount_id = mount_id_for_fd(root_fd)
+        if mount_id_for_fd(parent_fd) != root_mount_id:
+            raise StorageOperationError("staging parent crosses a mount boundary")
         try:
             path_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -323,6 +326,12 @@ def safe_remove_tree(root: Path, path: Path) -> None:
             opened_root = os.fstat(tree_fd)
             if (opened_root.st_dev, opened_root.st_ino) != (path_info.st_dev, path_info.st_ino):
                 raise StorageOperationError("staging tree changed while opening")
+            if mount_id_for_fd(tree_fd) != root_mount_id:
+                raise StorageOperationError("staging tree root is a nested mountpoint")
+            try:
+                preflight_tree_mounts(tree_fd, root_mount_id, path)
+            except DurabilityError as exc:
+                raise StorageOperationError(f"staging tree failed mount preflight: {exc}") from exc
 
             def remove_contents(directory_fd: int, display_path: Path) -> None:
                 with os.scandir(directory_fd) as iterator:
@@ -338,12 +347,23 @@ def safe_remove_tree(root: Path, path: Path) -> None:
                             opened = os.fstat(child_fd)
                             if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                                 raise StorageOperationError(f"staging directory changed: {child_path}")
+                            if mount_id_for_fd(child_fd) != root_mount_id:
+                                raise StorageOperationError(f"nested mountpoint in staging tree: {child_path}")
                             remove_contents(child_fd, child_path)
                             os.fsync(child_fd)
                         finally:
                             os.close(child_fd)
                         os.rmdir(name, dir_fd=directory_fd)
                     elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(file_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise StorageOperationError(f"staging file changed: {child_path}")
+                            if mount_id_for_fd(file_fd) != root_mount_id:
+                                raise StorageOperationError(f"nested mountpoint in staging tree: {child_path}")
+                        finally:
+                            os.close(file_fd)
                         os.unlink(name, dir_fd=directory_fd)
                     else:
                         raise StorageOperationError(f"unsupported entry in staging tree: {child_path}")
@@ -360,7 +380,7 @@ def safe_remove_tree(root: Path, path: Path) -> None:
         os.fsync(parent_fd)
     except StorageOperationError:
         raise
-    except OSError as exc:
+    except (OSError, DurabilityError) as exc:
         raise StorageOperationError(f"cannot safely remove staging tree: {exc}") from exc
     finally:
         if root_fd >= 0:
