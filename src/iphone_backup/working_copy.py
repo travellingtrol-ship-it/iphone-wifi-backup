@@ -50,7 +50,7 @@ class WorkingCopyBuilder:
         free = self.free_space_probe(self.storage_mount)
         if free < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
-                f"working-copy operation stopped below 50 GiB reserve ({free} bytes free)"
+                f"working-copy operation stopped below configured minimum reserve ({free} bytes free)"
             )
 
     def _measure_source(self, source: Path) -> tuple[int, int]:
@@ -110,7 +110,7 @@ class WorkingCopyBuilder:
         free = self.free_space_probe(self.storage_mount)
         if free - estimated < self.min_free_bytes:
             raise WorkingCopyLowSpaceError(
-                f"insufficient reserve for independent copy: need {estimated} bytes plus 50 GiB"
+                f"insufficient reserve for independent copy: need {estimated} bytes plus {self.min_free_bytes / 1024**3:g} GiB"
             )
 
         try:
