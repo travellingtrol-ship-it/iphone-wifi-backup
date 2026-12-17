@@ -16,7 +16,10 @@ from .runner import BackupRunner
 from .transaction import NeedsOperatorError, TransactionError
 from .restore import BackupRestorer, RestoreError
 from .state_store import StateStore
-from .storage import StorageIdentityError, StorageGuard, StorageOperationError, available_bytes
+from .storage import (
+    StorageIdentityError, StorageGuard, StorageOperationError, available_bytes,
+    resolve_device_backup_path,
+)
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 
 
@@ -141,7 +144,11 @@ def _verify(config: BackupConfig, slot: Slot) -> int:
     guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
     guard.validate()
     guard.validate_path_on_mount(config.backup_root)
-    backup_path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+    backup_path = resolve_device_backup_path(
+        config.backup_root,
+        config.backup_root / f"Backup-{slot.value}",
+        config.device_udid,
+    )
     verifier = EncryptedBackupVerifier(VerificationConfig(
         device_udid=config.device_udid,
         keyring_service=config.keyring_service,
@@ -151,7 +158,7 @@ def _verify(config: BackupConfig, slot: Slot) -> int:
     marker_data = None
     try:
         marker = read_marker(backup_path)
-        if marker.slot is not slot or marker.device_udid != config.device_udid:
+        if marker.slot is not slot or marker.device_udid.casefold() != config.device_udid.casefold():
             raise VerificationError("generation marker does not match the requested slot/device")
         marker_data = {
             "generation_uuid": marker.generation_uuid,

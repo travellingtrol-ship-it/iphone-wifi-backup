@@ -33,7 +33,10 @@ from .scheduler import plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
 from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
-from .storage import StorageGuard, StorageIdentityError, StorageOperationError, available_bytes, durable_rename, ensure_directory
+from .storage import (
+    StorageGuard, StorageIdentityError, StorageOperationError, available_bytes,
+    durable_rename, ensure_directory, resolve_device_backup_path,
+)
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
@@ -391,17 +394,11 @@ class BackupRunner:
                 import stat
                 if stat.S_ISLNK(slot_info.st_mode) or not stat.S_ISDIR(slot_info.st_mode):
                     raise TransactionError(f"{slot_root.name} must be a real directory")
-                children = list(slot_root.iterdir())
-                if not children:
+                device_path = resolve_device_backup_path(
+                    self.config.backup_root, slot_root, self.config.device_udid
+                )
+                if not device_path.exists():
                     continue
-                if len(children) != 1 or children[0].name != self.config.device_udid:
-                    raise TransactionError(
-                        f"{slot_root.name} must contain only the configured device directory"
-                    )
-                device_path = children[0]
-                device_info = device_path.lstat()
-                if stat.S_ISLNK(device_info.st_mode) or not stat.S_ISDIR(device_info.st_mode):
-                    raise TransactionError(f"{slot_root.name} device path must be a real directory")
                 self.adopter.adopt(
                     device_path,
                     slot=slot,
@@ -511,7 +508,10 @@ class BackupRunner:
 
             slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
             ensure_directory(self.config.backup_root, slot_root)
-            active_path = slot_root / device_udid
+            active_path = resolve_device_backup_path(
+                self.config.backup_root, slot_root, device.udid
+            )
+            device_directory_name = active_path.name
             previous_uuid = None
             if self._path_exists(active_path):
                 previous_marker = self.adopter.adopt(
@@ -525,10 +525,10 @@ class BackupRunner:
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
             candidate_parent = self.config.backup_root / ".staging" / transaction_id
-            candidate_path = candidate_parent / device.udid
-            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_udid
-            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_udid
-            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_udid
+            candidate_path = candidate_parent / device_directory_name
+            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
+            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
+            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
 
             tx = TransactionRecord(
                 transaction_id=transaction_id,
@@ -553,7 +553,7 @@ class BackupRunner:
 
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
-                device_udid=device.udid,
+                device_udid=device_directory_name,
                 mobdev2_host=device.host,
                 timeout_seconds=self.config.backup_timeout_seconds,
                 space_check_interval_seconds=self.config.space_check_interval_seconds,

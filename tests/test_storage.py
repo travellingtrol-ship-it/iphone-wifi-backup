@@ -400,3 +400,30 @@ def test_storage_guard_rejects_backup_root_on_nested_same_device_mount(tmp_path:
     monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
     with pytest.raises(storage_module.StorageIdentityError, match="mount boundary"):
         guard.validate_path_on_mount(backup_root)
+
+
+def test_resolve_device_backup_path_preserves_legacy_udid_directory_spelling(tmp_path: Path) -> None:
+    backup_root = tmp_path / "ssd"
+    slot_root = backup_root / "Backup-A"
+    legacy_name = "abcdef0123456789"
+    legacy_path = slot_root / legacy_name
+    legacy_path.mkdir(parents=True)
+
+    resolved = storage_module.resolve_device_backup_path(
+        backup_root, slot_root, legacy_name.upper()
+    )
+
+    assert resolved == legacy_path
+    assert resolved.name == legacy_name
+
+
+def test_resolve_device_backup_path_rejects_multiple_or_unrelated_children(tmp_path: Path) -> None:
+    backup_root = tmp_path / "ssd"
+    slot_root = backup_root / "Backup-A"
+    (slot_root / "abcdef0123456789").mkdir(parents=True)
+    (slot_root / "unexpected").mkdir()
+
+    with pytest.raises(StorageOperationError, match="exactly one directory"):
+        storage_module.resolve_device_backup_path(
+            backup_root, slot_root, "ABCDEF0123456789"
+        )

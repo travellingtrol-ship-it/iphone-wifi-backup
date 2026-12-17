@@ -15,7 +15,7 @@ from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import Slot
-from .storage import StorageGuard, StorageOperationError, path_under_root
+from .storage import StorageGuard, StorageOperationError, path_under_root, resolve_device_backup_path
 from .verification import EncryptedBackupVerifier, VerificationError
 
 
@@ -138,7 +138,9 @@ class BackupRestorer:
 
         source_udid = self.config.device_udid
         slot_root = self.config.backup_root / f"Backup-{slot.value}"
-        backup_path = slot_root / source_udid
+        backup_path = resolve_device_backup_path(
+            self.config.backup_root, slot_root, source_udid
+        )
         try:
             backup_root_info = self.config.backup_root.lstat()
             if stat.S_ISLNK(backup_root_info.st_mode) or not stat.S_ISDIR(backup_root_info.st_mode):

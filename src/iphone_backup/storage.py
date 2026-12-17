@@ -166,6 +166,36 @@ def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Pa
     return path
 
 
+def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: str) -> Path:
+    """Resolve one safe case-insensitive device directory, preserving its on-disk spelling."""
+    backup_root = Path(os.path.abspath(backup_root))
+    slot_root = path_under_root(backup_root, Path(slot_root))
+    try:
+        info = slot_root.lstat()
+    except FileNotFoundError:
+        return slot_root / device_udid
+    except OSError as exc:
+        raise StorageOperationError(f"cannot inspect backup slot directory: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise StorageOperationError("backup slot must be a real directory")
+    try:
+        children = list(slot_root.iterdir())
+    except OSError as exc:
+        raise StorageOperationError(f"cannot list backup slot directory: {exc}") from exc
+    if not children:
+        return slot_root / device_udid
+    matches = [child for child in children if child.name.casefold() == device_udid.casefold()]
+    if len(children) != 1 or len(matches) != 1:
+        raise StorageOperationError(
+            "backup slot must contain exactly one directory matching the configured iPhone UDID"
+        )
+    child = matches[0]
+    child_info = child.lstat()
+    if stat.S_ISLNK(child_info.st_mode) or not stat.S_ISDIR(child_info.st_mode):
+        raise StorageOperationError("iPhone backup directory must be a real directory")
+    return child
+
+
 def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
     """Create directories relative to pinned descriptors and fsync each parent."""
     root = Path(os.path.abspath(root))

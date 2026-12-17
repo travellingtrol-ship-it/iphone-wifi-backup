@@ -518,7 +518,8 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     payloads = {}
     for slot in (Slot.A, Slot.B):
-        path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+        directory_name = config.device_udid.lower() if slot is Slot.A else config.device_udid
+        path = config.backup_root / f"Backup-{slot.value}" / directory_name
         path.mkdir(parents=True)
         for name, data in (
             ("Manifest.plist", b"manifest"),
