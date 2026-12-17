@@ -365,6 +365,7 @@ class BackupRunner:
             )
             if not self._complete_pending_settings_audit():
                 return "backup-complete:settings-audit-pending"
+            return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
 
         except ShutdownIncompleteError as exc:
             self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
