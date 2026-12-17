@@ -143,8 +143,8 @@ def test_working_copy_rejects_source_directory_mutation_during_copy(tmp_path: Pa
     destination.parent.mkdir(parents=True)
 
     class MutatingBuilder(WorkingCopyBuilder):
-        def _copy_directory(self, source_fd, destination_fd, root_device):
-            result = super()._copy_directory(source_fd, destination_fd, root_device)
+        def _copy_directory(self, source_fd, destination_fd, root_device, root_mount_id):
+            result = super()._copy_directory(source_fd, destination_fd, root_device, root_mount_id)
             (source / "late-added-zero-byte-file").write_bytes(b"")
             return result
 
@@ -194,3 +194,26 @@ def test_working_copy_space_check_accounts_for_pending_write_block(tmp_path: Pat
 
     with pytest.raises(WorkingCopyLowSpaceError, match="required"):
         builder._check_space(required_bytes=8)
+
+
+def test_working_copy_rejects_same_device_nested_bind_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    nested = source / "nested-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/nested-mount") else 1
+
+    monkeypatch.setattr(working_copy_module, "mount_id_for_fd", mount_id)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="nested mountpoint"):
+        builder.estimate_bytes(source)
