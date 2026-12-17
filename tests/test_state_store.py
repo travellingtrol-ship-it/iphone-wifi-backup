@@ -8,6 +8,7 @@ from iphone_backup.state_store import (
     StateConflictError,
     StateCorruptError,
     StateStore,
+    StateStoreError,
 )
 
 
@@ -68,3 +69,15 @@ def test_malformed_json_is_rejected_without_overwriting(tmp_path: Path) -> None:
     with pytest.raises(StateCorruptError, match="not valid JSON"):
         StateStore(path).update(lambda state: state)
     assert path.read_text() == "{broken"
+
+
+def test_state_store_rejects_symlinked_state_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "external"
+    outside.mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(outside, target_is_directory=True)
+    store = StateStore(internal / "state" / "state.json")
+    with pytest.raises(StateStoreError, match="safely open state directory|state lock operation"):
+        store.load()
+    assert list(outside.iterdir()) == []
