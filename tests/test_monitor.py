@@ -44,3 +44,30 @@ def test_full_backup_alert_after_ten_days() -> None:
     result = assess_full_backup_age(state, now(), "Europe/Brussels")
     assert result.overdue
     assert result.alert_due
+
+
+def test_storage_thresholds_are_configurable() -> None:
+    result = assess_storage(
+        60 * GIB,
+        PersistentState(),
+        now(),
+        "Europe/Brussels",
+        min_free_bytes=40 * GIB,
+        alert_free_bytes=80 * GIB,
+    )
+    assert result.proceed
+    assert result.warning
+    assert result.alert_due
+
+
+def test_custom_minimum_reserve_postpones_backup() -> None:
+    result = assess_storage(
+        60 * GIB,
+        PersistentState(),
+        now(),
+        "Europe/Brussels",
+        min_free_bytes=70 * GIB,
+        alert_free_bytes=100 * GIB,
+    )
+    assert not result.proceed
+    assert result.alert_due
