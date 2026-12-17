@@ -50,7 +50,14 @@ def test_ntfy_notifier_uses_https_bearer_auth_and_priority(
         captured["timeout"] = timeout
         return Response()
 
-    monkeypatch.setattr("iphone_backup.notifications.urllib.request.urlopen", fake_urlopen)
+    class Opener:
+        def open(self, request, timeout):
+            return fake_urlopen(request, timeout)
+
+    monkeypatch.setattr(
+        "iphone_backup.notifications.urllib.request.build_opener",
+        lambda handler: Opener(),
+    )
     notifier = NtfyNotifier(
         "https://ntfy.example.test",
         "iphone-backup-topic",
