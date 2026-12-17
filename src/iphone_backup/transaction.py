@@ -350,6 +350,19 @@ class TransactionManager:
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
             raise TransactionError("staging cleanup requires a persisted STOPPED writer state")
         staging_root = self._staging_root(tx)
+        marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
+        try:
+            marker_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise TransactionError(
+                f"cannot establish marker absence before staging cleanup: {exc}"
+            ) from exc
+        else:
+            raise TransactionError(
+                "marked candidate must be preserved for restartable registration recovery"
+            )
         # Remove only this transaction's private staging directory. Never infer
         # the cleanup target from an arbitrary candidate parent supplied in state.
         safe_remove_tree(self.root, staging_root)
