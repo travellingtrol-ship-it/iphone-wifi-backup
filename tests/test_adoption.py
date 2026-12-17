@@ -131,6 +131,6 @@ def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(adoption_module.os.path, "ismount", lambda candidate: Path(candidate) == path)
     adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
 
-    with pytest.raises(AdoptionError, match="mountpoint or resides on another filesystem"):
+    with pytest.raises(AdoptionError, match="is a mountpoint, or resides on another filesystem"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
     assert not (path / ".iphone-backup-generation.json").exists()
