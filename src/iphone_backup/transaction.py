@@ -481,6 +481,8 @@ class TransactionManager:
                         raise TransactionError("transaction changed before logical commit")
                     if current.phase is not TransactionPhase.INSTALLED_VERIFIED:
                         raise TransactionError("transaction phase changed before logical commit")
+                    if state.pending_settings_audit is not None:
+                        raise TransactionError("a previous committed generation still has a pending settings audit")
                     scheduler = state.scheduler
                     scheduler = replace(
                         scheduler,
