@@ -1,6 +1,7 @@
 """Strict TOML configuration for the clean iPhone backup runner."""
 from __future__ import annotations
 
+import math
 import re
 import tomllib
 from dataclasses import dataclass
@@ -169,8 +170,8 @@ class BackupConfig:
                 value = float(raw_value)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ConfigurationError(f"{key} must be a valid number") from exc
-            if value <= 0:
-                raise ConfigurationError(f"{key} must be positive")
+            if not math.isfinite(value) or value <= 0:
+                raise ConfigurationError(f"{key} must be finite and positive")
             return value
 
         def positive_integer(table: dict[str, Any], key: str, default: int) -> int:
