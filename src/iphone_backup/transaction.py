@@ -199,6 +199,27 @@ class TransactionManager:
         self._persist(updated)
         return updated
 
+    def _sync_visible_rename(self, *paths: str) -> None:
+        """Repeat both namespace durability barriers for a rename found during recovery.
+
+        A visible rename is not proof that its parent-directory entries survived
+        a crash. Flush the parents of every possible source and destination
+        before the journal is allowed to acknowledge the recovered move.
+        """
+        self._validate_storage()
+        parents = sorted({str(Path(value).parent) for value in paths})
+        for value in parents:
+            parent_fd = self._open_parent_for_generation(Path(value))
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                raise TransactionError(
+                    f"cannot durably reconcile recovered rename parent {value}: {exc}"
+                ) from exc
+            finally:
+                os.close(parent_fd)
+        self._validate_storage()
+
     def _operator(self, tx: TransactionRecord, reason: str) -> None:
         updated = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, recovery_note=reason[:1000])
         try:
@@ -424,9 +445,13 @@ class TransactionManager:
                         parked = True
                     elif not active and parked and staged:
                         self._assert_previous(tx, tx.rollback_path)
+                        self._sync_visible_rename(tx.active_path, tx.rollback_path)
                     elif active and parked and not staged:
                         self._assert_candidate(tx, tx.active_path)
                         self._assert_previous(tx, tx.rollback_path)
+                        self._sync_visible_rename(
+                            tx.active_path, tx.rollback_path, tx.candidate_path
+                        )
                         tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                         continue
                     else:
@@ -434,6 +459,7 @@ class TransactionManager:
                 elif active or parked:
                     if active and not staged:
                         self._assert_candidate(tx, tx.active_path)
+                        self._sync_visible_rename(tx.candidate_path, tx.active_path)
                         tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                         continue
                     self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
@@ -445,6 +471,7 @@ class TransactionManager:
                 staged = self._exists(tx.candidate_path)
                 if active and not staged:
                     self._assert_candidate(tx, tx.active_path)
+                    self._sync_visible_rename(tx.candidate_path, tx.active_path)
                 elif not active and staged:
                     self._assert_candidate(tx, tx.candidate_path)
                     ensure_directory(self.root, Path(tx.active_path).parent)
@@ -539,6 +566,7 @@ class TransactionManager:
                 rollback_exists = self._exists(tx.rollback_path)
                 if quarantine_exists and not rollback_exists:
                     self._assert_previous(tx, tx.quarantine_path)
+                    self._sync_visible_rename(tx.rollback_path, tx.quarantine_path)
                 elif rollback_exists and not quarantine_exists:
                     self._assert_previous(tx, tx.rollback_path)
                     ensure_directory(self.root, Path(tx.quarantine_path).parent)
@@ -720,6 +748,10 @@ class TransactionManager:
                             sources.append(value)
                 if rejected:
                     self._assert_candidate(tx, tx.rejected_path)
+                    if not sources:
+                        self._sync_visible_rename(
+                            tx.active_path, tx.candidate_path, tx.rejected_path
+                        )
                     if sources:
                         self._operator(tx, "candidate exists at both rejected and source paths")
                 else:
@@ -741,6 +773,7 @@ class TransactionManager:
                     parked = self._exists(tx.rollback_path)
                     if active and not parked:
                         self._assert_previous(tx, tx.active_path)
+                        self._sync_visible_rename(tx.rollback_path, tx.active_path)
                     elif not active and parked:
                         self._assert_previous(tx, tx.rollback_path)
                         ensure_directory(self.root, Path(tx.active_path).parent)
