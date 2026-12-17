@@ -338,3 +338,23 @@ def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path
             target_udid="target-device",
             confirmed_target_udid="target-device",
         )
+
+
+def test_restore_accepts_case_variation_in_authenticated_udid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls, actual_udid="TARGET-DEVICE")
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+    )
+
+    assert calls["restore_args"]["source"] == config.device_udid
