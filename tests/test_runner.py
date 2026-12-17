@@ -54,8 +54,9 @@ class FakeVerifier:
 class FakeBackupTool:
     calls = []
 
-    def __init__(self, config):
+    def __init__(self, config, **kwargs):
         self.config = config
+        self.free_space_probe = kwargs.get("free_space_probe")
 
     def run(self, destination_parent, *, full, storage_mount):
         self.calls.append((self.config.device_udid, full, Path(destination_parent)))
@@ -383,3 +384,39 @@ def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
     assert sentinel.read_bytes() == b"existing backup data"
     assert not (config.state_directory / "state.json").exists()
     assert not (legacy / config.device_udid).exists()
+
+
+def test_runner_passes_device_reported_udid_spelling_to_backup_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.discovery = SimpleNamespace(
+        discover=lambda: DiscoveredDevice("DEVICE-1", "192.0.2.21", "27.2.1")
+    )
+
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert FakeBackupTool.calls[0][0] == "DEVICE-1"
+
+
+def test_runner_transfer_space_probe_revalidates_ssd_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    calls = []
+
+    class CountingGuard(FakeStorageGuard):
+        def validate(self):
+            calls.append("identity")
+            return "ext4"
+
+    runner.storage_guard = CountingGuard(config.storage_mountpoint, config.filesystem_uuid)
+    monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: calls.append("space") or 123)
+
+    assert runner._validated_free_space(config.storage_mountpoint) == 123
+    assert calls == ["identity", "space"]
