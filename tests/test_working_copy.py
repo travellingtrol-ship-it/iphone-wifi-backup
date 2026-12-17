@@ -179,9 +179,10 @@ def test_working_copy_closes_source_fd_when_destination_open_fails(
     with pytest.raises(OSError, match="simulated destination open failure"):
         builder.build(source, destination)
 
-    assert len(opened_source_fds) == 1
-    with pytest.raises(OSError):
-        os.fstat(opened_source_fds[0])
+    assert len(opened_source_fds) == 2  # source inventory and copy descriptors
+    for fd in opened_source_fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
     assert not destination.exists()
 
 
