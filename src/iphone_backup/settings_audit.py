@@ -216,11 +216,14 @@ class SettingsAudit:
         finally:
             os.close(parent_fd)
 
-    def _log_contains_generation(self, generation_uuid: str) -> bool:
-        return any(
-            record.get("generation_uuid") == generation_uuid
-            for record in self._read_log_records()
-        )
+    def _record_for_generation(self, generation_uuid: str) -> dict | None:
+        matches = [
+            record for record in self._read_log_records()
+            if record.get("generation_uuid") == generation_uuid
+        ]
+        if len(matches) > 1:
+            raise SettingsAuditError("generation UUID appears more than once in settings audit log")
+        return matches[0] if matches else None
 
     def _reconcile_snapshot_from_log(self) -> None:
         records = self._read_log_records()
@@ -240,7 +243,9 @@ class SettingsAudit:
             snapshot = self._read_snapshot_document()
         except SettingsAuditError as exc:
             raise SettingsAuditError(f"cannot inspect settings snapshot during reconciliation: {exc}") from exc
-        if isinstance(snapshot, dict) and snapshot.get("generation_uuid") == generation_uuid:
+        if (isinstance(snapshot, dict)
+                and snapshot.get("generation_uuid") == generation_uuid
+                and snapshot.get("entries") == entries):
             return
         try:
             atomic_write_json(self.snapshot_path, {
@@ -271,6 +276,23 @@ class SettingsAudit:
         has_previous = self.snapshot_path.exists()
         previous = self._read_previous()
         changes = compare_settings(previous, current) if has_previous else []
+        existing = self._record_for_generation(generation_uuid)
+        if existing is not None:
+            logged_entries = existing.get("current_entries")
+            if not isinstance(logged_entries, dict):
+                raise SettingsAuditError("existing generation audit record has no valid inventory")
+            try:
+                logged_entries = filter_settings_inventory(logged_entries)
+            except SettingsAuditError as exc:
+                raise SettingsAuditError("existing generation audit inventory is invalid") from exc
+            if logged_entries != current:
+                raise SettingsAuditError("generation UUID was already audited with a different inventory")
+            self._reconcile_snapshot_from_log()
+            logged_changes = existing.get("changes")
+            if not isinstance(logged_changes, list) or not all(isinstance(item, dict) for item in logged_changes):
+                raise SettingsAuditError("existing generation audit record has invalid changes")
+            return logged_changes
+
         record = {
             "schema_version": 1,
             "captured_at": captured_at.astimezone(timezone.utc).isoformat(),
@@ -280,8 +302,7 @@ class SettingsAudit:
             "changes": changes,
             "current_entries": current,
         }
-        if not self._log_contains_generation(generation_uuid):
-            self._append_log(record)
+        self._append_log(record)
         try:
             atomic_write_json(self.snapshot_path, {
                 "schema_version": 1,
