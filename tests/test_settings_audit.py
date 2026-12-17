@@ -192,7 +192,7 @@ def test_reconciliation_rejects_malformed_latest_complete_record(tmp_path: Path)
     )
     record = json.loads(audit.log_path.read_text().splitlines()[-1])
     record["schema_version"] = 999
-    audit.log_path.write_text(json.dumps(record) + "\\n")
+    audit.log_path.write_text(json.dumps(record) + "\n")
 
     with pytest.raises(SettingsAuditError, match="invalid schema"):
         audit.capture(
