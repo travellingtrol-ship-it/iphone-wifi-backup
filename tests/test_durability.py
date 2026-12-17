@@ -127,3 +127,23 @@ def test_ensure_directory_path_nofollow_fsyncs_parent_for_new_components(
 
     assert target.is_dir()
     assert len(calls) >= 2
+
+
+def test_fsync_tree_rejects_same_device_nested_bind_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    root = tmp_path / "candidate"
+    root.mkdir()
+    nested = root / "nested-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/nested-mount") else 1
+
+    monkeypatch.setattr(durability, "mount_id_for_fd", mount_id)
+    with pytest.raises(DurabilityError, match="nested mount boundary"):
+        durability.fsync_tree(root)
