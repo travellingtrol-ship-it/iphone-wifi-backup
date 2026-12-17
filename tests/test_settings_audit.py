@@ -162,3 +162,20 @@ def test_retry_for_same_generation_rejects_changed_inventory_and_preserves_basel
     assert audit.log_path.read_bytes() == log_before
     snapshot = json.loads(audit.snapshot_path.read_text())
     assert snapshot["entries"][pref] == original
+
+
+def test_capture_creates_a_new_audit_directory_before_reconciliation(tmp_path: Path) -> None:
+    audit_dir = tmp_path / "state" / "settings-audit"
+    audit_dir.parent.mkdir()
+    audit = SettingsAudit(audit_dir)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+
+    audit.capture(
+        {pref: "a" * 64},
+        generation_uuid=str(uuid4()),
+        captured_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+    )
+
+    assert audit_dir.is_dir()
+    assert audit.log_path.is_file()
+    assert audit.snapshot_path.is_file()
