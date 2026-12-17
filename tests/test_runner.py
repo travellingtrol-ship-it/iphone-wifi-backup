@@ -662,9 +662,10 @@ def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
     )
     alert_calls = []
     runner.alerts.full_backup_age_alert = lambda when: alert_calls.append(when) or []
+    from iphone_backup.storage import StorageIdentityError
     class MissingSSD(FakeStorageGuard):
         def validate(self):
-            raise RuntimeError("simulated SSD disconnect")
+            raise StorageIdentityError("simulated SSD disconnect")
     runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
 
     assert runner.run_once(now) == "failed"
@@ -770,6 +771,7 @@ def test_recovery_confirms_persisted_process_group_is_gone_before_cleanup(
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
+    runner.discovery.discover = lambda: None
     txid = str(uuid4())
     candidate = config.backup_root / ".staging" / txid / config.device_udid
     candidate.mkdir(parents=True)
