@@ -33,14 +33,6 @@ class ExclusiveRunLock:
         try:
             parent_fd = ensure_directory_path_nofollow(self.path.parent)
             fd = os.open(self.path.name, flags, 0o600, dir_fd=parent_fd)
-        except (OSError, DurabilityError) as exc:
-            if fd >= 0:
-                os.close(fd)
-            raise LockError(f"cannot open runner lock safely: {exc}") from exc
-        finally:
-            if parent_fd >= 0:
-                os.close(parent_fd)
-        try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise LockError("runner lock must be a single-link regular file")
@@ -48,10 +40,25 @@ class ExclusiveRunLock:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise LockBusyError("another backup operation holds the runner lock") from exc
+            # Detect unlink/recreate races during acquisition: the pathname must
+            # still identify the exact inode whose advisory lock we now hold.
+            named = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISREG(named.st_mode)
+                or named.st_nlink != 1
+                or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise LockError("runner lock path changed while acquiring the lock")
             self._fd = fd
-        except BaseException:
-            os.close(fd)
-            raise
+            fd = -1
+        except (OSError, DurabilityError) as exc:
+            raise LockError(f"cannot open runner lock safely: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
     def release(self) -> None:
         if self._fd is None:
