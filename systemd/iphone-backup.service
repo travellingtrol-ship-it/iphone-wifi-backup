@@ -2,7 +2,7 @@
 Description=Encrypted local iPhone Wi-Fi backup
 [Service]
 Type=oneshot
-ExecStart=%h/iphone-verify-env/bin/iphone-backup --config %h/.config/iphone-backup/config.toml run
+ExecStart=%h/.local/bin/iphone-backup --config %h/.config/iphone-backup/config.toml run
 WorkingDirectory=%h
 Environment=PYTHONUNBUFFERED=1
 Environment=XDG_RUNTIME_DIR=%t
