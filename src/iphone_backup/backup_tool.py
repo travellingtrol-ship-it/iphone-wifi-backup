@@ -229,7 +229,7 @@ class PymobiledeviceBackupTool:
                             kill_reap_seconds=self.config.kill_reap_seconds,
                         )
                         raise LowSpaceError(
-                            f"backup stopped below the 50 GiB reserve ({free} bytes free)"
+                            f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
                 self.sleeper(self.config.poll_interval_seconds)
