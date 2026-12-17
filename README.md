@@ -79,6 +79,7 @@ For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its trans
 
 - `--action rollback` is available only before commit and independently verifies the previous generation before restoring it.
 - `--action resume` is available only after commit; committed data is never rolled back.
+- `--action confirm-writer-stopped` is for the narrow crash window where startup began but the process-group ID was not persisted. It requires the operator to independently establish that the writer has stopped; the next run then revalidates the candidate or removes only unmarked staging.
 
 ```bash
 iphone-backup --config ~/.config/iphone-backup/config.toml resolve \
