@@ -17,7 +17,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
 - Warn once daily when more than ten days have elapsed since the last successful full backup.
-- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit and retried before any later backup; retries are immutable and use the original logged inventory.
+- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
 - No iCloud dependency.
 
 ## Implementation components
