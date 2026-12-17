@@ -170,3 +170,17 @@ ntfy_topic = "private-topic"
     expected = "server is malformed" if port == "bad-port" else "invalid port"
     with pytest.raises(ConfigurationError, match=expected):
         BackupConfig.load(path)
+
+
+def test_config_rejects_state_directory_symlink_into_external_ssd(tmp_path: Path) -> None:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    (mount / "state").mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(mount / "state", target_is_directory=True)
+    text = config_text(tmp_path)
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="internal disk"):
+        BackupConfig.load(path)
