@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .durability import fsync_directory, fsync_tree
 from .generation import MARKER_NAME
-from .storage import available_bytes, path_under_root
+from .storage import available_bytes, path_under_root, safe_remove_tree
 
 
 class WorkingCopyError(RuntimeError):
@@ -279,30 +279,7 @@ class WorkingCopyBuilder:
         return file_count, byte_count
 
     def _remove_partial(self, root: Path) -> None:
-        if not root.exists() and not root.is_symlink():
-            return
-        root = path_under_root(self.backup_root, root, allow_missing=False)
-        info = root.lstat()
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise WorkingCopyError("partial working-copy path is not a real directory")
-
-        def remove_contents(directory: Path) -> None:
-            with os.scandir(directory) as iterator:
-                entries = list(iterator)
-            for entry in entries:
-                child = Path(entry.path)
-                child_info = child.lstat()
-                if child_info.st_dev != info.st_dev or stat.S_ISLNK(child_info.st_mode):
-                    raise WorkingCopyError(f"unsafe partial-copy entry: {child}")
-                if stat.S_ISDIR(child_info.st_mode):
-                    remove_contents(child)
-                    os.rmdir(child)
-                elif stat.S_ISREG(child_info.st_mode) and child_info.st_nlink == 1:
-                    os.unlink(child)
-                else:
-                    raise WorkingCopyError(f"unsupported partial-copy entry: {child}")
-                fsync_directory(directory)
-
-        remove_contents(root)
-        os.rmdir(root)
-        fsync_directory(root.parent)
+        try:
+            safe_remove_tree(self.backup_root, root)
+        except Exception as exc:
+            raise WorkingCopyError(f"cannot safely remove partial working copy: {exc}") from exc
