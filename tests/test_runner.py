@@ -546,3 +546,79 @@ def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
         )
 
     assert not (config.state_directory / "state.json").exists()
+
+
+def test_incremental_noop_writer_does_not_receive_scheduler_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    last_success = now - timedelta(days=6)
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"manifest"),
+        ("Manifest.db", b"database"),
+        ("Info.plist", b"info"),
+        ("Status.plist", b"status"),
+        ("preserve.bin", b"verified active payload"),
+    ):
+        (active / name).write_bytes(data)
+    previous_uuid = str(uuid4())
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now - timedelta(days=20),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now - timedelta(days=20),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now - timedelta(days=20),
+            ),
+        ),
+    )
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(
+                last_success_at=last_success,
+                last_full_a_at=now - timedelta(days=20),
+                last_full_b_at=now - timedelta(days=15),
+                last_slot=Slot.B,
+            )
+        ),
+        expected_revision=None,
+    )
+    before = runner._info_plist_signature(
+        config.backup_root / ".staging" / "preflight" / config.device_udid
+    )
+
+    def noop_run(self, destination_parent, *, full, storage_mount):
+        self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+
+    monkeypatch.setattr(FakeBackupTool, "run", noop_run)
+    result = runner.run_once(now)
+
+    assert result == "failed"
+    assert FakeBackupTool.calls[-1][1] is False
+    assert read_marker(active).generation_uuid == previous_uuid
+    assert (active / "preserve.bin").read_bytes() == b"verified active payload"
+    state = runner.state_store.load()
+    assert state.scheduler.last_success_at == last_success
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.transaction is None
