@@ -108,3 +108,30 @@ def test_write_marker_does_not_follow_generation_root_replaced_by_symlink(
 
     assert not (outside / MARKER_NAME).exists()
     assert not (parked / MARKER_NAME).exists()
+
+
+def test_read_marker_does_not_follow_generation_root_replaced_by_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    expected = marker()
+    write_marker(root, expected)
+    parked = tmp_path / "candidate-real"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write_marker(outside, marker())
+    real_open = os.open
+    swapped = False
+
+    def swap_root_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == root and not swapped:
+            root.rename(parked)
+            root.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("iphone_backup.generation.os.open", swap_root_before_open)
+    with pytest.raises(GenerationError, match="safely open"):
+        read_marker(root)
