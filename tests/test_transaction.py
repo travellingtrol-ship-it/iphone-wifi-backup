@@ -611,3 +611,40 @@ def test_recovery_rechecks_ambiguous_paths_after_operator_state_write_failure(
     assert Path(tx.active_path).is_dir()
     assert Path(tx.candidate_path).is_dir()
     assert Path(tx.rollback_path).is_dir()
+
+
+def test_retirement_preflights_bind_mounts_before_deleting_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability_module
+    import iphone_backup.storage as storage_module
+    import iphone_backup.transaction as transaction_module
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = Path(tx.quarantine_path)
+    quarantine.parent.mkdir(parents=True)
+    retired_uuid = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=retired_uuid,
+        transaction_id=str(uuid4()),
+    )
+    early_file = quarantine / "a-first-file"
+    early_file.write_text("must remain untouched")
+    nested = quarantine / "z-nested-bind-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/z-nested-bind-mount") else 1
+
+    monkeypatch.setattr(durability_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(transaction_module, "mount_id_for_fd", mount_id)
+
+    with pytest.raises(NeedsOperatorError, match="mount preflight"):
+        manager._delete_generation_tree(quarantine, retired_uuid, Slot.A)
+
+    assert early_file.read_text() == "must remain untouched"
+    assert (nested / "outside-data").read_text() == "preserve"
