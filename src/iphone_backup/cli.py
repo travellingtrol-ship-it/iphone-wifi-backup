@@ -150,6 +150,25 @@ def _verify(config: BackupConfig, slot: Slot) -> int:
     return 0
 
 
+def _run_exit_code(result: str) -> int:
+    """Map every runner outcome explicitly; unresolved states must fail the service."""
+    if result.startswith("needs-operator"):
+        return 2
+    if result in {
+        "idle",
+        "busy",
+        "not-due",
+        "device-unavailable",
+        "postponed-low-space",
+        "recovered:committed",
+        "recovered:rolled_back",
+    }:
+        return 0
+    if result.startswith("backup-complete:") and "settings-audit-pending" not in result:
+        return 0
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -192,11 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     logger = _configure_logging(config)
     result = BackupRunner(config, logger=logger).run_once()
     logger.info("run result: %s", result)
-    if result.startswith("needs-operator"):
-        return 2
-    if result in {"failed", "error", "legacy-adoption-failed", "notifications-not-configured", "writer-still-running"} or result.endswith(":settings-audit-failed"):
-        return 1
-    return 0
+    return _run_exit_code(result)
 
 
 if __name__ == "__main__":
