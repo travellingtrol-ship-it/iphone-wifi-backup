@@ -271,6 +271,7 @@ class TransactionManager:
                 transaction=None,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
             )
         self.state_store.update(clear)
         return "aborted"
@@ -734,6 +735,7 @@ class TransactionManager:
                         transaction=replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
+                        pending_settings_audit=state.pending_settings_audit,
                     )
                 self.state_store.update(finish_rollback)
                 tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
