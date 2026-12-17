@@ -481,7 +481,9 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     assert result == "failed"
     assert read_marker(active).generation_uuid == previous_uuid
     assert (active / "preserve.bin").read_bytes() == b"verified previous payload"
-    assert not (config.backup_root / ".staging").exists()
+    staging = config.backup_root / ".staging"
+    assert staging.is_dir()
+    assert list(staging.iterdir()) == []
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
