@@ -106,3 +106,14 @@ def test_resolve_command_rejects_mismatched_confirmation_before_accessing_runner
     ])
     assert result == 2
     assert "confirmation ID does not match" in capsys.readouterr().out
+
+
+def test_resolve_parser_accepts_explicit_writer_stop_confirmation() -> None:
+    txid = "11111111-2222-4333-8444-555555555555"
+    args = cli_module._parser().parse_args([
+        "resolve",
+        "--transaction-id", txid,
+        "--confirm-transaction-id", txid,
+        "--action", "confirm-writer-stopped",
+    ])
+    assert args.action == "confirm-writer-stopped"
