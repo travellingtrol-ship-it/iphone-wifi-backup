@@ -317,9 +317,12 @@ class SettingsAudit:
 
     def _reconcile_snapshot_from_log(self) -> None:
         records = self._read_log_records()
-        if not records:
+        complete_records = [
+            record for record in records if record.get("status", "complete") == "complete"
+        ]
+        if not complete_records:
             return
-        latest = records[-1]
+        latest = complete_records[-1]
         entries = latest.get("current_entries")
         generation_uuid = latest.get("generation_uuid")
         captured_at = latest.get("captured_at")
@@ -362,6 +365,45 @@ class SettingsAudit:
         except (OSError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot reconcile settings snapshot from audit log: {exc}") from exc
 
+    def record_for_generation(self, generation_uuid: str) -> dict | None:
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+        except ValueError as exc:
+            raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        return self._record_for_generation(generation_uuid)
+
+    def capture_failure(
+        self,
+        *,
+        generation_uuid: str,
+        slot: str,
+        captured_at: datetime,
+        error_type: str,
+    ) -> None:
+        """Record an incomplete supplemental audit without blocking later backups."""
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+        except ValueError as exc:
+            raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        if captured_at.tzinfo is None or captured_at.utcoffset() is None:
+            raise SettingsAuditError("captured_at must be timezone-aware")
+        existing = self._record_for_generation(generation_uuid)
+        if existing is not None:
+            return
+        self._ensure_state_directory()
+        self._append_log({
+            "schema_version": 1,
+            "status": "incomplete",
+            "captured_at": captured_at.astimezone(timezone.utc).isoformat(),
+            "generation_uuid": generation_uuid,
+            "slot": slot,
+            "baseline": False,
+            "change_count": 0,
+            "changes": [],
+            "current_entries": {},
+            "error_type": error_type[:80],
+        })
+
     def capture(
         self,
         entries: Mapping[str, str],
@@ -384,6 +426,8 @@ class SettingsAudit:
         changes = compare_settings(previous, current) if has_previous else []
         existing = self._record_for_generation(generation_uuid)
         if existing is not None:
+            if existing.get("status", "complete") == "incomplete":
+                return []
             logged_entries = existing.get("current_entries")
             if not isinstance(logged_entries, dict):
                 raise SettingsAuditError("existing generation audit record has no valid inventory")
