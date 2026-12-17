@@ -6,7 +6,7 @@ import os
 import stat
 from pathlib import Path
 
-from .durability import open_directory_nofollow
+from .durability import DurabilityError, open_directory_nofollow
 
 
 class LockError(RuntimeError):
@@ -34,7 +34,7 @@ class ExclusiveRunLock:
         try:
             parent_fd = open_directory_nofollow(self.path.parent)
             fd = os.open(self.path.name, flags, 0o600, dir_fd=parent_fd)
-        except OSError as exc:
+        except (OSError, DurabilityError) as exc:
             if fd >= 0:
                 os.close(fd)
             raise LockError(f"cannot safely open runner lock: {exc}") from exc
