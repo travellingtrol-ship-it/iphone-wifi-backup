@@ -59,15 +59,21 @@ class FakeBackupTool:
     def __init__(self, config, **kwargs):
         self.config = config
         self.free_space_probe = kwargs.get("free_space_probe")
+        self.on_started = kwargs.get("on_started")
+        self.on_stopped = kwargs.get("on_stopped")
 
     def run(self, destination_parent, *, full, storage_mount):
         self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+        if self.on_started:
+            self.on_started(987654)
         device_path = Path(destination_parent) / self.config.device_udid
         device_path.mkdir(parents=True, exist_ok=True)
         (device_path / "Manifest.plist").write_bytes(b"manifest")
         (device_path / "Manifest.db").write_bytes(b"manifest-db")
         (device_path / "Info.plist").write_bytes(b"info")
         (device_path / "Status.plist").write_bytes(b"status")
+        if self.on_stopped:
+            self.on_stopped()
 
 
 class FakeWorkingCopyBuilder:
@@ -474,9 +480,13 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     )
 
     def failing_run(self, destination_parent, *, full, storage_mount):
+        if self.on_started:
+            self.on_started(987654)
         partial = Path(destination_parent) / self.config.device_udid
         partial.mkdir(parents=True)
         (partial / "partial-payload").write_bytes(b"interrupted transfer")
+        if self.on_stopped:
+            self.on_stopped()
         raise BackupToolError("simulated transfer failure")
 
     monkeypatch.setattr(FakeBackupTool, "run", failing_run)
@@ -606,6 +616,10 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
     )
     def noop_run(self, destination_parent, *, full, storage_mount):
         self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
 
     monkeypatch.setattr(FakeBackupTool, "run", noop_run)
     result = runner.run_once(now)
