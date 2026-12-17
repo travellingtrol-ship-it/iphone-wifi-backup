@@ -20,5 +20,5 @@ def test_lock_symlink_is_rejected(tmp_path: Path) -> None:
     target.write_text("")
     lock_path = tmp_path / "run.lock"
     lock_path.symlink_to(target)
-    with pytest.raises(LockError, match="cannot open runner lock"):
+    with pytest.raises(LockError, match="cannot safely open runner lock"):
         ExclusiveRunLock(lock_path).acquire()
