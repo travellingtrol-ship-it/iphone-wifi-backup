@@ -190,6 +190,7 @@ class TransactionRecord:
     full_backup: bool
     previous_uuid: str | None = None
     recovery_note: str | None = None
+    operator_resume_phase: TransactionPhase | None = None
     durability: DurabilityEvidence | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     verification: VerificationEvidence = field(default_factory=VerificationEvidence)
@@ -212,6 +213,10 @@ class TransactionRecord:
             raise ModelError("incremental transactions require a previous generation UUID")
         if self.recovery_note is not None and not isinstance(self.recovery_note, str):
             raise ModelError("recovery_note must be text or null")
+        if self.operator_resume_phase is not None and not isinstance(self.operator_resume_phase, TransactionPhase):
+            raise ModelError("operator_resume_phase must be a TransactionPhase or null")
+        if self.operator_resume_phase is not None and self.phase is not TransactionPhase.NEEDS_OPERATOR:
+            raise ModelError("operator_resume_phase is valid only for NEEDS_OPERATOR transactions")
         paths = (self.candidate_path, self.active_path, self.rollback_path,
                  self.rejected_path, self.quarantine_path)
         if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
@@ -236,6 +241,7 @@ class TransactionRecord:
             "full_backup": self.full_backup,
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
             "recovery_note": self.recovery_note,
+            "operator_resume_phase": self.operator_resume_phase.value if self.operator_resume_phase else None,
             "durability": self.durability.to_dict() if self.durability else None,
             "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
             "verification": self.verification.to_dict(),
@@ -245,8 +251,8 @@ class TransactionRecord:
     def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
-                     "device_udid", "full_backup", "previous_uuid", "recovery_note", "durability",
-                     "created_at", "verification"}, "transaction")
+                     "device_udid", "full_backup", "previous_uuid", "recovery_note",
+                     "operator_resume_phase", "durability", "created_at", "verification"}, "transaction")
         try:
             return cls(
                 transaction_id=data["transaction_id"],
@@ -262,6 +268,10 @@ class TransactionRecord:
                 full_backup=data["full_backup"],
                 previous_uuid=data.get("previous_uuid"),
                 recovery_note=data.get("recovery_note"),
+                operator_resume_phase=(
+                    TransactionPhase(data["operator_resume_phase"])
+                    if data.get("operator_resume_phase") is not None else None
+                ),
                 durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
                 created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
                 verification=VerificationEvidence.from_dict(data.get("verification", {})),
