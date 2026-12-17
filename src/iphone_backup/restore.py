@@ -13,7 +13,7 @@ from .config import BackupConfig
 from .durability import ensure_directory_path_nofollow
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
-from .locking import ExclusiveRunLock, LockBusyError
+from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import Slot
 from .storage import StorageGuard, StorageOperationError, path_under_root
 from .verification import EncryptedBackupVerifier, VerificationError
@@ -120,6 +120,8 @@ class BackupRestorer:
             self.lock.acquire()
         except LockBusyError as exc:
             raise RestoreError("another backup or restore operation currently holds the lock") from exc
+        except LockError as exc:
+            raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
         try:
             self._restore_locked(slot, target_udid)
         finally:
