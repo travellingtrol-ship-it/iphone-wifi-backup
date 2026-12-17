@@ -69,8 +69,15 @@ def test_run_returns_successful_exit_code(tmp_path: Path, monkeypatch: pytest.Mo
     process = FakeProcess(987654, 0)
     monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
     config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
-    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 200 * 1024**3)
+    lifecycle = []
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        on_started=lambda pgid: lifecycle.append(("started", pgid)),
+        on_stopped=lambda: lifecycle.append(("stopped", None)),
+    )
     assert tool.run(tmp_path, full=False, storage_mount=tmp_path) == 0
+    assert lifecycle == [("started", process.pid), ("stopped", None)]
 
 
 def test_low_space_stops_writer_before_returning_error(
