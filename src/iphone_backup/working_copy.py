@@ -181,7 +181,7 @@ class WorkingCopyBuilder:
                         or source_after.st_ctime_ns != src_opened.st_ctime_ns
                     ):
                         raise WorkingCopyError("incremental source directory changed during copy")
-                    os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
+                    os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode) | 0o300)
                     os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                     os.fsync(dst_fd)
                 finally:
@@ -238,7 +238,7 @@ class WorkingCopyBuilder:
                     os.close(marker_fd)
                 continue
             if stat.S_ISDIR(source_info.st_mode):
-                os.mkdir(name, mode=stat.S_IMODE(source_info.st_mode), dir_fd=destination_fd)
+                os.mkdir(name, mode=stat.S_IMODE(source_info.st_mode) | 0o300, dir_fd=destination_fd)
                 child_source = -1
                 child_destination = -1
                 try:
@@ -266,7 +266,7 @@ class WorkingCopyBuilder:
                         or source_after.st_ctime_ns != opened.st_ctime_ns
                     ):
                         raise WorkingCopyError(f"source directory changed during copy: {name}")
-                    os.fchmod(child_destination, stat.S_IMODE(source_info.st_mode))
+                    os.fchmod(child_destination, stat.S_IMODE(source_info.st_mode) | 0o300)
                     os.utime(child_destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                     os.fsync(child_destination)
                 finally:
