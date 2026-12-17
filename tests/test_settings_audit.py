@@ -122,3 +122,20 @@ def test_interrupted_snapshot_write_is_reconciled_before_next_generation(
     records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
     assert records[-1]["generation_uuid"] == next_generation
     assert records[-1]["changes"][0]["previous_sha256"] == "b" * 64
+
+
+def test_interrupted_partial_audit_log_tail_is_discarded_before_next_append(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first, second = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    with audit.log_path.open("ab") as stream:
+        stream.write(b'{"schema_version":1,"generation_uuid":"partial')
+        stream.flush()
+
+    audit.capture({pref: "b" * 64}, generation_uuid=second, captured_at=now)
+
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert [record["generation_uuid"] for record in records] == [first, second]
+    assert records[-1]["changes"][0]["previous_sha256"] == "a" * 64
