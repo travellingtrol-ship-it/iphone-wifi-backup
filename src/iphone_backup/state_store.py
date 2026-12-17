@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
+from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow, open_directory_nofollow
 from .models import PersistentState
 
 
@@ -42,12 +42,11 @@ class StateStore:
 
     @contextmanager
     def _lock(self, exclusive: bool) -> Iterator[None]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         parent_fd = -1
         fd = -1
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            parent_fd = open_directory_nofollow(self.path.parent)
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
             fd = os.open(self.lock_path.name, flags, 0o600, dir_fd=parent_fd)
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
