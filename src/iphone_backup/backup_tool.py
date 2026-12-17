@@ -185,12 +185,13 @@ class PymobiledeviceBackupTool:
             command = build_backup_command(self.config, destination_parent, full=full)
 
             def handle_signal(signum, frame):
+                # Signal handlers must not re-enter journal callbacks: SIGTERM
+                # may interrupt on_started/on_stopped while either holds the
+                # state-file flock. Record intent only; the main control flow
+                # performs shutdown after the callback releases its lock.
                 nonlocal pending_signal
-                if process is None:
+                if pending_signal is None:
                     pending_signal = signum
-                    return
-                stop_and_notify()
-                raise BackupInterruptedError(f"backup interrupted by signal {signum}")
 
             if threading.current_thread() is threading.main_thread():
                 for signum in (signal.SIGTERM, signal.SIGINT):
@@ -226,6 +227,11 @@ class PymobiledeviceBackupTool:
             started = self.monotonic()
             next_space_check = started
             while True:
+                if pending_signal is not None:
+                    stop_and_notify()
+                    raise BackupInterruptedError(
+                        f"backup interrupted by signal {pending_signal}"
+                    )
                 return_code = process.poll()
                 if return_code is not None:
                     if _group_exists(process.pid):
@@ -236,6 +242,10 @@ class PymobiledeviceBackupTool:
                             kill_reap_seconds=self.config.kill_reap_seconds,
                         )
                     notify_stopped()
+                    if pending_signal is not None:
+                        raise BackupInterruptedError(
+                            f"backup interrupted by signal {pending_signal}"
+                        )
                     if return_code != 0:
                         raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
                     return return_code

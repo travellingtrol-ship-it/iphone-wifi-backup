@@ -188,7 +188,7 @@ def test_config_rejects_state_directory_symlink_into_external_ssd(tmp_path: Path
 
 @pytest.mark.parametrize(
     "lock_suffix",
-    ["", "/state.json", "/state.json.lock", "/runner.log", "/nested/runner.lock"],
+    ["", "/state.json", "/state.json.lock", "/runner.log", "/settings-audit", "/nested/runner.lock"],
 )
 def test_config_rejects_lock_path_collisions_and_nested_paths(
     tmp_path: Path, lock_suffix: str

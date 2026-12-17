@@ -130,6 +130,9 @@ class BackupRestorer:
     def _restore_locked(self, slot: Slot, target_udid: str) -> None:
         try:
             filesystem_type = self.storage_guard.validate()
+            validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+            if callable(validate_backup_path):
+                validate_backup_path(self.config.backup_root)
         except Exception as exc:
             raise RestoreError("external backup SSD identity check failed") from exc
 

@@ -384,3 +384,19 @@ def test_storage_guard_uses_mountinfo_record_for_visible_overmount(tmp_path: Pat
 
     monkeypatch.setattr(builtins, "open", fake_open)
     assert guard.validate() == "btrfs"
+
+
+def test_storage_guard_rejects_backup_root_on_nested_same_device_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mountpoint = tmp_path / "external"
+    backup_root = mountpoint / "iPhone-Backups"
+    backup_root.mkdir(parents=True)
+    guard = storage_module.StorageGuard(mountpoint, "test-uuid")
+    guard._validated_mount_id = 10
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 11 if target.endswith("/iPhone-Backups") else 10
+
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+    with pytest.raises(storage_module.StorageIdentityError, match="mount boundary"):
+        guard.validate_path_on_mount(backup_root)

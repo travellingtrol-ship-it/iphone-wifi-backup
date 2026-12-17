@@ -39,8 +39,10 @@ class StorageGuard:
         self.filesystem_uuid = filesystem_uuid.lower()
         self.device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
         self.supported_filesystems = {"ext4", "btrfs", "xfs"}
+        self._validated_mount_id: int | None = None
 
     def validate(self) -> str:
+        self._validated_mount_id = None
         try:
             mount_info = self.mountpoint.lstat()
             if stat.S_ISLNK(mount_info.st_mode) or not stat.S_ISDIR(mount_info.st_mode):
@@ -108,7 +110,26 @@ class StorageGuard:
             raise StorageIdentityError(
                 f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
             )
+        self._validated_mount_id = visible_mount_id
         return filesystem_type
+
+    def validate_path_on_mount(self, path: Path) -> None:
+        """Require a directory to remain beneath the exact mount validated above."""
+        expected_mount_id = self._validated_mount_id
+        if expected_mount_id is None:
+            raise StorageIdentityError("storage mount must be validated before checking backup paths")
+        fd = -1
+        try:
+            fd = _open_directory_beneath(self.mountpoint, Path(path))
+            if mount_id_for_fd(fd) != expected_mount_id:
+                raise StorageIdentityError("backup path is not on the validated SSD mount")
+        except StorageIdentityError:
+            raise
+        except (OSError, DurabilityError, StorageOperationError) as exc:
+            raise StorageIdentityError(f"backup path is missing, unsafe, or crosses a mount boundary: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Path:

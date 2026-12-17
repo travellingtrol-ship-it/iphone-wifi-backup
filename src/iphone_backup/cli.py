@@ -140,6 +140,7 @@ def _status(config: BackupConfig) -> int:
 def _verify(config: BackupConfig, slot: Slot) -> int:
     guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
     guard.validate()
+    guard.validate_path_on_mount(config.backup_root)
     backup_path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
     verifier = EncryptedBackupVerifier(VerificationConfig(
         device_udid=config.device_udid,

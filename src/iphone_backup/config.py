@@ -158,6 +158,7 @@ class BackupConfig:
             state_dir / "state.json",
             state_dir / "state.json.lock",
             state_dir / "runner.log",
+            state_dir / "settings-audit",
         }
         if lock_path.parent != state_dir or lock_path in reserved_lock_paths:
             raise ConfigurationError(

@@ -73,6 +73,9 @@ class TransactionManager:
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.root)
         if not isinstance(filesystem_type, str) or not filesystem_type:
             raise StorageIdentityError("storage guard did not identify the mounted filesystem type")
         try:
