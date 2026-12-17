@@ -11,7 +11,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .durability import fsync_directory, fsync_tree
+from .durability import DurabilityError, fsync_directory, fsync_tree, mount_id_for_fd
 from .generation import MARKER_NAME
 from .storage import available_bytes, path_under_root, safe_remove_tree
 
@@ -56,37 +56,70 @@ class WorkingCopyBuilder:
 
     def _measure_source(self, source: Path) -> tuple[int, int]:
         source = path_under_root(self.backup_root, source, allow_missing=False)
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             root_info = source.lstat()
-            if not stat.S_ISDIR(root_info.st_mode):
+            if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
                 raise WorkingCopyError("incremental source must be a real directory")
-            total = 0
-            regular_files = 0
-            stack = [source]
-            while stack:
-                current = stack.pop()
-                with os.scandir(current) as iterator:
-                    entries = list(iterator)
-                for entry in entries:
-                    path = Path(entry.path)
-                    info = path.lstat()
-                    if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
-                        raise WorkingCopyError(f"unsafe entry in incremental source: {path}")
-                    if stat.S_ISDIR(info.st_mode):
-                        stack.append(path)
-                    elif stat.S_ISREG(info.st_mode):
-                        if info.st_nlink != 1:
-                            raise WorkingCopyError(f"hard-linked source file: {path}")
-                        if path.name != MARKER_NAME:
-                            total += info.st_size
-                            regular_files += 1
-                    else:
-                        raise WorkingCopyError(f"unsupported source file type: {path}")
-            return total, regular_files
+            root_fd = os.open(source, directory_flags)
+            backup_root_fd = os.open(self.backup_root, directory_flags)
+            try:
+                opened_root = os.fstat(root_fd)
+                if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                    raise WorkingCopyError("incremental source changed while measuring")
+                root_mount_id = mount_id_for_fd(root_fd)
+                if mount_id_for_fd(backup_root_fd) != root_mount_id:
+                    raise WorkingCopyError("incremental source root is a nested mountpoint")
+                total = 0
+                regular_files = 0
+
+                def walk(directory_fd: int, display_path: Path) -> None:
+                    nonlocal total, regular_files
+                    with os.scandir(directory_fd) as iterator:
+                        names = sorted(entry.name for entry in iterator)
+                    for name in names:
+                        path = display_path / name
+                        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
+                            raise WorkingCopyError(f"unsafe entry in incremental source: {path}")
+                        if stat.S_ISDIR(info.st_mode):
+                            child_fd = os.open(name, directory_flags, dir_fd=directory_fd)
+                            try:
+                                opened = os.fstat(child_fd)
+                                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                    raise WorkingCopyError(f"source directory changed while measuring: {path}")
+                                if mount_id_for_fd(child_fd) != root_mount_id:
+                                    raise WorkingCopyError(f"nested mountpoint in incremental source: {path}")
+                                walk(child_fd, path)
+                            finally:
+                                os.close(child_fd)
+                        elif stat.S_ISREG(info.st_mode):
+                            if info.st_nlink != 1:
+                                raise WorkingCopyError(f"hard-linked source file: {path}")
+                            file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                            try:
+                                opened = os.fstat(file_fd)
+                                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                    raise WorkingCopyError(f"source file changed while measuring: {path}")
+                                if mount_id_for_fd(file_fd) != root_mount_id:
+                                    raise WorkingCopyError(f"nested mountpoint in incremental source: {path}")
+                            finally:
+                                os.close(file_fd)
+                            if name != MARKER_NAME:
+                                total += info.st_size
+                                regular_files += 1
+                        else:
+                            raise WorkingCopyError(f"unsupported source file type: {path}")
+
+                walk(root_fd, source)
+                return total, regular_files
+            finally:
+                os.close(backup_root_fd)
+                os.close(root_fd)
         except WorkingCopyError:
             raise
-        except OSError as exc:
-            raise WorkingCopyError(f"cannot estimate incremental source size: {exc}") from exc
+        except (OSError, DurabilityError) as exc:
+            raise WorkingCopyError(f"cannot estimate incremental source size safely: {exc}") from exc
 
     def estimate_bytes(self, source: Path) -> int:
         return self._measure_source(source)[0]
@@ -127,9 +160,16 @@ class WorkingCopyBuilder:
                 src_opened = os.fstat(src_fd)
                 if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                     raise WorkingCopyError("incremental source changed while opening")
+                root_mount_id = mount_id_for_fd(src_fd)
+                backup_root_fd = os.open(self.backup_root, src_flags)
+                try:
+                    if mount_id_for_fd(backup_root_fd) != root_mount_id:
+                        raise WorkingCopyError("incremental source root is a nested mountpoint")
+                finally:
+                    os.close(backup_root_fd)
                 if os.listxattr(src_fd):
                     raise WorkingCopyError("extended attributes in incremental source are not supported")
-                count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev)
+                count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev, root_mount_id)
                 source_after = os.fstat(src_fd)
                 if (
                     source_after.st_mtime_ns != src_opened.st_mtime_ns
@@ -163,14 +203,12 @@ class WorkingCopyBuilder:
                 )
             raise
 
-    def _copy_directory(self, source_fd: int, destination_fd: int, root_device: int) -> tuple[int, int]:
+    def _copy_directory(self, source_fd: int, destination_fd: int, root_device: int, root_mount_id: int) -> tuple[int, int]:
         file_count = 0
         byte_count = 0
         with os.scandir(source_fd) as iterator:
             names = sorted(entry.name for entry in iterator)
         for name in names:
-            if name == MARKER_NAME:
-                continue
             self._check_space()
             source_info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
             if source_info.st_dev != root_device or stat.S_ISLNK(source_info.st_mode):
@@ -193,9 +231,11 @@ class WorkingCopyBuilder:
                     opened = os.fstat(child_source)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                         raise WorkingCopyError(f"source directory changed during copy: {name}")
+                    if mount_id_for_fd(child_source) != root_mount_id:
+                        raise WorkingCopyError(f"nested mountpoint in incremental source: {name}")
                     if os.listxattr(child_source):
                         raise WorkingCopyError(f"extended attributes are unsupported: {name}")
-                    sub_count, sub_bytes = self._copy_directory(child_source, child_destination, root_device)
+                    sub_count, sub_bytes = self._copy_directory(child_source, child_destination, root_device, root_mount_id)
                     source_after = os.fstat(child_source)
                     if (
                         source_after.st_mtime_ns != opened.st_mtime_ns
@@ -231,6 +271,10 @@ class WorkingCopyBuilder:
                     opened = os.fstat(src_file)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino) or opened.st_nlink != 1:
                         raise WorkingCopyError(f"source file changed during copy: {name}")
+                    if mount_id_for_fd(src_file) != root_mount_id:
+                        raise WorkingCopyError(f"nested mountpoint in incremental source: {name}")
+                    if name == MARKER_NAME:
+                        continue
                     if os.listxattr(src_file):
                         raise WorkingCopyError(f"extended attributes are unsupported: {name}")
                     while True:
