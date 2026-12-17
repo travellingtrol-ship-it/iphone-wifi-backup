@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .durability import DurabilityError, atomic_write_json
 from .models import DurabilityEvidence, Slot, VerificationEvidence
@@ -116,25 +116,57 @@ class GenerationMarker:
 
 
 def write_marker(root: Path, marker: GenerationMarker) -> Path:
-    """Create a marker once; never overwrite an existing identity."""
+    """Create a marker through a pinned directory descriptor; never follow swapped paths."""
     root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         root_info = root.lstat()
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise GenerationError("generation root must be a real directory")
+        root_fd = os.open(root, flags)
+    except GenerationError:
+        raise
     except OSError as exc:
-        raise GenerationError(f"cannot inspect generation root: {exc}") from exc
-    if not stat.S_ISDIR(root_info.st_mode):
-        raise GenerationError("generation root must be a real directory")
-    path = root / MARKER_NAME
-    if path.exists() or path.is_symlink():
-        raise GenerationError("generation marker already exists")
+        raise GenerationError(f"cannot safely open generation root: {exc}") from exc
+    temporary = f".{MARKER_NAME}.{uuid4().hex}.tmp"
     try:
-        atomic_write_json(path, marker.to_dict(), mode=0o600)
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root changed while opening")
+        try:
+            os.stat(MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise GenerationError("generation marker already exists")
+        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        file_fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=root_fd,
+        )
+        try:
+            with os.fdopen(file_fd, "wb", closefd=True) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temporary, MARKER_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)
+            os.unlink(temporary, dir_fd=root_fd)
+            os.fsync(root_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+        return root / MARKER_NAME
+    except GenerationError:
+        raise
     except (OSError, DurabilityError) as exc:
         raise GenerationError(f"cannot durably write generation marker: {exc}") from exc
-    final = root.lstat()
-    if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
-        raise GenerationError("generation root changed while writing marker")
-    return path
+    finally:
+        os.close(root_fd)
 
 
 def read_marker(root: Path) -> GenerationMarker:
