@@ -1,9 +1,12 @@
 import plistlib
+import sqlite3
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from packaging.version import Version
 
 from iphone_backup.models import VerificationLevel
 from iphone_backup.verification import (
@@ -21,34 +24,107 @@ def make_backup(path: Path, *, encrypted: bool = True) -> Path:
         "Target Identifier": "device-1",
     }))
     (path / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": encrypted}))
-    (path / "Manifest.db").write_bytes(b"encrypted database placeholder")
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE Files (fileID TEXT)")
+    (path / "Manifest.db").write_bytes(connection.serialize())
+    connection.close()
     return path
 
 
-def test_verifier_decrypts_manifest_and_returns_limited_assurance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3):
+    package = types.ModuleType("pyiosbackup")
+    package.__path__ = []
+    backup_module = types.ModuleType("pyiosbackup.backup")
+    keybag_module = types.ModuleType("pyiosbackup.keybag")
+    manifest_plist_module = types.ModuleType("pyiosbackup.manifest_plist")
+    manifest_dbs_package = types.ModuleType("pyiosbackup.manifest_dbs")
+    manifest_dbs_package.__path__ = []
+    sqlite_module = types.ModuleType("pyiosbackup.manifest_dbs.sqlite3")
+    mbdb_module = types.ModuleType("pyiosbackup.manifest_dbs.mbdb")
+    connections = []
+
+    class FakeManifestPlist:
+        def __init__(self, data):
+            self.data = data
+            self.is_encrypted = data["IsEncrypted"]
+            self.product_version = Version("17.0")
+            self.manifest_key = b"manifest-key"
+
+        @classmethod
+        def from_path(cls, path):
+            return cls(plistlib.loads(Path(path).read_bytes()))
+
+    class FakeKeybag:
+        @staticmethod
+        def from_manifest(manifest, password):
+            assert password == "test-secret"
+            return FakeKeybag()
+
+        def decrypt(self, data, key):
+            assert key == b"manifest-key"
+            return data
+
+    class FakeManifestDbSqlite3:
+        pass
+
+    class FakeManifestDbMbdb:
+        @classmethod
+        def from_path(cls, path, manifest, keybag):
+            raise AssertionError("modern test backup should use SQLite")
+
+    class FakeBackup:
+        def __init__(self, path, manifest_db, manifest, status, info, keybag):
+            self.path = path
+            self._manifest_db = manifest_db
+            self.target_identifier = info["Target Identifier"]
+
+        def iter_files(self):
+            return iter([object() for _ in range(file_count)])
+
+    backup_module.Backup = FakeBackup
+    keybag_module.Keybag = FakeKeybag
+    manifest_plist_module.ManifestPlist = FakeManifestPlist
+    sqlite_module.ManifestDbSqlite3 = FakeManifestDbSqlite3
+    mbdb_module.ManifestDbMbdb = FakeManifestDbMbdb
+    package.backup = backup_module
+    package.keybag = keybag_module
+    package.manifest_plist = manifest_plist_module
+    package.manifest_dbs = manifest_dbs_package
+    manifest_dbs_package.sqlite3 = sqlite_module
+    manifest_dbs_package.mbdb = mbdb_module
+
+    for name, module in (
+        ("pyiosbackup", package),
+        ("pyiosbackup.backup", backup_module),
+        ("pyiosbackup.keybag", keybag_module),
+        ("pyiosbackup.manifest_plist", manifest_plist_module),
+        ("pyiosbackup.manifest_dbs", manifest_dbs_package),
+        ("pyiosbackup.manifest_dbs.sqlite3", sqlite_module),
+        ("pyiosbackup.manifest_dbs.mbdb", mbdb_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    real_connect = sqlite3.connect
+
+    def capture_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr("iphone_backup.verification.sqlite3.connect", capture_connect)
+    return connections
+
+
+def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backup_path = make_backup(tmp_path / "backup")
+    connections = install_pyiosbackup(monkeypatch)
     calls = []
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
-        return SimpleNamespace(stdout="test-secret\n")
-
-    class FakeBackup:
-        target_identifier = "device-1"
-
-        @classmethod
-        def from_path(cls, path, password):
-            assert path == backup_path
-            assert password == "test-secret"
-            return cls()
-
-        def iter_files(self):
-            return iter((object(), object(), object()))
+        return SimpleNamespace(stdout="test-secret\\n")
 
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", fake_run)
-    monkeypatch.setitem(sys.modules, "pyiosbackup", SimpleNamespace(Backup=FakeBackup))
     verifier = EncryptedBackupVerifier(VerificationConfig(
         device_udid="device-1",
         secret_tool="/usr/bin/secret-tool",
@@ -59,12 +135,42 @@ def test_verifier_decrypts_manifest_and_returns_limited_assurance(
     assert evidence.manifest_ok is True
     assert evidence.file_count == 3
     assert "payload contents not fully audited" in evidence.details
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
     command, kwargs = calls[0]
     assert command == [
         "/usr/bin/secret-tool", "lookup", "service", "iphone-backup", "device", "device-1"
     ]
     assert kwargs["capture_output"] is True
     assert "test-secret" not in command
+
+
+def test_verifier_closes_in_memory_manifest_when_iteration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    connections = install_pyiosbackup(monkeypatch)
+
+    class BrokenBackup:
+        def __init__(self, path, manifest_db, manifest, status, info, keybag):
+            self.target_identifier = info["Target Identifier"]
+        def iter_files(self):
+            raise RuntimeError("iteration failed")
+
+    monkeypatch.setitem(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+
+    with pytest.raises(VerificationError, match="could not be iterated"):
+        verifier.verify(backup_path)
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
 
 
 def test_verifier_rejects_unencrypted_backup_before_keyring_lookup(
@@ -84,7 +190,7 @@ def test_verifier_rejects_empty_keyring_result(tmp_path: Path, monkeypatch: pyte
     backup_path = make_backup(tmp_path / "backup")
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout="\n"),
+        lambda *args, **kwargs: SimpleNamespace(stdout="\\n"),
     )
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
     with pytest.raises(VerificationError, match="empty backup password"):
