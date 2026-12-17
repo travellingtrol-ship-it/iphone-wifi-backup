@@ -337,6 +337,8 @@ class BackupRunner:
         self.lock.acquire()
         try:
             self.storage_guard.validate()
+            if action == "rollback" and self._backup_writer_process_running():
+                raise TransactionError("backup writer is still running; rollback cannot begin")
             return self.transaction_manager.resolve_operator_state(transaction_id, action)
         finally:
             self.lock.release()
@@ -357,6 +359,8 @@ class BackupRunner:
         writer_stopped = True
         try:
             self.storage_guard.validate()
+            if self._backup_writer_process_running():
+                raise TransactionError("a backup writer is already running; initialization cannot take ownership")
             if self._refuse_missing_journal_with_existing_data():
                 self.logger.critical(
                     "host transaction journal is missing while backup data exists; refusing automatic initialization"
