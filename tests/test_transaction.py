@@ -820,3 +820,48 @@ def test_rollback_checks_full_candidate_identity_before_displacing_source(
     assert read_marker(Path(tx.candidate_path)).slot is Slot.B
     assert Path(tx.candidate_path).is_dir()
     assert not Path(tx.rejected_path).exists()
+
+
+def test_operator_can_confirm_precommit_rollback_to_verified_previous_generation(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    current = store.load().transaction
+    assert current is not None
+    with pytest.raises(NeedsOperatorError):
+        manager._operator(current, "simulated pre-commit ambiguity")
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert store.load().transaction is None
+
+
+def test_operator_can_only_resume_forward_after_commit(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    active_checks = 0
+
+    def flaky_verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("temporary verification failure")
+        return read_marker(path).verification
+
+    manager.verification_runner = flaky_verifier
+    with pytest.raises(NeedsOperatorError):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.operator_resume_phase is TransactionPhase.COMMITTED
+    with pytest.raises(TransactionError, match="cannot be rolled back"):
+        manager.resolve_operator_state(tx.transaction_id, "rollback")
+
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert store.load().transaction is None
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
