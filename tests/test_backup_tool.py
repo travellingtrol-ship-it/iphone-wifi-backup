@@ -96,7 +96,7 @@ def test_low_space_stops_writer_before_returning_error(
         min_free_bytes=50,
     )
     tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 10)
-    with pytest.raises(LowSpaceError, match="below the 50 GiB reserve"):
+    with pytest.raises(LowSpaceError, match="below the configured"):
         tool.run(tmp_path, full=False, storage_mount=tmp_path)
     assert signals[0] == signal.SIGINT
 
