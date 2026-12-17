@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Mapping
 from uuid import UUID
 
-from .durability import atomic_write_json, fsync_directory, open_directory_nofollow
+from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
 
 
 class SettingsAuditError(RuntimeError):
