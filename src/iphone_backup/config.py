@@ -107,11 +107,11 @@ class BackupConfig:
         lock_path = Path(str(required(paths, "lock_path", "paths"))).expanduser()
         executable = Path(str(required(tools, "pymobiledevice3", "tools"))).expanduser()
         secret_tool = str(tools.get("secret_tool", "/usr/bin/secret-tool"))
+        keyring_service = str(tools.get("keyring_service", "iphone-backup"))
         if not Path(secret_tool).is_absolute():
             raise ConfigurationError("tools.secret_tool must be an absolute path")
         if not keyring_service.strip():
             raise ConfigurationError("tools.keyring_service must be non-empty")
-        keyring_service = str(tools.get("keyring_service", "iphone-backup"))
 
         for name, value in (
             ("mountpoint", mountpoint),
