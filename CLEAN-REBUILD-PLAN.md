@@ -125,6 +125,7 @@ Check free space before work and continuously during transfer/copy. Below 50 GiB
 - Alert delivery and daily throttle.
 - Settings-artifact comparison.
 - Restore to this or another compatible iPhone and post-restore checks.
+- For a different target iPhone, complete its initial trust/pairing with this Linux host before the Wi-Fi restore; verify that the restore source UDID and target UDID are handled independently.
 
 No CI result can substitute for these physical tests. Do not claim unattended operation or restore-tested status until the corresponding gates pass.
 
