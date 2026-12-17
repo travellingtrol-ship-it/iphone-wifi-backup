@@ -511,12 +511,31 @@ class TransactionManager:
                     if state.pending_settings_audit is not None:
                         raise TransactionError("a previous committed generation still has a pending settings audit")
                     scheduler = state.scheduler
+                    # Wall clocks can step backwards while a backup is running.
+                    # Scheduler timestamps are monotonic so a verified, installed
+                    # generation cannot become permanently uncommittable.
+                    scheduler_time = max(
+                        value for value in (
+                            now,
+                            scheduler.last_success_at,
+                            scheduler.last_full_a_at,
+                            scheduler.last_full_b_at,
+                        ) if value is not None
+                    )
                     scheduler = replace(
                         scheduler,
-                        last_success_at=now,
+                        last_success_at=scheduler_time,
                         last_slot=tx.slot,
-                        last_full_a_at=now if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at,
-                        last_full_b_at=now if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at,
+                        last_full_a_at=(
+                            max(now, scheduler.last_full_a_at)
+                            if tx.full_backup and tx.slot is Slot.A
+                            else scheduler.last_full_a_at
+                        ),
+                        last_full_b_at=(
+                            max(now, scheduler.last_full_b_at)
+                            if tx.full_backup and tx.slot is Slot.B
+                            else scheduler.last_full_b_at
+                        ),
                         pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
                     )
                     return PersistentState(
