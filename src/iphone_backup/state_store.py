@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .durability import DurabilityError, atomic_write_json
+from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
 from .models import PersistentState
 
 
@@ -43,48 +43,60 @@ class StateStore:
     @contextmanager
     def _lock(self, exclusive: bool) -> Iterator[None]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        parent_fd = -1
+        fd = -1
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(self.lock_path, flags, 0o600)
-        except OSError as exc:
-            raise StateStoreError(f"cannot open state lock: {exc}") from exc
-        try:
+            parent_fd = open_directory_nofollow(self.path.parent)
+            fd = os.open(self.lock_path.name, flags, 0o600, dir_fd=parent_fd)
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise StateStoreError("state lock must be a single-link regular file")
             fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
             yield
+        except StateStoreError:
+            raise
         except OSError as exc:
             raise StateStoreError(f"state lock operation failed: {exc}") from exc
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            if fd >= 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
     def _read_unlocked(self) -> PersistentState | None:
         try:
-            info = self.path.lstat()
-        except FileNotFoundError:
-            return None
+            parent_fd = open_directory_nofollow(self.path.parent)
         except OSError as exc:
-            raise StateStoreError(f"cannot inspect state file: {exc}") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise StateCorruptError("state path must be a single-link regular file")
-        if info.st_size > MAX_STATE_BYTES:
-            raise StateCorruptError("state file exceeds the maximum permitted size")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            raise StateStoreError(f"cannot safely open state directory: {exc}") from exc
         try:
-            fd = os.open(self.path, flags)
-            with os.fdopen(fd, "rb") as stream:
-                opened = os.fstat(stream.fileno())
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                    raise StateCorruptError("state file changed while opening")
-                raw = stream.read(MAX_STATE_BYTES + 1)
-        except StateCorruptError:
-            raise
-        except OSError as exc:
-            raise StateStoreError(f"cannot read state file: {exc}") from exc
+            try:
+                info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise StateStoreError(f"cannot inspect state file: {exc}") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StateCorruptError("state path must be a single-link regular file")
+            if info.st_size > MAX_STATE_BYTES:
+                raise StateCorruptError("state file exceeds the maximum permitted size")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(self.path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise StateCorruptError("state file changed while opening")
+                    raw = stream.read(MAX_STATE_BYTES + 1)
+            except StateCorruptError:
+                raise
+            except OSError as exc:
+                raise StateStoreError(f"cannot read state file: {exc}") from exc
+        finally:
+            os.close(parent_fd)
         if len(raw) > MAX_STATE_BYTES:
             raise StateCorruptError("state file exceeds the maximum permitted size")
         try:
