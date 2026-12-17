@@ -426,7 +426,7 @@ class BackupRunner:
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
             candidate_parent = self.config.backup_root / ".staging" / transaction_id
-            candidate_path = candidate_parent / device_udid
+            candidate_path = candidate_parent / device.udid
             rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_udid
             rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_udid
             quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_udid
