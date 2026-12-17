@@ -252,3 +252,24 @@ def test_sigterm_during_writer_started_callback_is_deferred_until_callback_retur
         ("stop", process.pid),
         ("stopped", None),
     ]
+
+
+def test_successful_process_exit_after_deadline_is_reported_as_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987660, 0)
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    times = iter([0.0, 2.0])
+    config = BackupToolConfig(
+        executable=executable(tmp_path),
+        device_udid="device-1",
+        timeout_seconds=1,
+    )
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        monotonic=lambda: next(times),
+    )
+    with pytest.raises(BackupTimeoutError, match="exceeded 1 seconds"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)

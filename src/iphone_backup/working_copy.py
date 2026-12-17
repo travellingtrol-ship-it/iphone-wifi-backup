@@ -62,8 +62,9 @@ class WorkingCopyBuilder:
             if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
                 raise WorkingCopyError("incremental source must be a real directory")
             root_fd = os.open(source, directory_flags)
-            backup_root_fd = os.open(self.backup_root, directory_flags)
+            backup_root_fd = -1
             try:
+                backup_root_fd = os.open(self.backup_root, directory_flags)
                 opened_root = os.fstat(root_fd)
                 if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
                     raise WorkingCopyError("incremental source changed while measuring")
@@ -114,7 +115,8 @@ class WorkingCopyBuilder:
                 walk(root_fd, source)
                 return total, regular_files
             finally:
-                os.close(backup_root_fd)
+                if backup_root_fd >= 0:
+                    os.close(backup_root_fd)
                 os.close(root_fd)
         except WorkingCopyError:
             raise

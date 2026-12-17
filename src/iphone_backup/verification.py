@@ -52,6 +52,17 @@ class EncryptedBackupVerifier:
         """Return the encryption secret from Secret Service, never from config or argv."""
         return self._password()
 
+    @staticmethod
+    def _new_manifest_connection() -> sqlite3.Connection:
+        """Keep SQLite sort/temp pages in RAM; never spill decrypted manifest data to disk."""
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("PRAGMA temp_store=MEMORY")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
     def _password(self) -> str:
         command = [
             self._secret_tool_path(),
@@ -75,6 +86,8 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"keyring lookup failed with exit status {exc.returncode}") from exc
         except OSError as exc:
             raise VerificationError(f"cannot execute secret-tool: {exc}") from exc
+        except UnicodeError as exc:
+            raise VerificationError("keyring returned invalid text") from exc
         password = result.stdout.rstrip("\r\n")
         if not password:
             raise VerificationError("keyring returned an empty backup password")
@@ -148,7 +161,7 @@ class EncryptedBackupVerifier:
                 decrypted = (backup_directory / "Manifest.db").read_bytes()
                 if parsed_manifest.is_encrypted:
                     decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
-                connection = sqlite3.connect(":memory:")
+                connection = self._new_manifest_connection()
                 connection.row_factory = sqlite3.Row
                 try:
                     if not hasattr(connection, "deserialize"):

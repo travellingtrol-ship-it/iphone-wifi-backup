@@ -232,6 +232,12 @@ class PymobiledeviceBackupTool:
                     raise BackupInterruptedError(
                         f"backup interrupted by signal {pending_signal}"
                     )
+                now = self.monotonic()
+                if now - started >= self.config.timeout_seconds:
+                    stop_and_notify()
+                    raise BackupTimeoutError(
+                        f"backup exceeded {self.config.timeout_seconds} seconds"
+                    )
                 return_code = process.poll()
                 if return_code is not None:
                     if _group_exists(process.pid):
@@ -250,13 +256,6 @@ class PymobiledeviceBackupTool:
                         raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
                     return return_code
 
-                now = self.monotonic()
-                if now - started >= self.config.timeout_seconds:
-                    stop_and_notify()
-                    raise BackupTimeoutError(
-                        f"backup exceeded {self.config.timeout_seconds} seconds"
-                    )
-
                 if now >= next_space_check:
                     try:
                         free = self.free_space_probe(storage_mount)
@@ -269,7 +268,8 @@ class PymobiledeviceBackupTool:
                             f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
-                self.sleeper(self.config.poll_interval_seconds)
+                remaining = max(0.0, self.config.timeout_seconds - (now - started))
+                self.sleeper(min(self.config.poll_interval_seconds, remaining))
         except BaseException:
             # Even on exceptional paths, persist STOPPED only after the process
             # leader is reaped and the complete session process group is gone.

@@ -201,3 +201,14 @@ def test_config_rejects_lock_path_collisions_and_nested_paths(
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="dedicated file"):
         BackupConfig.load(path)
+
+
+def test_config_rejects_relative_paths_before_canonicalization(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        f'mountpoint = "{tmp_path}/external"',
+        'mountpoint = "external"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="mountpoint must be an absolute path"):
+        BackupConfig.load(path)

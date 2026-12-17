@@ -273,3 +273,30 @@ def test_working_copy_keeps_readonly_source_directories_writable_for_writer(tmp_
     assert (destination / "nested").stat().st_mode & 0o300 == 0o300
     (destination / "nested" / "writer-can-update").write_text("ok")
     assert (destination / "nested" / "writer-can-update").read_text() == "ok"
+
+
+def test_measure_source_closes_source_fd_when_backup_root_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+
+    root = tmp_path / "ssd"
+    source = root / "Backup-A" / "device"
+    source.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, tmp_path, min_free_bytes=1)
+    real_open = working_copy_module.os.open
+    opened = []
+
+    def fail_backup_root_open(path, flags, *args, **kwargs):
+        if Path(path) == root:
+            raise OSError("simulated backup-root open failure")
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(working_copy_module.os, "open", fail_backup_root_open)
+    with pytest.raises(WorkingCopyError, match="estimate incremental source"):
+        builder.estimate_bytes(source)
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])

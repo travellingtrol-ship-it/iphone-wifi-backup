@@ -106,7 +106,7 @@ class StateStore:
             raise StateCorruptError("state document must be a JSON object")
         try:
             return PersistentState.from_dict(data)
-        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
             raise StateCorruptError(f"state document violates its schema: {exc}") from exc
 
     def has_persisted_state(self) -> bool:

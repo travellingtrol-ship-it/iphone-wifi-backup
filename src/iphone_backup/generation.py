@@ -161,6 +161,8 @@ def write_marker(root: Path, marker: GenerationMarker) -> Path:
         else:
             raise GenerationError("generation marker already exists")
         payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(payload) > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
         file_fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),

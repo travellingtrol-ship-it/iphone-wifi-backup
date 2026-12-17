@@ -9,6 +9,7 @@ from iphone_backup.generation import (
     GenerationError,
     GenerationMarker,
     MARKER_NAME,
+    MAX_MARKER_BYTES,
     read_marker,
     require_generation,
     write_marker,
@@ -158,3 +159,25 @@ def test_marker_publication_crash_window_leaves_single_link_recoverable_marker(
     assert marker_path.stat().st_nlink == 1
     assert read_marker(root) == expected
     assert not list(root.glob(f".{MARKER_NAME}.*.tmp"))
+
+
+def test_write_marker_rejects_oversized_payload_before_publication(tmp_path: Path) -> None:
+    root = tmp_path / "generation"
+    root.mkdir()
+    original = marker()
+    oversized = GenerationMarker(
+        generation_uuid=original.generation_uuid,
+        transaction_id=original.transaction_id,
+        slot=original.slot,
+        device_udid=original.device_udid,
+        backup_format=original.backup_format,
+        tool_version="x" * (MAX_MARKER_BYTES + 100),
+        created_at=original.created_at,
+        full_backup=original.full_backup,
+        parent_uuid=None,
+        verification=original.verification,
+        durability=None,
+    )
+    with pytest.raises(GenerationError, match="exceeds maximum size"):
+        write_marker(root, oversized)
+    assert not (root / MARKER_NAME).exists()

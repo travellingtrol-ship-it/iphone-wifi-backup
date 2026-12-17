@@ -241,3 +241,11 @@ def test_verifier_rejects_backup_from_different_iphone(
     ))
     with pytest.raises(VerificationError, match="does not identify the expected iPhone"):
         verifier.verify(backup_path)
+
+
+def test_manifest_sqlite_temp_store_is_memory_only() -> None:
+    connection = EncryptedBackupVerifier._new_manifest_connection()
+    try:
+        assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
+    finally:
+        connection.close()
