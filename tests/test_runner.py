@@ -13,6 +13,7 @@ from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
 from iphone_backup.runner import BackupRunner
+from iphone_backup.transaction import TransactionError
 
 
 class FakeStorageGuard:
