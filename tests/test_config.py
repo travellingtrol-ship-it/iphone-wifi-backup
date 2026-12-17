@@ -76,6 +76,7 @@ def test_config_requires_email_sender_and_recipient_together(tmp_path: Path) -> 
         ('min_free_gib = "fifty"', "min_free_gib"),
         ('backup_timeout_seconds = "forever"', "backup_timeout_seconds"),
         ('discovery_timeout_seconds = "soon"', "discovery_timeout_seconds"),
+        ('space_check_interval_seconds = nan', "space_check_interval_seconds"),
     ],
 )
 def test_config_reports_malformed_numeric_values(
