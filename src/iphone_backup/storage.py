@@ -2,11 +2,18 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Iterable
 
 from .durability import DurabilityError, fsync_directory
+
+
+
+def _decode_mountinfo_path(value: str) -> str:
+    """Decode Linux mountinfo octal escapes without reinterpreting UTF-8 bytes."""
+    return re.sub(r"\\\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
 
 
 class StorageIdentityError(RuntimeError):
@@ -55,7 +62,7 @@ class StorageGuard:
                     fields = line.split()
                     if len(fields) < 10 or "-" not in fields:
                         continue
-                    mounted_path = bytes(fields[4], "utf-8").decode("unicode_escape")
+                    mounted_path = _decode_mountinfo_path(fields[4])
                     if mounted_path == mountpoint:
                         separator = fields.index("-")
                         filesystem_type = fields[separator + 1]
