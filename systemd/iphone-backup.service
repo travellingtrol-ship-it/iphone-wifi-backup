@@ -9,6 +9,6 @@ Environment=XDG_RUNTIME_DIR=%t
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 UMask=0077
 KillMode=mixed
-TimeoutStartSec=9h
+TimeoutStartSec=infinity
 TimeoutStopSec=65s
 SendSIGKILL=yes
