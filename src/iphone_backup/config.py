@@ -160,9 +160,13 @@ class BackupConfig:
         if notification_config.ntfy_server:
             try:
                 parsed_ntfy = urlparse(notification_config.ntfy_server)
+                ntfy_hostname = parsed_ntfy.hostname
+                ntfy_port = parsed_ntfy.port
             except ValueError as exc:
                 raise ConfigurationError("notifications.ntfy_server is malformed") from exc
-            if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or parsed_ntfy.username or parsed_ntfy.password
+            if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or not ntfy_hostname
+                    or (ntfy_port is not None and not 1 <= ntfy_port <= 65535)
+                    or parsed_ntfy.username or parsed_ntfy.password
                     or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
                 raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
         if notification_config.ntfy_topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", notification_config.ntfy_topic):
