@@ -69,3 +69,16 @@ def test_durable_candidate_records_barrier_evidence(tmp_path: Path) -> None:
     assert evidence["method"] == "fsync-files-and-directories+syncfs"
     assert evidence["regular_files"] == 1
     assert isinstance(evidence["completed_unix_ns"], int)
+
+
+def test_atomic_write_json_refuses_symlinked_parent_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        atomic_write_json(internal / "state" / "state.json", {"phase": "COMMITTED"})
+
+    assert list(outside.iterdir()) == []
