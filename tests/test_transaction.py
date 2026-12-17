@@ -450,6 +450,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
     assert candidate.is_dir()
     assert manager.abort_preparing(writer_stopped=True) == "aborted"
     assert not candidate.exists()
+    assert not candidate.parent.exists()
     assert store.load().transaction is None
     assert store.load().scheduler.pending_slot is Slot.A
 
