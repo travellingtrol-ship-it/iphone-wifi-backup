@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -33,9 +35,26 @@ class AlertService:
     def _channel_deliveries(self) -> dict[str, datetime]:
         path = self.state_store.path.with_name("alert-delivery.json")
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            info = path.lstat()
         except FileNotFoundError:
             return {}
+        except OSError as exc:
+            raise RuntimeError("alert delivery state cannot be inspected safely") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("alert delivery state must be a single-link regular file")
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("alert delivery state changed while opening")
+                raw_bytes = stream.read(65537)
+            if len(raw_bytes) > 65536:
+                raise RuntimeError("alert delivery state exceeds its size limit")
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except RuntimeError:
+            raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise RuntimeError("alert delivery state cannot be read safely") from exc
         if not isinstance(raw, dict) or raw.get("schema_version") != 1:
