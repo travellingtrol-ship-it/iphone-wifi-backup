@@ -148,9 +148,11 @@ class NotificationDispatcher:
         self.email = email
         self.iphone = iphone
 
-    def send(self, notification: Notification) -> list[ChannelResult]:
+    def send(self, notification: Notification, *, channels: set[str] | None = None) -> list[ChannelResult]:
         results: list[ChannelResult] = []
         for name, channel in (("email", self.email), ("iphone", self.iphone)):
+            if channels is not None and name not in channels:
+                continue
             if channel is None:
                 results.append(ChannelResult(name, False, "channel is not configured"))
                 continue
