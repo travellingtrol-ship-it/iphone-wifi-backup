@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from iphone_backup.durability import fsync_directory
-from iphone_backup.generation import GenerationMarker, read_marker, write_marker
+from iphone_backup.generation import GenerationMarker, read_marker, update_marker, write_marker
 from iphone_backup.models import (
     DurabilityEvidence,
     PersistentState,
@@ -729,3 +729,94 @@ def test_begin_preparing_rejects_candidate_outside_private_staging_layout(
 
     with pytest.raises(TransactionError, match="transaction-private"):
         manager._staging_root(malicious)
+
+
+def test_unverifiable_installed_candidate_rolls_back_only_after_previous_reverifies(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+
+    def verifier(path: Path, device_udid: str):
+        if Path(path) == Path(tx.active_path):
+            raise RuntimeError("candidate manifest is unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+
+    assert manager.promote() == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_success_at is None
+
+
+def test_postcommit_verification_failure_persists_needs_operator_and_preserves_previous(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    active_checks = 0
+
+    def verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("committed manifest became unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+    with pytest.raises(NeedsOperatorError, match="committed active generation"):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert state.scheduler.last_success_at is not None
+    assert read_marker(Path(tx.rollback_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_invalid_staged_candidate_is_rejected_before_previous_generation_is_parked(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    marker_path = Path(tx.candidate_path) / ".iphone-backup-generation.json"
+    marker_path.write_text("{corrupt")
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.previous_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_rollback_checks_full_candidate_identity_before_displacing_source(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    marker = read_marker(Path(tx.candidate_path))
+    update_marker(
+        Path(tx.candidate_path),
+        replace(marker, slot=Slot.B),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.candidate_path)).slot is Slot.B
+    assert Path(tx.candidate_path).is_dir()
+    assert not Path(tx.rejected_path).exists()
