@@ -170,6 +170,17 @@ class BackupRunner:
             )
         )
 
+    @staticmethod
+    def _marker_entry_present(marker_path: Path) -> bool:
+        try:
+            marker_path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # An unreadable marker path is ambiguous; preserving staging is safer.
+            return True
+
     def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
         current = self.state_store.load().transaction
         if current is None or current.phase is not TransactionPhase.PREPARING:
@@ -179,7 +190,7 @@ class BackupRunner:
             return
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
             marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
-            if marker.exists() or marker.is_symlink():
+            if self._marker_entry_present(marker):
                 # Marker publication may have succeeded even if registration or
                 # its final state write failed. Preserve the candidate so restart
                 # can revalidate and complete registration idempotently.
@@ -219,7 +230,7 @@ class BackupRunner:
             return None
         candidate = Path(current.candidate_path)
         marker = candidate / ".iphone-backup-generation.json"
-        if marker.exists() or marker.is_symlink():
+        if self._marker_entry_present(marker):
             if current.writer_state is not WriterState.STOPPED:
                 self.logger.critical("candidate marker exists without persisted writer-stop confirmation")
                 return "writer-state-unknown"
