@@ -47,6 +47,11 @@ def _parser() -> argparse.ArgumentParser:
     resolve.add_argument("--transaction-id", required=True)
     resolve.add_argument("--confirm-transaction-id", required=True)
     resolve.add_argument("--action", choices=("resume", "rollback"), required=True)
+    initialize = subparsers.add_parser(
+        "initialize", help="verify existing A/B generations and create the first state journal"
+    )
+    initialize.add_argument("--confirm-device-udid", required=True)
+    initialize.add_argument("--confirm-backup-root", required=True)
     return parser
 
 
@@ -191,6 +196,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         return _status(config)
+    if args.command == "initialize":
+        try:
+            result = BackupRunner(config).initialize_state(
+                confirm_device_udid=args.confirm_device_udid,
+                confirm_backup_root=args.confirm_backup_root,
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Initialization failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Initialization failed: {type(exc).__name__}")
+            return 2
+        print(f"Initialization result: {result}")
+        return 0
     if args.command == "resolve":
         if args.transaction_id != args.confirm_transaction_id:
             print("Transaction resolution refused: the confirmation ID does not match.")
