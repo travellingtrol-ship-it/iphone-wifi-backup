@@ -78,6 +78,32 @@ class SettingsAudit:
         self.snapshot_path = self.state_directory / "settings-snapshot.json"
         self.log_path = self.state_directory / "settings-changes.jsonl"
 
+    def _ensure_state_directory(self) -> None:
+        """Create the audit directory with a durable parent entry and no symlink traversal."""
+        parent_fd = -1
+        child_fd = -1
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parent_fd = open_directory_nofollow(self.state_directory.parent)
+            created = False
+            try:
+                os.mkdir(self.state_directory.name, mode=0o700, dir_fd=parent_fd)
+                created = True
+            except FileExistsError:
+                pass
+            child_fd = os.open(self.state_directory.name, flags, dir_fd=parent_fd)
+            if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                raise SettingsAuditError("settings audit state path is not a real directory")
+            if created:
+                os.fsync(parent_fd)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot create or durably open settings audit directory: {exc}") from exc
+        finally:
+            if child_fd >= 0:
+                os.close(child_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
     def _read_snapshot_document(self) -> dict | None:
         try:
             parent_fd = open_directory_nofollow(self.snapshot_path.parent)
@@ -272,6 +298,7 @@ class SettingsAudit:
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise SettingsAuditError("captured_at must be timezone-aware")
         current = filter_settings_inventory(entries)
+        self._ensure_state_directory()
         self._reconcile_snapshot_from_log()
         has_previous = self.snapshot_path.exists()
         previous = self._read_previous()
