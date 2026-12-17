@@ -39,15 +39,27 @@ def test_ensure_directory_creates_nested_paths(tmp_path: Path) -> None:
     assert result.is_dir()
 
 
-def test_durable_rename_moves_directory_and_flushes_namespace(tmp_path: Path) -> None:
+def test_durable_rename_moves_directory_and_flushes_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "ssd"
     (root / "source").mkdir(parents=True)
     (root / "source" / "payload").write_text("data")
     ensure_directory(root, root / ".rollback")
     destination = root / ".rollback" / "generation"
+    real_fsync = os.fsync
+    synced = []
+
+    def record_fsync(fd: int) -> None:
+        synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", record_fsync)
     durable_rename(root, root / "source", destination)
     assert not (root / "source").exists()
     assert (destination / "payload").read_text() == "data"
+    assert root in synced
+    assert destination.parent in synced
 
 
 def test_durable_rename_rejects_existing_destination(tmp_path: Path) -> None:
@@ -141,10 +153,11 @@ def test_durable_rename_does_not_replace_destination_created_after_precheck(
     (source / "payload").write_text("original")
     destination = root / "destination"
     real_rename = storage_module._rename_noreplace
+    seen = {}
 
     def create_destination_then_rename(src_fd, src_name, dst_fd, dst_name):
         destination.mkdir()
-        (destination / "keep").write_text("foreign")
+        seen["destination_inode"] = destination.stat().st_ino
         return real_rename(src_fd, src_name, dst_fd, dst_name)
 
     monkeypatch.setattr(storage_module, "_rename_noreplace", create_destination_then_rename)
@@ -152,7 +165,9 @@ def test_durable_rename_does_not_replace_destination_created_after_precheck(
         durable_rename(root, source, destination)
 
     assert (source / "payload").read_text() == "original"
-    assert (destination / "keep").read_text() == "foreign"
+    assert destination.is_dir()
+    assert list(destination.iterdir()) == []
+    assert destination.stat().st_ino == seen["destination_inode"]
 
 
 def test_durable_rename_restores_entry_if_source_name_is_exchanged(
