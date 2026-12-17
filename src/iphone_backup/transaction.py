@@ -335,6 +335,13 @@ class TransactionManager:
             raise TransactionError(
                 "manual writer-stop confirmation is only valid when startup began but no process group was persisted"
             )
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            tx = replace(
+                tx,
+                phase=TransactionPhase.PREPARING,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
         self._persist(replace(tx, writer_state=WriterState.STOPPED))
 
     def mark_writer_running(self, transaction_id: str, process_group_id: int) -> None:
