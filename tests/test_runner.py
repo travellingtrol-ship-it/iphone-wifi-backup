@@ -73,8 +73,9 @@ class FakeBackupTool:
 class FakeWorkingCopyBuilder:
     calls = []
 
-    def __init__(self, backup_root, storage_mount, *, min_free_bytes):
+    def __init__(self, backup_root, storage_mount, *, min_free_bytes, **kwargs):
         self.backup_root = backup_root
+        self.free_space_probe = kwargs.get("free_space_probe")
 
     def build(self, source, destination):
         self.calls.append((Path(source), Path(destination)))
