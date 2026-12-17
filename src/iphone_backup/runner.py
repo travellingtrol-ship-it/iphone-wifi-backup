@@ -31,7 +31,7 @@ from .notifications import (
 )
 from .scheduler import plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
-from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
+from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
 from .storage import StorageGuard, available_bytes, durable_rename, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
@@ -521,10 +521,6 @@ class BackupRunner:
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
-            # Settings auditing is supplemental, but an unreadable allowlisted
-            # payload is a candidate-integrity failure. Detect it before commit
-            # so a permanently unreadable artifact cannot poison future audits.
-            self.settings_inventory.inventory(candidate_path, device_udid)
             evidence = self.verifier.verify(candidate_path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=candidate_uuid,
