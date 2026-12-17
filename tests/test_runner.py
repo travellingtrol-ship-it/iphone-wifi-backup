@@ -663,3 +663,34 @@ def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
 
     assert runner.run_once(now) == "failed"
     assert alert_calls == [now]
+
+
+def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+    original_register = runner.transaction_manager.register_candidate
+
+    def fail_registration(tx):
+        raise TransactionError("simulated journal registration failure")
+
+    monkeypatch.setattr(runner.transaction_manager, "register_candidate", fail_registration)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    assert runner.run_once(now) == "failed"
+
+    state = runner.state_store.load()
+    assert state.transaction is not None
+    assert state.transaction.phase is TransactionPhase.PREPARING
+    assert state.transaction.writer_state is WriterState.STOPPED
+    candidate = Path(state.transaction.candidate_path)
+    assert read_marker(candidate).generation_uuid == state.transaction.candidate_uuid
+
+    monkeypatch.setattr(runner.transaction_manager, "register_candidate", original_register)
+    result = runner.run_once(now + timedelta(minutes=1))
+
+    assert result == "recovered:committed"
+    assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
+    assert runner.state_store.load().transaction is None
