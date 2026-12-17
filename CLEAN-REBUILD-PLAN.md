@@ -22,6 +22,7 @@ The new implementation is a small Python package with explicit interfaces and a 
 - Below 50 GiB free, stop/postpone safely. At 50–100 GiB, proceed with a once-daily warning. At or above 100 GiB, no storage warning.
 - One shared once-daily throttle for email and iPhone alerts below 100 GiB.
 - Warn once daily if more than ten days pass without a successful full backup.
+- Requirement interaction to confirm before installation: full refreshes are scheduled quarterly, while the full-age warning threshold is ten days. Under that literal policy, the warning remains due for most of each quarter (subject to the once-daily throttle); this implementation preserves the stated threshold rather than silently changing it.
 - Detect the device when available and retry a pending backup opportunity; a failed/unavailable run never advances schedule credit.
 - Maintain dated run, verification and identifiable settings-change records. Do not imply that iOS exposes a universal settings-change history.
 - Provide an encrypted-backup restore workflow, but claim restore-tested only after a physical restore and post-restore checks.
