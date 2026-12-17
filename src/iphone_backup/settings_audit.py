@@ -92,8 +92,9 @@ class SettingsAudit:
             except FileExistsError:
                 pass
             child_fd = os.open(self.state_directory.name, flags, dir_fd=parent_fd)
-            if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
-                raise SettingsAuditError("settings audit state path is not a real directory")
+            child_info = os.fstat(child_fd)
+            if not stat.S_ISDIR(child_info.st_mode) or child_info.st_mode & 0o077:
+                raise SettingsAuditError("settings audit directory must be a private mode-0700 directory")
             if created:
                 os.fsync(parent_fd)
         except (OSError, DurabilityError) as exc:
@@ -316,8 +317,11 @@ class SettingsAudit:
                 raise SettingsAuditError("generation UUID was already audited with a different inventory")
             self._reconcile_snapshot_from_log()
             logged_changes = existing.get("changes")
-            if not isinstance(logged_changes, list) or not all(isinstance(item, dict) for item in logged_changes):
-                raise SettingsAuditError("existing generation audit record has invalid changes")
+            if (existing.get("schema_version") != 1
+                    or not isinstance(existing.get("captured_at"), str)
+                    or not isinstance(logged_changes, list)
+                    or not all(isinstance(item, dict) for item in logged_changes)):
+                raise SettingsAuditError("existing generation audit record has invalid schema or changes")
             return logged_changes
 
         record = {
