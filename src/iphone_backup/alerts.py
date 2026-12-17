@@ -74,7 +74,7 @@ class AlertService:
         priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
         results = self.dispatcher.send(Notification(
             "iPhone backup maintenance warning",
-            "\\n".join(parts),
+            "\n".join(parts),
             priority,
         ))
         if any(result.delivered for result in results):
@@ -106,7 +106,7 @@ class AlertService:
         if not assessment.alert_due or self._already_sent_today(state, now):
             return []
         body = (
-            f"{assessment.reason}.\\n"
+            f"{assessment.reason}.\n"
             "A successful full backup is required to refresh the A/B recovery set."
         )
         results = self.dispatcher.send(Notification("iPhone backup full refresh overdue", body, 3))
