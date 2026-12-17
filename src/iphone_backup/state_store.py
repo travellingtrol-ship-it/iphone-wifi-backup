@@ -56,7 +56,7 @@ class StateStore:
             yield
         except StateStoreError:
             raise
-        except OSError as exc:
+        except (OSError, DurabilityError) as exc:
             raise StateStoreError(f"state lock operation failed: {exc}") from exc
         finally:
             if fd >= 0:
@@ -70,7 +70,7 @@ class StateStore:
     def _read_unlocked(self) -> PersistentState | None:
         try:
             parent_fd = open_directory_nofollow(self.path.parent)
-        except OSError as exc:
+        except (OSError, DurabilityError) as exc:
             raise StateStoreError(f"cannot safely open state directory: {exc}") from exc
         try:
             try:
