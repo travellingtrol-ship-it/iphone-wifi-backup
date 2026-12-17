@@ -21,7 +21,7 @@ from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
-from .models import PersistentState, Slot, TransactionPhase, TransactionRecord
+from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord
 from .monitor import assess_storage
 from .notifications import (
     EmailNotifier,
@@ -33,7 +33,7 @@ from .scheduler import plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
 from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
-from .storage import StorageGuard, available_bytes, ensure_directory
+from .storage import StorageGuard, available_bytes, durable_rename, ensure_directory
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
@@ -106,6 +106,22 @@ class BackupRunner:
         """Revalidate the configured external SSD identity at every transfer poll."""
         self.storage_guard.validate()
         return available_bytes(path)
+
+    def _normalize_backup_directory(self, candidate_parent: Path, discovered_udid: str) -> Path:
+        """Normalize the tool-created UDID directory to the configured canonical spelling."""
+        expected = candidate_parent / self.config.device_udid
+        actual = candidate_parent / discovered_udid
+        if actual == expected:
+            return expected
+        actual_exists = self._path_exists(actual)
+        expected_exists = self._path_exists(expected)
+        if actual_exists and expected_exists:
+            raise BackupToolError("pymobiledevice3 created both case-variant device directories")
+        if actual_exists:
+            durable_rename(self.config.backup_root, actual, expected)
+        elif not expected_exists:
+            raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+        return expected
 
     def _tool_version(self) -> str:
         try:
@@ -455,7 +471,8 @@ class BackupRunner:
                 writer_stopped = True
                 raise
 
-            if not self._path_exists(candidate_path) or candidate_path.is_symlink() or not candidate_path.is_dir():
+            candidate_path = self._normalize_backup_directory(candidate_parent, device.udid)
+            if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
             evidence = self.verifier.verify(candidate_path, device_udid)
