@@ -10,6 +10,7 @@ from iphone_backup.storage import (
     durable_rename,
     ensure_directory,
     path_under_root,
+    safe_remove_tree,
 )
 
 
@@ -90,3 +91,36 @@ def test_durable_rename_rejects_destination_parent_replaced_with_symlink(
 
     assert (source / "payload").read_text() == "data"
     assert not (outside / "generation").exists()
+
+
+def test_safe_remove_tree_removes_nested_staging_tree(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    (target / "nested").mkdir(parents=True)
+    (target / "nested" / "payload").write_text("partial")
+    safe_remove_tree(root, target)
+    assert not target.exists()
+
+
+def test_safe_remove_tree_rejects_symlink_without_following_it(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    target.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("safe")
+    (target / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError, match="unsafe entry"):
+        safe_remove_tree(root, target)
+    assert (outside / "keep").read_text() == "safe"
+
+
+def test_ensure_directory_rejects_symlink_component(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError):
+        ensure_directory(root, root / "link" / "new")
+    assert not (outside / "new").exists()
