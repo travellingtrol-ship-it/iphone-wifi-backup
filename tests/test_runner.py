@@ -327,7 +327,17 @@ def test_runner_retries_pending_settings_audit_before_due_check(
         ),
     )
     pref = "HomeDomain/Library/Preferences/settings.plist"
-    runner.settings_inventory.inventory = lambda path, udid: {pref: "a" * 64}
+    attempts = 0
+
+    def inventory(path, udid):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            from iphone_backup.settings_inventory import SettingsInventoryError
+            raise SettingsInventoryError("simulated inventory interruption")
+        return {pref: "a" * 64}
+
+    runner.settings_inventory.inventory = inventory
     runner.state_store.save(
         PersistentState(
             scheduler=SchedulerState(last_success_at=now, last_slot=Slot.A),
@@ -341,10 +351,15 @@ def test_runner_retries_pending_settings_audit_before_due_check(
         expected_revision=None,
     )
 
+    first_result = runner.run_once(now)
+    assert first_result == "settings-audit-pending"
+    assert runner.state_store.load().pending_settings_audit is not None
+
     result = runner.run_once(now)
 
     assert result == "not-due"
     assert runner.state_store.load().pending_settings_audit is None
+    assert attempts == 2
     records = [json.loads(line) for line in runner.settings_audit.log_path.read_text().splitlines()]
     assert len(records) == 1
     assert records[0]["generation_uuid"] == generation
