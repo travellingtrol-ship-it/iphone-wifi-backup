@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+import os
 from typing import Callable
 from uuid import uuid4
 
@@ -41,6 +42,13 @@ class LegacyGenerationAdopter:
             raise AdoptionError("legacy generation must be a real directory")
 
         filesystem_type = self.storage_guard.validate()
+        try:
+            root_info = self.backup_root.stat()
+            generation_info = path.stat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect backup filesystem identity: {exc}") from exc
+        if generation_info.st_dev != root_info.st_dev or os.path.ismount(path):
+            raise AdoptionError("legacy generation is a mountpoint or resides on another filesystem")
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
