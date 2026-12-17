@@ -92,7 +92,7 @@ class BackupConfig:
                 raise ConfigurationError(f"missing [{section_name}] {key}")
             return table[key]
 
-        udid = str(required(device, "udid", "device"))
+        udid = str(required(device, "udid", "device")).upper()
         fs_uuid = str(required(storage, "filesystem_uuid", "storage"))
         if not _UDID.fullmatch(udid):
             raise ConfigurationError("device UDID has an invalid format")
