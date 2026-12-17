@@ -118,9 +118,11 @@ class WorkingCopyBuilder:
             fsync_directory(destination.parent)
             src_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
             dst_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            src_fd = os.open(source, src_flags)
-            dst_fd = os.open(destination, dst_flags)
+            src_fd = -1
+            dst_fd = -1
             try:
+                src_fd = os.open(source, src_flags)
+                dst_fd = os.open(destination, dst_flags)
                 src_opened = os.fstat(src_fd)
                 if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                     raise WorkingCopyError("incremental source changed while opening")
@@ -137,8 +139,10 @@ class WorkingCopyBuilder:
                 os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                 os.fsync(dst_fd)
             finally:
-                os.close(src_fd)
-                os.close(dst_fd)
+                if dst_fd >= 0:
+                    os.close(dst_fd)
+                if src_fd >= 0:
+                    os.close(src_fd)
             final_size, final_files = self._measure_source(source)
             if copied != estimated or count != expected_files or (final_size, final_files) != (estimated, expected_files):
                 raise WorkingCopyError(
@@ -172,17 +176,19 @@ class WorkingCopyBuilder:
                 raise WorkingCopyError(f"unsafe source entry during copy: {name}")
             if stat.S_ISDIR(source_info.st_mode):
                 os.mkdir(name, mode=stat.S_IMODE(source_info.st_mode), dir_fd=destination_fd)
-                child_source = os.open(
-                    name,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=source_fd,
-                )
-                child_destination = os.open(
-                    name,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=destination_fd,
-                )
+                child_source = -1
+                child_destination = -1
                 try:
+                    child_source = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=source_fd,
+                    )
+                    child_destination = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=destination_fd,
+                    )
                     opened = os.fstat(child_source)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                         raise WorkingCopyError(f"source directory changed during copy: {name}")
@@ -199,24 +205,28 @@ class WorkingCopyBuilder:
                     os.utime(child_destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                     os.fsync(child_destination)
                 finally:
-                    os.close(child_source)
-                    os.close(child_destination)
+                    if child_destination >= 0:
+                        os.close(child_destination)
+                    if child_source >= 0:
+                        os.close(child_source)
                 file_count += sub_count
                 byte_count += sub_bytes
             elif stat.S_ISREG(source_info.st_mode):
                 if source_info.st_nlink != 1:
                     raise WorkingCopyError(f"hard-linked source file: {name}")
                 src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                src_file = os.open(name, src_flags, dir_fd=source_fd)
-                dst_file = os.open(
-                    name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    stat.S_IMODE(source_info.st_mode),
-                    dir_fd=destination_fd,
-                )
+                src_file = -1
+                dst_file = -1
                 digest = hashlib.sha256()
                 copied_file = 0
                 try:
+                    src_file = os.open(name, src_flags, dir_fd=source_fd)
+                    dst_file = os.open(
+                        name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        stat.S_IMODE(source_info.st_mode),
+                        dir_fd=destination_fd,
+                    )
                     opened = os.fstat(src_file)
                     if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino) or opened.st_nlink != 1:
                         raise WorkingCopyError(f"source file changed during copy: {name}")
@@ -245,8 +255,10 @@ class WorkingCopyBuilder:
                     os.utime(dst_file, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                     os.fsync(dst_file)
                 finally:
-                    os.close(src_file)
-                    os.close(dst_file)
+                    if dst_file >= 0:
+                        os.close(dst_file)
+                    if src_file >= 0:
+                        os.close(src_file)
                 verify_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=destination_fd)
                 try:
                     copied_digest = hashlib.sha256()
