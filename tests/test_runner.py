@@ -955,6 +955,7 @@ def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
 def test_low_space_during_transfer_sends_throttled_storage_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
     now = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
