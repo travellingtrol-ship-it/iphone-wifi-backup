@@ -1,4 +1,5 @@
 import shutil
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from pathlib import Path
@@ -7,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.generation import GenerationMarker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
-from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState
+from iphone_backup.models import VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState
 from iphone_backup.runner import BackupRunner
 
 
@@ -291,3 +293,58 @@ def test_runner_returns_error_for_unsafe_lock_path(
     result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
 
     assert result == "error"
+
+
+def test_runner_retries_pending_settings_audit_before_due_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    generation = str(uuid4())
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    evidence = VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=now,
+        file_count=1,
+        manifest_ok=True,
+    )
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=generation,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=evidence,
+        ),
+    )
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    runner.settings_inventory.inventory = lambda path, udid: {pref: "a" * 64}
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(last_success_at=now, last_slot=Slot.A),
+            pending_settings_audit=PendingSettingsAudit(
+                generation_uuid=generation,
+                active_path=str(active),
+                device_udid=config.device_udid,
+                captured_at=now,
+            ),
+        ),
+        expected_revision=None,
+    )
+
+    result = runner.run_once(now)
+
+    assert result == "not-due"
+    assert runner.state_store.load().pending_settings_audit is None
+    records = [json.loads(line) for line in runner.settings_audit.log_path.read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["generation_uuid"] == generation
