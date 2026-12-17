@@ -237,7 +237,9 @@ class SettingsAudit:
             or info.st_size > self.MAX_LOG_SEGMENT_BYTES
         ):
             raise SettingsAuditError(f"settings audit segment is not a safe bounded regular file: {name}")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        # Open read/write so a retry can re-establish file durability before
+        # trusting a record whose earlier append may have failed at fsync().
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
             fd = os.open(name, flags, dir_fd=parent_fd)
             with os.fdopen(fd, "rb") as stream:
@@ -245,6 +247,7 @@ class SettingsAudit:
                 if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                     raise SettingsAuditError(f"settings audit segment changed while opening: {name}")
                 raw = stream.read(self.MAX_LOG_SEGMENT_BYTES + 1)
+                os.fsync(stream.fileno())
         except SettingsAuditError:
             raise
         except OSError as exc:
@@ -303,6 +306,9 @@ class SettingsAudit:
             for _, name in sorted(archives):
                 records.extend(self._read_log_file(parent_fd, name, repair_tail=False))
             records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
+            # Re-establish directory-entry durability as well: an earlier
+            # append may have created or rotated a segment before fsync failed.
+            os.fsync(parent_fd)
             return records
         finally:
             os.close(parent_fd)
