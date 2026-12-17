@@ -86,7 +86,7 @@ def make_config(tmp_path: Path) -> BackupConfig:
     mount.mkdir()
     return BackupConfig(
         device_udid="device-1",
-        filesystem_uuid="0e7cdf2f-0092-4493-a019-46137f0fc84c",
+        filesystem_uuid="11111111-2222-4333-8444-555555555555",
         storage_mountpoint=mount,
         backup_root=mount / "iPhone-Backups",
         state_directory=tmp_path / "internal" / "state",
