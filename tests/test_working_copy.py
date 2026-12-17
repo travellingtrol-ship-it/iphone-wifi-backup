@@ -247,3 +247,22 @@ def test_working_copy_rejects_nested_mount_destination_parent_before_creation(
 
     assert not destination.exists()
     assert (source / "Manifest.plist").read_bytes() == b"manifest"
+
+
+def test_working_copy_keeps_readonly_source_directories_writable_for_writer(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    nested = source / "nested"
+    nested.chmod(0o555)
+    source.chmod(0o555)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    builder.build(source, destination)
+
+    assert destination.stat().st_mode & 0o300 == 0o300
+    assert (destination / "nested").stat().st_mode & 0o300 == 0o300
+    (destination / "nested" / "writer-can-update").write_text("ok")
+    assert (destination / "nested" / "writer-can-update").read_text() == "ok"
