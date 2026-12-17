@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Mapping
 from uuid import UUID
 
-from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
+from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow, open_directory_nofollow
 
 
 class SettingsAuditError(RuntimeError):
@@ -123,12 +123,11 @@ class SettingsAudit:
         return filter_settings_inventory(data["entries"])
 
     def _append_log(self, record: dict) -> None:
-        self.state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         parent_fd = -1
         created = False
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            parent_fd = open_directory_nofollow(self.state_directory)
+            parent_fd = ensure_directory_path_nofollow(self.state_directory)
             try:
                 os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
