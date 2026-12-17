@@ -223,7 +223,11 @@ def fsync_tree(root: Path) -> int:
         os.close(root_fd)
         raise DurabilityError("candidate root changed while opening")
     root_dev = root_info.st_dev
-    root_mount_id = mount_id_for_fd(root_fd)
+    try:
+        root_mount_id = mount_id_for_fd(root_fd)
+    except DurabilityError:
+        os.close(root_fd)
+        raise
     file_count = 0
 
     def walk(directory_fd: int, display_path: Path) -> None:
