@@ -106,3 +106,24 @@ ntfy_topic = "private/topic"
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="single path component"):
         BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    "server",
+    ["https://ntfy.example.test/path", "https://ntfy.example.test/?redirect=evil", "https://user:pass@ntfy.example.test"],
+)
+def test_config_rejects_ntfy_server_values_that_are_not_plain_origins(
+    tmp_path: Path, server: str
+) -> None:
+    text = config_text(tmp_path) + f'''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "{server}"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="HTTPS URL"):
+        BackupConfig.load(path)
