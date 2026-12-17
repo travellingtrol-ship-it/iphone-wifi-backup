@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .durability import durable_candidate, fsync_directory
+from .durability import DurabilityError, durable_candidate, fsync_directory, mount_id_for_fd, preflight_tree_mounts
 from .generation import GenerationError, GenerationMarker, read_marker, update_marker
 from .models import (
     DurabilityEvidence,
@@ -576,6 +576,7 @@ class TransactionManager:
         root = self._path(str(root), must_exist=True)
         parent_fd = -1
         root_fd = -1
+        backup_root_fd = -1
         try:
             parent_fd = self._open_parent_for_generation(root.parent)
             root_info = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -589,6 +590,10 @@ class TransactionManager:
             opened_root = os.fstat(root_fd)
             if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
                 raise NeedsOperatorError("quarantine changed while opening")
+            backup_root_fd = self._open_parent_for_generation(self.root)
+            backup_mount_id = mount_id_for_fd(backup_root_fd)
+            if mount_id_for_fd(root_fd) != backup_mount_id:
+                raise NeedsOperatorError("quarantine root is a nested mountpoint")
             if opened_root.st_dev != self.root.stat().st_dev:
                 raise NeedsOperatorError("quarantine is not on the backup filesystem")
 
@@ -608,6 +613,10 @@ class TransactionManager:
             marker = self._marker(str(root))
             if marker.generation_uuid != expected_uuid or marker.slot is not slot:
                 raise NeedsOperatorError("quarantine generation identity does not match retirement intent")
+            try:
+                preflight_tree_mounts(root_fd, backup_mount_id, root)
+            except DurabilityError as exc:
+                raise NeedsOperatorError(f"quarantine tree failed mount preflight: {exc}") from exc
 
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
@@ -627,12 +636,27 @@ class TransactionManager:
                             opened = os.fstat(child_fd)
                             if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                                 raise NeedsOperatorError(f"quarantine directory changed: {child_path}")
+                            if mount_id_for_fd(child_fd) != backup_mount_id:
+                                raise NeedsOperatorError(f"nested mountpoint in quarantine: {child_path}")
                             remove_contents(child_fd, child_path)
                             os.fsync(child_fd)
                         finally:
                             os.close(child_fd)
                         os.rmdir(name, dir_fd=directory_fd)
                     elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        file_fd = os.open(
+                            name,
+                            getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            opened = os.fstat(file_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise NeedsOperatorError(f"quarantine file changed: {child_path}")
+                            if mount_id_for_fd(file_fd) != backup_mount_id:
+                                raise NeedsOperatorError(f"nested mountpoint in quarantine: {child_path}")
+                        finally:
+                            os.close(file_fd)
                         os.unlink(name, dir_fd=directory_fd)
                     else:
                         raise NeedsOperatorError(f"unsupported entry in quarantine: {child_path}")
@@ -655,11 +679,13 @@ class TransactionManager:
             os.fsync(parent_fd)
         except NeedsOperatorError:
             raise
-        except OSError as exc:
+        except (OSError, DurabilityError) as exc:
             raise NeedsOperatorError(f"cannot safely retire quarantine generation: {exc}") from exc
         finally:
             if root_fd >= 0:
                 os.close(root_fd)
+            if backup_root_fd >= 0:
+                os.close(backup_root_fd)
             if parent_fd >= 0:
                 os.close(parent_fd)
 
