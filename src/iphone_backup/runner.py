@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -113,6 +114,26 @@ class BackupRunner:
             return True
         except FileNotFoundError:
             return False
+
+    def _refuse_missing_journal_with_existing_data(self) -> bool:
+        """Detect lost host state before an empty journal can start a new transaction."""
+        if self.state_store.has_persisted_state():
+            return False
+        root = self.config.backup_root
+        try:
+            info = root.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect backup root before journal initialization: {exc}") from exc
+        import stat
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise StorageOperationError("backup root must be a real directory")
+        try:
+            with os.scandir(root) as entries:
+                return next(entries, None) is not None
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect backup root contents before journal initialization: {exc}") from exc
 
     def _update_pending_slot(self, slot: Slot) -> None:
         self.state_store.update(
@@ -245,6 +266,11 @@ class BackupRunner:
         writer_stopped = True
         try:
             self.storage_guard.validate()
+            if self._refuse_missing_journal_with_existing_data():
+                self.logger.critical(
+                    "host transaction journal is missing while backup data exists; refusing automatic initialization"
+                )
+                return "needs-operator:state-missing"
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
