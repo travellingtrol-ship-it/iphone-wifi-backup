@@ -66,6 +66,7 @@ class BackupRunner:
             config.backup_root,
             config.storage_mountpoint,
             min_free_bytes=config.min_free_bytes,
+            free_space_probe=self._validated_free_space,
         )
         email = None
         if config.notifications.email_sender and config.notifications.email_recipient:
