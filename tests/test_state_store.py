@@ -110,14 +110,16 @@ def test_state_store_rejects_oversized_update_without_replacing_existing_documen
     path = tmp_path / "state.json"
     store = StateStore(path)
     store.save(PersistentState(), expected_revision=None)
+    for _ in range(8):
+        store.update(lambda state: state)
     original = path.read_bytes()
-    monkeypatch.setattr(state_store_module, "MAX_STATE_BYTES", len(original) - 1)
+    monkeypatch.setattr(state_store_module, "MAX_STATE_BYTES", len(original))
 
     with pytest.raises(StateStoreError, match="encoded state would exceed"):
         store.update(lambda state: state)
 
     assert path.read_bytes() == original
-    assert store.load().revision == 1
+    assert store.load().revision == 9
 
 
 def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_path: Path) -> None:
