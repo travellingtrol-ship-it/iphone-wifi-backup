@@ -104,7 +104,7 @@ ntfy_topic = "private/topic"
 '''
     path = tmp_path / "config.toml"
     path.write_text(text)
-    with pytest.raises(ConfigurationError, match="single path component"):
+    with pytest.raises(ConfigurationError, match="letters, digits"):
         BackupConfig.load(path)
 
 
@@ -126,4 +126,30 @@ ntfy_topic = "private-topic"
     path = tmp_path / "config.toml"
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="HTTPS URL"):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_malformed_ntfy_ipv6_url(tmp_path: Path) -> None:
+    text = config_text(tmp_path) + '''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://[invalid"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="server is malformed"):
+        BackupConfig.load(path)
+
+
+def test_config_requires_absolute_secret_tool_path(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        'pymobiledevice3 = "/home/test/.venv/bin/pymobiledevice3"',
+        'pymobiledevice3 = "/home/test/.venv/bin/pymobiledevice3"\\nsecret_tool = "secret-tool"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="secret_tool must be an absolute path"):
         BackupConfig.load(path)
