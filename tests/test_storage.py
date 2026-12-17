@@ -295,3 +295,39 @@ def test_storage_guard_validates_btrfs_using_mountinfo_source_device(
     guard = storage_module.StorageGuard(mountpoint, filesystem_uuid)
 
     assert guard.validate() == "btrfs"
+
+
+def test_safe_remove_tree_retries_parent_barrier_when_target_is_already_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    target.mkdir(parents=True)
+    (target / "partial").write_text("data")
+    real_fsync = os.fsync
+    failed = False
+
+    def fail_parent_barrier_once(fd: int) -> None:
+        nonlocal failed
+        current = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if current == target.parent and not failed:
+            failed = True
+            raise OSError("simulated parent fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", fail_parent_barrier_once)
+    with pytest.raises(StorageOperationError, match="cannot safely remove"):
+        safe_remove_tree(root, target)
+
+    assert not target.exists()
+    assert failed
+
+    synced = []
+    def record_retry(fd: int) -> None:
+        if Path(os.readlink(f"/proc/self/fd/{fd}")) == target.parent:
+            synced.append(True)
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", record_retry)
+    safe_remove_tree(root, target)
+    assert synced
