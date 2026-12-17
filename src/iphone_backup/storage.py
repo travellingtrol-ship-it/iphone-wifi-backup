@@ -57,12 +57,9 @@ class StorageGuard:
             raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
         mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
         expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
-        if mounted_device != expected_device:
-            raise StorageIdentityError(
-                f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
-            )
         mountpoint = str(self.mountpoint.resolve())
         filesystem_type = None
+        mounted_source = None
         try:
             with open("/proc/self/mountinfo", encoding="utf-8") as stream:
                 for line in stream:
@@ -73,12 +70,30 @@ class StorageGuard:
                     if mounted_path == mountpoint:
                         separator = fields.index("-")
                         filesystem_type = fields[separator + 1]
+                        mounted_source = _decode_mountinfo_path(fields[separator + 2])
                         break
         except OSError as exc:
             raise StorageIdentityError(f"cannot inspect mount filesystem type: {exc}") from exc
         if filesystem_type not in self.supported_filesystems:
             raise StorageIdentityError(
                 f"unsupported or unidentified backup filesystem: {filesystem_type!r}"
+            )
+        if filesystem_type == "btrfs":
+            # Btrfs may expose an anonymous st_dev rather than the backing
+            # block-device major/minor. Validate the mountinfo source instead.
+            try:
+                source_info = Path(mounted_source or "").stat()
+            except OSError as exc:
+                raise StorageIdentityError(
+                    f"cannot identify the mounted Btrfs source {mounted_source!r}"
+                ) from exc
+            if not stat.S_ISBLK(source_info.st_mode) or source_info.st_rdev != device_info.st_rdev:
+                raise StorageIdentityError(
+                    f"wrong Btrfs source mounted: expected {self.device_path}, found {mounted_source}"
+                )
+        elif mounted_device != expected_device:
+            raise StorageIdentityError(
+                f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
             )
         return filesystem_type
 
