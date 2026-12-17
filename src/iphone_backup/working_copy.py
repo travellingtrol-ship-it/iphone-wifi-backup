@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .durability import DurabilityError, fsync_directory, fsync_tree, mount_id_for_fd
 from .generation import MARKER_NAME
-from .storage import available_bytes, path_under_root, safe_remove_tree
+from .storage import _open_directory_beneath, available_bytes, path_under_root, safe_remove_tree
 
 
 class WorkingCopyError(RuntimeError):
@@ -148,15 +148,20 @@ class WorkingCopyBuilder:
             )
 
         try:
-            destination.mkdir(mode=0o700)
-            fsync_directory(destination.parent)
-            src_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            dst_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            src_fd = -1
-            dst_fd = -1
+            # Open and validate the destination parent against the backup-root
+            # mount ID before creating anything beneath it. Create/open the new
+            # directory relative to this pinned descriptor.
+            destination_parent_fd = _open_directory_beneath(self.backup_root, destination.parent)
             try:
-                src_fd = os.open(source, src_flags)
-                dst_fd = os.open(destination, dst_flags)
+                os.mkdir(destination.name, mode=0o700, dir_fd=destination_parent_fd)
+                os.fsync(destination_parent_fd)
+                src_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                dst_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                src_fd = -1
+                dst_fd = -1
+                try:
+                    src_fd = os.open(source, src_flags)
+                    dst_fd = os.open(destination.name, dst_flags, dir_fd=destination_parent_fd)
                 src_opened = os.fstat(src_fd)
                 if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
                     raise WorkingCopyError("incremental source changed while opening")
@@ -179,11 +184,13 @@ class WorkingCopyBuilder:
                 os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
                 os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                 os.fsync(dst_fd)
+                finally:
+                    if dst_fd >= 0:
+                        os.close(dst_fd)
+                    if src_fd >= 0:
+                        os.close(src_fd)
             finally:
-                if dst_fd >= 0:
-                    os.close(dst_fd)
-                if src_fd >= 0:
-                    os.close(src_fd)
+                os.close(destination_parent_fd)
             final_size, final_files = self._measure_source(source)
             if copied != estimated or count != expected_files or (final_size, final_files) != (estimated, expected_files):
                 raise WorkingCopyError(
