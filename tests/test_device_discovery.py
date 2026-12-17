@@ -37,8 +37,7 @@ def install_fake_api(monkeypatch, async_generator_factory):
 def test_discovery_returns_only_requested_paired_udid(monkeypatch) -> None:
     matching = FakeLockdown("device-1")
 
-    async def browse(*, udid, only_paired):
-        assert udid == "device-1"
+    async def browse(*, only_paired):
         assert only_paired is True
         yield "192.0.2.20", FakeLockdown("other-device")
         yield "192.0.2.21", matching
@@ -53,7 +52,7 @@ def test_discovery_returns_only_requested_paired_udid(monkeypatch) -> None:
 
 
 def test_discovery_returns_none_when_device_is_absent(monkeypatch) -> None:
-    async def browse(*, udid, only_paired):
+    async def browse(*, only_paired):
         if False:
             yield None
 
@@ -79,3 +78,16 @@ def test_discovery_rejects_call_inside_existing_event_loop() -> None:
             BonjourDeviceDiscovery("device-1").discover()
 
     asyncio.run(call())
+
+
+def test_discovery_matches_udid_case_insensitively(monkeypatch) -> None:
+    matching = FakeLockdown("abcdef0123456789ABCDEF0123456789")
+
+    async def browse(*, only_paired):
+        assert only_paired is True
+        yield "192.0.2.22", matching
+
+    install_fake_api(monkeypatch, browse)
+    found = BonjourDeviceDiscovery("ABCDEF0123456789abcdef0123456789").discover()
+    assert found is not None
+    assert found.udid == matching.udid
