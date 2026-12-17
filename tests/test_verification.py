@@ -158,7 +158,7 @@ def test_verifier_closes_in_memory_manifest_when_iteration_fails(
         def iter_files(self):
             raise RuntimeError("iteration failed")
 
-    monkeypatch.setitem(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
+    monkeypatch.setattr(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\n"),
