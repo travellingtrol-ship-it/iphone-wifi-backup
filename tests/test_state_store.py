@@ -1,5 +1,7 @@
 import threading
 from pathlib import Path
+from datetime import datetime, timezone
+from dataclasses import replace
 
 import pytest
 
@@ -110,16 +112,19 @@ def test_state_store_rejects_oversized_update_without_replacing_existing_documen
     path = tmp_path / "state.json"
     store = StateStore(path)
     store.save(PersistentState(), expected_revision=None)
-    for _ in range(8):
-        store.update(lambda state: state)
     original = path.read_bytes()
     monkeypatch.setattr(state_store_module, "MAX_STATE_BYTES", len(original))
 
     with pytest.raises(StateStoreError, match="encoded state would exceed"):
-        store.update(lambda state: state)
+        store.update(
+            lambda state: replace(
+                state,
+                last_storage_alert_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+            )
+        )
 
     assert path.read_bytes() == original
-    assert store.load().revision == 9
+    assert store.load().revision == 1
 
 
 def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_path: Path) -> None:
