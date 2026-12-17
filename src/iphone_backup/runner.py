@@ -108,23 +108,22 @@ class BackupRunner:
         self.storage_guard.validate()
         return available_bytes(path)
 
-    def _normalize_backup_directory(self, candidate_parent: Path, discovered_udid: str) -> Path:
-        """Normalize the tool-created UDID directory to the configured canonical spelling."""
-        self.storage_guard.validate()
-        expected = candidate_parent / self.config.device_udid
-        actual = candidate_parent / discovered_udid
-        if actual == expected:
-            return expected
-        actual_exists = self._path_exists(actual)
-        expected_exists = self._path_exists(expected)
-        if actual_exists and expected_exists:
-            raise BackupToolError("pymobiledevice3 created both case-variant device directories")
-        if actual_exists:
-            durable_rename(self.config.backup_root, actual, expected)
-        elif not expected_exists:
-            raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
-        self.storage_guard.validate()
-        return expected
+    def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
+        info_path = candidate_path / "Info.plist"
+        try:
+            info = info_path.lstat()
+        except FileNotFoundError:
+            return None
+        import stat
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupToolError("backup Info.plist must be a single-link regular file")
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
 
     def _tool_version(self) -> str:
         try:
@@ -467,10 +466,17 @@ class BackupRunner:
             backup_tool = PymobiledeviceBackupTool(
                 tool_config, free_space_probe=self._validated_free_space
             )
+            info_signature_before = self._info_plist_signature(candidate_path)
             writer_stopped = False
             try:
                 backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
                 writer_stopped = True
+                self.storage_guard.validate()
+                info_signature_after = self._info_plist_signature(candidate_path)
+                if info_signature_after is None or info_signature_after == info_signature_before:
+                    raise BackupToolError(
+                        "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
+                    )
             except ShutdownIncompleteError:
                 writer_stopped = False
                 raise
@@ -478,7 +484,6 @@ class BackupRunner:
                 writer_stopped = True
                 raise
 
-            candidate_path = self._normalize_backup_directory(candidate_parent, device.udid)
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
