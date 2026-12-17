@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import stat
 from pathlib import Path
 from typing import Callable
 
@@ -10,7 +11,7 @@ from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
 from .locking import ExclusiveRunLock, LockBusyError
 from .models import Slot
-from .storage import StorageGuard
+from .storage import StorageGuard, StorageOperationError, path_under_root
 from .verification import EncryptedBackupVerifier, VerificationError
 
 
@@ -64,6 +65,27 @@ class BackupRestorer:
         slot_root = self.config.backup_root / f"Backup-{slot.value}"
         backup_path = slot_root / source_udid
         try:
+            backup_root_info = self.config.backup_root.lstat()
+            if stat.S_ISLNK(backup_root_info.st_mode) or not stat.S_ISDIR(backup_root_info.st_mode):
+                raise RestoreError("backup root is not a real directory")
+            slot_root = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+            backup_path = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+            slot_info = slot_root.lstat()
+            backup_info = backup_path.lstat()
+            if (
+                not stat.S_ISDIR(slot_info.st_mode)
+                or not stat.S_ISDIR(backup_info.st_mode)
+                or slot_info.st_dev != backup_root_info.st_dev
+                or backup_info.st_dev != backup_root_info.st_dev
+            ):
+                raise RestoreError("selected backup path crosses a filesystem boundary or is not a directory")
+            slot_identity = (slot_info.st_dev, slot_info.st_ino)
+            backup_identity = (backup_info.st_dev, backup_info.st_ino)
+        except RestoreError:
+            raise
+        except (StorageOperationError, OSError) as exc:
+            raise RestoreError("selected backup path is missing or unsafe") from exc
+        try:
             marker = read_marker(backup_path)
         except GenerationError as exc:
             raise RestoreError("selected backup has no valid generation marker") from exc
@@ -86,7 +108,26 @@ class BackupRestorer:
         if device is None or device.udid != target_udid:
             raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
 
-        password = self.verifier.backup_password()
+        try:
+            password = self.verifier.backup_password()
+        except VerificationError as exc:
+            raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
+
+        try:
+            slot_root = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+            backup_path = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+            slot_now = slot_root.lstat()
+            backup_now = backup_path.lstat()
+            if (
+                (slot_now.st_dev, slot_now.st_ino) != slot_identity
+                or (backup_now.st_dev, backup_now.st_ino) != backup_identity
+            ):
+                raise RestoreError("selected backup path identity changed before restore")
+        except RestoreError:
+            raise
+        except (StorageOperationError, OSError) as exc:
+            raise RestoreError("selected backup path became unsafe before restore") from exc
+
         try:
             asyncio.run(self._restore_async(
                 host=device.host,
