@@ -932,7 +932,12 @@ class TransactionManager:
                     parked = self._exists(tx.rollback_path)
                     if active and not parked:
                         self._verify_previous_generation(tx, tx.active_path)
-                        self._sync_visible_rename(tx.rollback_path, tx.active_path)
+                        if Path(tx.rollback_path).parent.exists():
+                            self._sync_visible_rename(tx.rollback_path, tx.active_path)
+                        else:
+                            # No parking directory means the previous generation
+                            # was never moved; only confirm the active namespace.
+                            self._sync_visible_rename(tx.active_path)
                     elif not active and parked:
                         self._verify_previous_generation(tx, tx.rollback_path)
                         ensure_directory(self.root, Path(tx.active_path).parent)
