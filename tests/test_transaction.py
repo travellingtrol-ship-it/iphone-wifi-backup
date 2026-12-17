@@ -494,9 +494,7 @@ def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) 
 def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
     from iphone_backup.state_store import StateStoreError
 
-    manager, store, _ = make_manager(tmp_path)
-    tx = make_transaction(tmp_path, phase=TransactionPhase.PREPARING)
-    manager.begin_preparing(tx)
+    manager, store, _, tx = setup_transaction(tmp_path)
 
     def fail_update(*args, **kwargs):
         raise StateStoreError("simulated state disk failure")
