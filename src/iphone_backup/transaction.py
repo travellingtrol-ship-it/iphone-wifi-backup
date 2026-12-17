@@ -412,6 +412,74 @@ class TransactionManager:
             tx = self._phase(tx, TransactionPhase.SWAP_INTENT)
         return self._continue_forward(tx)
 
+    def resolve_operator_state(self, transaction_id: str, action: str) -> str:
+        """Explicitly resume a committed transaction or roll back a pre-commit one.
+
+        The operator must supply the exact transaction ID. Post-commit state can
+        only resume forward; pre-commit state can only roll back to a freshly
+        verified previous generation.
+        """
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is not TransactionPhase.NEEDS_OPERATOR:
+            raise TransactionError("there is no NEEDS_OPERATOR transaction to resolve")
+        if transaction_id != tx.transaction_id:
+            raise TransactionError("transaction ID confirmation does not match persisted state")
+        resume_phase = tx.operator_resume_phase
+        if resume_phase is None:
+            raise NeedsOperatorError(
+                "original transaction phase is unavailable; manual reconciliation is required"
+            )
+
+        post_commit_phases = {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }
+        if action == "resume":
+            if resume_phase not in post_commit_phases:
+                raise TransactionError("forward resume is only permitted for a committed transaction")
+            self._verify_candidate(tx, tx.active_path)
+            resumed = replace(
+                tx,
+                phase=TransactionPhase.COMMITTED,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
+            self._persist(resumed)
+            return self._continue_retirement(resumed)
+
+        if action == "rollback":
+            if resume_phase in post_commit_phases:
+                raise TransactionError("a committed generation cannot be rolled back")
+            if tx.previous_uuid is None:
+                raise NeedsOperatorError("no previous generation exists to restore safely")
+            previous_locations = []
+            for value in (tx.active_path, tx.rollback_path):
+                if self._exists(value):
+                    try:
+                        marker = self._marker(value)
+                    except NeedsOperatorError:
+                        continue
+                    if marker.generation_uuid == tx.previous_uuid:
+                        previous_locations.append(value)
+            if len(previous_locations) != 1:
+                raise NeedsOperatorError(
+                    "previous generation is missing or duplicated; no automatic rollback is safe"
+                )
+            self._verify_previous_generation(tx, previous_locations[0])
+            resumed = replace(
+                tx,
+                phase=TransactionPhase.ROLLBACK_INTENT,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
+            self._persist(resumed)
+            return self._continue_rollback(resumed)
+
+        raise TransactionError("resolution action must be 'resume' or 'rollback'")
+
     def recover(self) -> str:
         """Resume the one persisted transaction from observed UUIDs and its phase."""
         self._validate_storage()
