@@ -253,3 +253,39 @@ def test_interrupted_snapshot_write_can_retry_same_generation_idempotently(
     records = audit._read_log_records()
     assert [record["generation_uuid"] for record in records] == [first, interrupted]
     assert retried_changes[0]["previous_sha256"] == "a" * 64
+
+
+def test_incomplete_audit_record_preserves_last_good_snapshot_and_is_idempotent(
+    tmp_path: Path
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    first, second = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    snapshot_before = audit.snapshot_path.read_bytes()
+
+    audit.capture_failure(
+        generation_uuid=second,
+        slot="A",
+        captured_at=now + timedelta(days=1),
+        error_type="SettingsInventoryError",
+    )
+    audit.capture_failure(
+        generation_uuid=second,
+        slot="A",
+        captured_at=now + timedelta(days=1),
+        error_type="SettingsInventoryError",
+    )
+
+    assert audit.snapshot_path.read_bytes() == snapshot_before
+    records = audit._read_log_records()
+    assert len(records) == 2
+    assert records[-1]["status"] == "incomplete"
+    assert records[-1]["error_type"] == "SettingsInventoryError"
+    assert audit.capture(
+        {pref: "b" * 64},
+        generation_uuid=second,
+        captured_at=now + timedelta(days=1),
+    ) == []
+    assert audit.snapshot_path.read_bytes() == snapshot_before
