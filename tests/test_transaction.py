@@ -870,3 +870,21 @@ def test_operator_can_only_resume_forward_after_commit(tmp_path: Path) -> None:
     assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
     assert store.load().transaction is None
     assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_operator_can_confirm_writer_stop_after_startup_identity_was_not_persisted(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    # Return to a PREPARING transaction with an ambiguous start handshake.
+    current = replace(
+        current,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.STARTING,
+        writer_pgid=None,
+    )
+    store.update(lambda state: replace(state, transaction=current))
+    manager.confirm_writer_stopped(tx.transaction_id)
+    assert store.load().transaction.writer_state is WriterState.STOPPED
