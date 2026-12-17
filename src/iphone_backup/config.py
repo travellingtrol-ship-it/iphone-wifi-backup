@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -96,8 +97,10 @@ class BackupConfig:
         fs_uuid = str(required(storage, "filesystem_uuid", "storage"))
         if not _UDID.fullmatch(udid):
             raise ConfigurationError("device UDID has an invalid format")
-        if not _UUID.fullmatch(fs_uuid):
-            raise ConfigurationError("filesystem UUID has an invalid format")
+        try:
+            fs_uuid = str(uuid.UUID(fs_uuid))
+        except ValueError as exc:
+            raise ConfigurationError("filesystem UUID has an invalid format") from exc
 
         mountpoint = Path(str(required(storage, "mountpoint", "storage"))).expanduser()
         backup_root = Path(str(required(storage, "backup_root", "storage"))).expanduser()
@@ -105,6 +108,10 @@ class BackupConfig:
         lock_path = Path(str(required(paths, "lock_path", "paths"))).expanduser()
         executable = Path(str(required(tools, "pymobiledevice3", "tools"))).expanduser()
         secret_tool = str(tools.get("secret_tool", "/usr/bin/secret-tool"))
+        if not Path(secret_tool).is_absolute():
+            raise ConfigurationError("tools.secret_tool must be an absolute path")
+        if not keyring_service.strip():
+            raise ConfigurationError("tools.keyring_service must be non-empty")
         keyring_service = str(tools.get("keyring_service", "iphone-backup"))
 
         for name, value in (
@@ -152,12 +159,17 @@ class BackupConfig:
         if bool(notification_config.ntfy_server) != bool(notification_config.ntfy_topic):
             raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
         if notification_config.ntfy_server:
-            parsed_ntfy = urlparse(notification_config.ntfy_server)
+            try:
+                parsed_ntfy = urlparse(notification_config.ntfy_server)
+            except ValueError as exc:
+                raise ConfigurationError("notifications.ntfy_server is malformed") from exc
             if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or parsed_ntfy.username or parsed_ntfy.password
                     or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
                 raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
-        if notification_config.ntfy_topic and ("/" in notification_config.ntfy_topic or notification_config.ntfy_topic in {".", ".."}):
-            raise ConfigurationError("notifications.ntfy_topic must be a single path component")
+        if notification_config.ntfy_topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", notification_config.ntfy_topic):
+            raise ConfigurationError("notifications.ntfy_topic must be 1–64 letters, digits, underscores or hyphens")
+        if not notification_config.ntfy_token_service.strip() or not notification_config.ntfy_token_key.strip():
+            raise ConfigurationError("notification token service and key must be non-empty")
         email_configured = bool(notification_config.email_sender and notification_config.email_recipient and notification_config.sendmail)
         iphone_configured = bool(notification_config.ntfy_server and notification_config.ntfy_topic)
         if email_configured != iphone_configured:
@@ -166,8 +178,8 @@ class BackupConfig:
         def positive_number(table: dict[str, Any], key: str, default: float) -> float:
             try:
                 raw_value = table.get(key, default)
-                if isinstance(raw_value, bool):
-                    raise ValueError("boolean is not a number")
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    raise ValueError("value must be numeric")
                 value = float(raw_value)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ConfigurationError(f"{key} must be a valid number") from exc
@@ -178,9 +190,9 @@ class BackupConfig:
         def positive_integer(table: dict[str, Any], key: str, default: int) -> int:
             try:
                 raw_value = table.get(key, default)
-                if isinstance(raw_value, bool):
-                    raise ValueError("boolean is not an integer")
-                value = int(raw_value)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+                    raise ValueError("value must be an integer")
+                value = raw_value
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ConfigurationError(f"{key} must be a valid integer") from exc
             if value <= 0:
