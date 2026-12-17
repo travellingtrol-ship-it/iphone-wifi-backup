@@ -162,28 +162,28 @@ class WorkingCopyBuilder:
                 try:
                     src_fd = os.open(source, src_flags)
                     dst_fd = os.open(destination.name, dst_flags, dir_fd=destination_parent_fd)
-                src_opened = os.fstat(src_fd)
-                if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
-                    raise WorkingCopyError("incremental source changed while opening")
-                root_mount_id = mount_id_for_fd(src_fd)
-                backup_root_fd = os.open(self.backup_root, src_flags)
-                try:
-                    if mount_id_for_fd(backup_root_fd) != root_mount_id:
-                        raise WorkingCopyError("incremental source root is a nested mountpoint")
-                finally:
-                    os.close(backup_root_fd)
-                if os.listxattr(src_fd):
-                    raise WorkingCopyError("extended attributes in incremental source are not supported")
-                count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev, root_mount_id)
-                source_after = os.fstat(src_fd)
-                if (
-                    source_after.st_mtime_ns != src_opened.st_mtime_ns
-                    or source_after.st_ctime_ns != src_opened.st_ctime_ns
-                ):
-                    raise WorkingCopyError("incremental source directory changed during copy")
-                os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
-                os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
-                os.fsync(dst_fd)
+                    src_opened = os.fstat(src_fd)
+                    if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
+                        raise WorkingCopyError("incremental source changed while opening")
+                    root_mount_id = mount_id_for_fd(src_fd)
+                    backup_root_fd = os.open(self.backup_root, src_flags)
+                    try:
+                        if mount_id_for_fd(backup_root_fd) != root_mount_id:
+                            raise WorkingCopyError("incremental source root is a nested mountpoint")
+                    finally:
+                        os.close(backup_root_fd)
+                    if os.listxattr(src_fd):
+                        raise WorkingCopyError("extended attributes in incremental source are not supported")
+                    count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev, root_mount_id)
+                    source_after = os.fstat(src_fd)
+                    if (
+                        source_after.st_mtime_ns != src_opened.st_mtime_ns
+                        or source_after.st_ctime_ns != src_opened.st_ctime_ns
+                    ):
+                        raise WorkingCopyError("incremental source directory changed during copy")
+                    os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode))
+                    os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                    os.fsync(dst_fd)
                 finally:
                     if dst_fd >= 0:
                         os.close(dst_fd)
