@@ -125,13 +125,13 @@ def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     current_fd = _open_directory_beneath(root, root)
     root_dev = os.fstat(current_fd).st_dev
+    root_mount_id = mount_id_for_fd(current_fd)
     current_path = root
     try:
         for part in relative.parts:
             current_path = current_path / part
             try:
                 os.mkdir(part, mode=mode, dir_fd=current_fd)
-                os.fsync(current_fd)
             except FileExistsError:
                 pass
             except OSError as exc:
@@ -145,9 +145,16 @@ def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
                 opened = os.fstat(next_fd)
                 if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_dev:
                     raise StorageOperationError(f"directory component is not a real directory on the backup filesystem: {current_path}")
+                if mount_id_for_fd(next_fd) != root_mount_id:
+                    raise StorageOperationError(f"directory component crosses a mount boundary: {current_path}")
+                # Always repeat the parent barrier, including when mkdir reported
+                # EEXIST: a prior attempt may have created the entry but failed fsync.
+                os.fsync(current_fd)
                 os.close(current_fd)
                 current_fd = next_fd
                 next_fd = -1
+            except OSError as exc:
+                raise StorageOperationError(f"cannot durably open directory component {current_path}: {exc}") from exc
             finally:
                 if next_fd >= 0:
                     os.close(next_fd)
