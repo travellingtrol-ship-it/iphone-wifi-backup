@@ -200,3 +200,22 @@ def test_reconciliation_rejects_malformed_latest_complete_record(tmp_path: Path)
             generation_uuid=str(uuid4()),
             captured_at=datetime(2026, 12, 17, 8, 5, tzinfo=timezone.utc),
         )
+
+
+def test_audit_log_rotates_into_bounded_segments_without_losing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SettingsAudit, "MAX_LOG_SEGMENT_BYTES", 500)
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    first, second = str(uuid4()), str(uuid4())
+
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    audit.capture({pref: "b" * 64}, generation_uuid=second, captured_at=now)
+
+    archives = sorted(tmp_path.glob("settings-changes-*.jsonl"))
+    assert len(archives) == 1
+    assert len(audit._read_log_records()) == 2
+    assert audit._record_for_generation(first) is not None
+    assert audit._record_for_generation(second) is not None
