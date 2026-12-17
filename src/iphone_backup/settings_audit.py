@@ -259,8 +259,23 @@ class SettingsAudit:
         latest = records[-1]
         entries = latest.get("current_entries")
         generation_uuid = latest.get("generation_uuid")
-        if not isinstance(entries, dict) or not isinstance(generation_uuid, str):
-            return
+        captured_at = latest.get("captured_at")
+        changes = latest.get("changes")
+        if (
+            latest.get("schema_version") != 1
+            or not isinstance(entries, dict)
+            or not isinstance(generation_uuid, str)
+            or not isinstance(captured_at, str)
+            or not isinstance(changes, list)
+            or not all(isinstance(item, dict) for item in changes)
+        ):
+            raise SettingsAuditError("latest settings audit record has an invalid schema")
+        try:
+            parsed_capture = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise SettingsAuditError("latest settings audit timestamp is invalid") from exc
+        if parsed_capture.tzinfo is None or parsed_capture.utcoffset() is None:
+            raise SettingsAuditError("latest settings audit timestamp must include a timezone")
         try:
             generation_uuid = str(UUID(generation_uuid))
             entries = filter_settings_inventory(entries)
