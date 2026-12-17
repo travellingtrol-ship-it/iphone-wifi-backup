@@ -363,3 +363,23 @@ def test_runner_retries_pending_settings_audit_before_due_check(
     records = [json.loads(line) for line in runner.settings_audit.log_path.read_text().splitlines()]
     assert len(records) == 1
     assert records[0]["generation_uuid"] == generation
+
+
+def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    config.backup_root.mkdir(parents=True)
+    legacy = config.backup_root / "Backup-A"
+    legacy.mkdir()
+    sentinel = legacy / "preserve.bin"
+    sentinel.write_bytes(b"existing backup data")
+
+    runner = make_runner(config)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "needs-operator:state-missing"
+    assert sentinel.read_bytes() == b"existing backup data"
+    assert not (config.state_directory / "state.json").exists()
+    assert not (legacy / config.device_udid).exists()
