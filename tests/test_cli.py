@@ -74,3 +74,35 @@ def test_status_reports_unmounted_if_ssd_disappears_during_free_space_check(
 )
 def test_runner_result_exit_codes_are_explicit(result: str, expected: int) -> None:
     assert cli_module._run_exit_code(result) == expected
+
+
+def test_resolve_parser_requires_exact_transaction_confirmation() -> None:
+    txid = "11111111-2222-4333-8444-555555555555"
+    args = cli_module._parser().parse_args([
+        "resolve",
+        "--transaction-id", txid,
+        "--confirm-transaction-id", txid,
+        "--action", "rollback",
+    ])
+    assert args.command == "resolve"
+    assert args.action == "rollback"
+
+
+def test_resolve_command_rejects_mismatched_confirmation_before_accessing_runner(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda path: config)
+    monkeypatch.setattr(
+        cli_module, "BackupRunner",
+        lambda *args, **kwargs: pytest.fail("runner must not be constructed for mismatched confirmation"),
+    )
+    result = cli_module.main([
+        "--config", str(tmp_path / "config.toml"),
+        "resolve",
+        "--transaction-id", "11111111-2222-4333-8444-555555555555",
+        "--confirm-transaction-id", "22222222-2222-4333-8444-555555555555",
+        "--action", "rollback",
+    ])
+    assert result == 2
+    assert "confirmation ID does not match" in capsys.readouterr().out
