@@ -325,6 +325,42 @@ class SchedulerState:
         )
 
 
+
+
+@dataclass(frozen=True)
+class PendingSettingsAudit:
+    generation_uuid: str
+    active_path: str
+    device_udid: str
+    captured_at: datetime
+
+    def __post_init__(self) -> None:
+        _uuid(self.generation_uuid, "pending_settings_audit.generation_uuid")
+        if not isinstance(self.active_path, str) or not self.active_path.startswith("/"):
+            raise ModelError("pending settings audit path must be absolute")
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise ModelError("pending settings audit device_udid is required")
+        if not isinstance(self.captured_at, datetime) or self.captured_at.tzinfo is None or self.captured_at.utcoffset() is None:
+            raise ModelError("pending settings audit timestamp must be timezone-aware")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "generation_uuid": str(UUID(self.generation_uuid)),
+            "active_path": self.active_path,
+            "device_udid": self.device_udid,
+            "captured_at": self.captured_at.astimezone(timezone.utc).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PendingSettingsAudit":
+        _keys(data, {"generation_uuid", "active_path", "device_udid", "captured_at"}, "pending_settings_audit")
+        return cls(
+            generation_uuid=data["generation_uuid"],
+            active_path=data["active_path"],
+            device_udid=data["device_udid"],
+            captured_at=_aware_datetime(data["captured_at"], "pending_settings_audit.captured_at"),
+        )
+
 @dataclass(frozen=True)
 class PersistentState:
     revision: int = 0
@@ -332,12 +368,15 @@ class PersistentState:
     transaction: TransactionRecord | None = None
     last_storage_alert_at: datetime | None = None
     last_full_backup_alert_at: datetime | None = None
+    pending_settings_audit: PendingSettingsAudit | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scheduler, SchedulerState):
             raise ModelError("scheduler must be SchedulerState")
         if self.transaction is not None and not isinstance(self.transaction, TransactionRecord):
             raise ModelError("transaction must be TransactionRecord or null")
+        if self.pending_settings_audit is not None and not isinstance(self.pending_settings_audit, PendingSettingsAudit):
+            raise ModelError("pending_settings_audit must be PendingSettingsAudit or null")
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
             raise ModelError("revision must be a non-negative integer")
 
@@ -349,12 +388,13 @@ class PersistentState:
             "transaction": self.transaction.to_dict() if self.transaction else None,
             "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
             "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
+            "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
         _keys(data, {"schema_version", "revision", "scheduler", "transaction",
-                     "last_storage_alert_at", "last_full_backup_alert_at"}, "state")
+                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit"}, "state")
         if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
         revision = data.get("revision")
@@ -372,6 +412,7 @@ class PersistentState:
             transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
             last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
             last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
+            pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
         )
 
 
