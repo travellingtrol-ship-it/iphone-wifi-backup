@@ -6,7 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .models import PersistentState
-from .monitor import assess_full_backup_age, assess_storage
+from .monitor import GIB, assess_full_backup_age, assess_storage
 from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
 
@@ -18,11 +18,15 @@ class AlertService:
         dispatcher: NotificationDispatcher,
         *,
         timezone_name: str,
+        min_free_bytes: int = 50 * GIB,
+        alert_free_bytes: int = 100 * GIB,
     ):
         self.state_store = state_store
         self.dispatcher = dispatcher
         self.timezone_name = timezone_name
         self.timezone = ZoneInfo(timezone_name)
+        self.min_free_bytes = min_free_bytes
+        self.alert_free_bytes = alert_free_bytes
 
     def _already_sent_today(self, state: PersistentState, now: datetime) -> bool:
         sent_at = max(
@@ -34,7 +38,7 @@ class AlertService:
     def daily_alert(self, free_bytes: int, now: datetime):
         """Combine due conditions into one email and one iPhone notification per local day."""
         state = self.state_store.load()
-        storage = assess_storage(free_bytes, state, now, self.timezone_name)
+        storage = assess_storage(free_bytes, state, now, self.timezone_name, min_free_bytes=self.min_free_bytes, alert_free_bytes=self.alert_free_bytes)
         full_age = assess_full_backup_age(state, now, self.timezone_name)
         if not storage.alert_due and not full_age.alert_due:
             return []
@@ -56,14 +60,14 @@ class AlertService:
             free_gib = free_bytes / 1024**3
             parts.append(
                 f"Storage: {storage.reason}. Available space: {free_gib:.1f} GiB. "
-                "The backup scheduler preserves the 50 GiB minimum reserve."
+                f"The backup scheduler preserves the {self.min_free_bytes / GIB:g} GiB minimum reserve."
             )
         if full_age.alert_due:
             parts.append(
                 f"Full backup: {full_age.reason}. A successful full backup is required "
                 "to refresh the A/B recovery set."
             )
-        priority = 5 if free_bytes < 50 * 1024**3 and storage.alert_due else 3
+        priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
         return self.dispatcher.send(Notification(
             "iPhone backup maintenance warning",
             "\n".join(parts),
@@ -85,7 +89,7 @@ class AlertService:
             )
         )
         free_gib = free_bytes / 1024**3
-        priority = 5 if free_bytes < 50 * 1024**3 else 3
+        priority = 5 if free_bytes < self.min_free_bytes else 3
         return self.dispatcher.send(Notification(
             "iPhone backup SSD storage warning",
             f"{assessment.reason}. Available space: {free_gib:.1f} GiB.",
