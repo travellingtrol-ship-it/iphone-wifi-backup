@@ -1,6 +1,7 @@
 """Generation identity markers stored inside candidate backup directories."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import stat
@@ -115,6 +116,26 @@ class GenerationMarker:
             raise GenerationError(f"invalid generation marker: {exc}") from exc
 
 
+def _rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
+    """Atomically publish a file without overwrite and without a crash-visible hardlink."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise GenerationError("libc renameat2 is unavailable; refusing non-atomic marker publication")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        directory_fd,
+        os.fsencode(source),
+        directory_fd,
+        os.fsencode(destination),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
 def write_marker(root: Path, marker: GenerationMarker) -> Path:
     """Create a marker through a pinned directory descriptor; never follow swapped paths."""
     root = Path(root)
@@ -151,8 +172,7 @@ def write_marker(root: Path, marker: GenerationMarker) -> Path:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.link(temporary, MARKER_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd, follow_symlinks=False)
-            os.unlink(temporary, dir_fd=root_fd)
+            _rename_noreplace(root_fd, temporary, MARKER_NAME)
             os.fsync(root_fd)
         except BaseException:
             try:
