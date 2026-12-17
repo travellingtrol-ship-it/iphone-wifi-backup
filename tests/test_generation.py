@@ -135,3 +135,26 @@ def test_read_marker_does_not_follow_generation_root_replaced_by_symlink(
     monkeypatch.setattr("iphone_backup.generation.os.open", swap_root_before_open)
     with pytest.raises(GenerationError, match="safely open"):
         read_marker(root)
+
+
+def test_marker_publication_crash_window_leaves_single_link_recoverable_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    expected = marker()
+    real_fsync = os.fsync
+
+    def fail_directory_fsync(fd: int) -> None:
+        if os.path.isdir(f"/proc/self/fd/{fd}"):
+            raise OSError("simulated crash after marker rename")
+        real_fsync(fd)
+
+    monkeypatch.setattr("iphone_backup.generation.os.fsync", fail_directory_fsync)
+    with pytest.raises(GenerationError, match="cannot durably write"):
+        write_marker(root, expected)
+
+    marker_path = root / MARKER_NAME
+    assert marker_path.stat().st_nlink == 1
+    assert read_marker(root) == expected
+    assert not list(root.glob(f".{MARKER_NAME}.*.tmp"))
