@@ -122,7 +122,7 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
-        return SimpleNamespace(stdout="test-secret\\n")
+        return SimpleNamespace(stdout="test-secret\n")
 
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", fake_run)
     verifier = EncryptedBackupVerifier(VerificationConfig(
@@ -161,7 +161,7 @@ def test_verifier_closes_in_memory_manifest_when_iteration_fails(
     monkeypatch.setitem(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\n"),
     )
     verifier = EncryptedBackupVerifier(VerificationConfig(
         device_udid="device-1", secret_tool="/usr/bin/secret-tool"
@@ -190,7 +190,7 @@ def test_verifier_rejects_empty_keyring_result(tmp_path: Path, monkeypatch: pyte
     backup_path = make_backup(tmp_path / "backup")
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout="\\n"),
+        lambda *args, **kwargs: SimpleNamespace(stdout="\n"),
     )
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
     with pytest.raises(VerificationError, match="empty backup password"):
