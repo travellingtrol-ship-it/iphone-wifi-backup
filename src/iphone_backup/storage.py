@@ -13,7 +13,7 @@ from .durability import DurabilityError, fsync_directory
 
 def _decode_mountinfo_path(value: str) -> str:
     """Decode Linux mountinfo octal escapes without reinterpreting UTF-8 bytes."""
-    return re.sub(r"\\\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
 
 
 class StorageIdentityError(RuntimeError):
