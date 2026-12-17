@@ -13,7 +13,7 @@ from .models import Slot
 from .runner import BackupRunner
 from .restore import BackupRestorer, RestoreError
 from .state_store import StateStore
-from .storage import StorageIdentityError, StorageGuard, available_bytes
+from .storage import StorageIdentityError, StorageGuard, StorageOperationError, available_bytes
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 
 
