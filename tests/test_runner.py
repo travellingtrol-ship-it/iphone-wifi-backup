@@ -275,3 +275,18 @@ def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
     assert result == "writer-still-running"
     assert (candidate / "partial-payload").read_bytes() == b"partial"
     assert runner.state_store.load().transaction.phase is TransactionPhase.PREPARING
+
+
+
+def test_runner_returns_error_for_unsafe_lock_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    target = tmp_path / "lock-target"
+    target.write_text("")
+    config.lock_path.symlink_to(target)
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "error"
