@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 
 
-_UUID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
 _UDID = re.compile(r"^[0-9A-Fa-f-]{16,64}$")
 
 
