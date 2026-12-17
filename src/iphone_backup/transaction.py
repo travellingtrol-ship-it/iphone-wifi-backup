@@ -335,6 +335,7 @@ class TransactionManager:
                     transaction=ready,
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    pending_settings_audit=state.pending_settings_audit,
                 )
             )
         except StateStoreError as exc:
@@ -758,6 +759,7 @@ class TransactionManager:
                 transaction=None,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
             )
         self.state_store.update(clear)
         return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"
