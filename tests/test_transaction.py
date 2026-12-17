@@ -559,3 +559,51 @@ def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data
     assert (outside / "keep").read_text() == "preserve"
     assert quarantine.is_dir()
     assert store.load().transaction is not None
+
+
+def test_recovery_rechecks_ambiguous_paths_after_operator_state_write_failure(
+    tmp_path: Path,
+) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+
+    # Three simultaneous generation locations are ambiguous and must never
+    # be promoted or retired. Simulate a transient failure to persist the halt.
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    make_generation(
+        Path(tx.rollback_path),
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+    )
+    original_update = store.update
+    calls = 0
+
+    def fail_once(transform):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise StateStoreError("simulated transient state-store failure")
+        return original_update(transform)
+
+    store.update = fail_once  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR"):
+        manager.recover()
+
+    # The durable phase remains SWAP_INTENT, but all conflicting paths remain.
+    assert store.load().transaction.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+
+    # On restart/retry the same filesystem ambiguity is re-detected and
+    # durably latched before any rename or promotion can occur.
+    with pytest.raises(NeedsOperatorError, match="ambiguous paths at SWAP_INTENT"):
+        manager.recover()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
