@@ -130,6 +130,9 @@ def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
             return False
         async def restore(self, **kwargs):
             calls["restore_args"] = kwargs
+            snapshot = Path(kwargs["backup_directory"]) / kwargs["source"]
+            calls["snapshot_manifest"] = (snapshot / "Manifest.db").read_bytes()
+            calls["snapshot_mode"] = snapshot.stat().st_mode & 0o777
 
     lockdown_module.create_using_mobdev2 = create_using_mobdev2
     backup_module.Mobilebackup2Service = Service
@@ -150,11 +153,16 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
     verifier = FakeVerifier()
     calls = {}
     install_restore_api(monkeypatch, calls)
+    class MutatingDiscovery(FakeDiscovery):
+        def discover(self):
+            (backup_path / "Manifest.db").write_bytes(b"changed after snapshot verification")
+            return super().discover()
+
     restorer = BackupRestorer(
         config,
         verifier,
         storage_guard=FakeGuard(),
-        discovery_factory=FakeDiscovery,
+        discovery_factory=MutatingDiscovery,
     )
 
     restorer.restore(
@@ -163,10 +171,16 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
         confirmed_target_udid="target-device",
     )
 
-    assert verifier.verified == [(backup_path, "source-device")]
+    assert len(verifier.verified) == 1
+    assert verifier.verified[0][0] != backup_path
+    assert verifier.verified[0][1] == "source-device"
     assert verifier.password_reads == 1
     assert calls["host"] == "192.0.2.22"
-    assert calls["restore_args"]["backup_directory"] == config.backup_root / "Backup-A"
+    snapshot_parent = calls["restore_args"]["backup_directory"]
+    assert snapshot_parent != config.backup_root / "Backup-A"
+    assert calls["snapshot_manifest"] == b"manifest-db"
+    assert calls["snapshot_mode"] & 0o222 == 0
+    assert not Path(snapshot_parent).exists()
     assert calls["restore_args"]["source"] == "source-device"
     assert calls["restore_args"]["password"] == "secret-from-keyring"
     assert calls["restore_args"]["copy"] is True
