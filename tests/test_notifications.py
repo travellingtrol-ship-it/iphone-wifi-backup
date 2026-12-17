@@ -143,7 +143,7 @@ def test_ntfy_uses_redirect_blocking_opener(monkeypatch: pytest.MonkeyPatch) -> 
 def test_secret_tool_token_provider_rejects_line_breaks(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "iphone_backup.notifications.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout="token\\nforged"),
+        lambda *args, **kwargs: SimpleNamespace(stdout="token\nforged"),
     )
     provider = SecretToolTokenProvider("notifications", "token")
     with pytest.raises(NotificationError, match="line breaks"):
