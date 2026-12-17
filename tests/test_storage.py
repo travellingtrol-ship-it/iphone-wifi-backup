@@ -129,3 +129,52 @@ def test_ensure_directory_rejects_symlink_component(tmp_path: Path) -> None:
 def test_mountinfo_path_decoder_preserves_unicode_and_decodes_octal_escapes() -> None:
     decoded = storage_module._decode_mountinfo_path(r"/media/Backup-\303\251\040Drive\134folder")
     assert decoded == r"/media/Backup-é Drive\folder"
+
+
+def test_durable_rename_does_not_replace_destination_created_after_precheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    source.mkdir(parents=True)
+    (source / "payload").write_text("original")
+    destination = root / "destination"
+    real_rename = storage_module._rename_noreplace
+
+    def create_destination_then_rename(src_fd, src_name, dst_fd, dst_name):
+        destination.mkdir()
+        (destination / "keep").write_text("foreign")
+        return real_rename(src_fd, src_name, dst_fd, dst_name)
+
+    monkeypatch.setattr(storage_module, "_rename_noreplace", create_destination_then_rename)
+    with pytest.raises(StorageOperationError, match="durable rename failed"):
+        durable_rename(root, source, destination)
+
+    assert (source / "payload").read_text() == "original"
+    assert (destination / "keep").read_text() == "foreign"
+
+
+def test_durable_rename_restores_entry_if_source_name_is_exchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    source.mkdir(parents=True)
+    (source / "payload").write_text("original")
+    parked = root / "parked-original"
+    destination = root / "destination"
+    real_rename = storage_module._rename_noreplace
+
+    def exchange_source_then_rename(src_fd, src_name, dst_fd, dst_name):
+        source.rename(parked)
+        source.mkdir()
+        (source / "payload").write_text("replacement")
+        return real_rename(src_fd, src_name, dst_fd, dst_name)
+
+    monkeypatch.setattr(storage_module, "_rename_noreplace", exchange_source_then_rename)
+    with pytest.raises(StorageOperationError, match="source identity changed during operation"):
+        durable_rename(root, source, destination)
+
+    assert (source / "payload").read_text() == "replacement"
+    assert (parked / "payload").read_text() == "original"
+    assert not destination.exists()
