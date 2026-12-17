@@ -223,6 +223,7 @@ def fsync_tree(root: Path) -> int:
         os.close(root_fd)
         raise DurabilityError("candidate root changed while opening")
     root_dev = root_info.st_dev
+    root_mount_id = mount_id_for_fd(root_fd)
     file_count = 0
 
     def walk(directory_fd: int, display_path: Path) -> None:
@@ -241,6 +242,8 @@ def fsync_tree(root: Path) -> int:
                         opened = os.fstat(child_fd)
                         if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISDIR(opened.st_mode):
                             raise DurabilityError(f"candidate directory changed during inventory: {child_path}")
+                        if mount_id_for_fd(child_fd) != root_mount_id:
+                            raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
                         walk(child_fd, child_path)
                         os.fsync(child_fd)
                     finally:
@@ -258,6 +261,8 @@ def fsync_tree(root: Path) -> int:
                             or opened.st_nlink != 1
                         ):
                             raise DurabilityError(f"candidate file changed during inventory: {child_path}")
+                        if mount_id_for_fd(file_fd) != root_mount_id:
+                            raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
                         os.fsync(file_fd)
                     finally:
                         os.close(file_fd)
