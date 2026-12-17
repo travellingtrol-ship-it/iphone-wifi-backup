@@ -186,6 +186,7 @@ class StateStore:
                 last_full_backup_alert_at=proposed.last_full_backup_alert_at,
                 pending_settings_audit=proposed.pending_settings_audit,
             )
+            self._check_encoded_size(updated)
             try:
                 atomic_write_json(self.path, updated.to_dict(), mode=0o600)
             except (OSError, DurabilityError) as exc:
