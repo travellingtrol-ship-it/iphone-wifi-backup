@@ -68,3 +68,41 @@ def test_config_requires_email_sender_and_recipient_together(tmp_path: Path) -> 
     path.write_text(config_text(tmp_path) + '\n[notifications]\nemail_sender = "a@example.test"\n')
     with pytest.raises(ConfigurationError, match="configured together"):
         BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ('min_free_gib = "fifty"', "min_free_gib"),
+        ('backup_timeout_seconds = "forever"', "backup_timeout_seconds"),
+        ('discovery_timeout_seconds = "soon"', "discovery_timeout_seconds"),
+    ],
+)
+def test_config_reports_malformed_numeric_values(
+    tmp_path: Path, replacement: str, message: str
+) -> None:
+    text = config_text(tmp_path)
+    if replacement.startswith("min_free_gib"):
+        text += "\\n[storage_extra]\\n"
+        text = text.replace("[storage]", "[storage]\\n" + replacement)
+    else:
+        text = text.replace("[schedule]", "[schedule]\\n" + replacement)
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match=message):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_ntfy_topic_with_path_separator(tmp_path: Path) -> None:
+    text = config_text(tmp_path) + '''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://ntfy.example.test"
+ntfy_topic = "private/topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="single path component"):
+        BackupConfig.load(path)
