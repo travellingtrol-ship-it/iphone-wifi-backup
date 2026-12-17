@@ -872,3 +872,35 @@ def test_recovery_treats_confirmed_boot_change_as_writer_exit(
     assert persisted is not None
     assert persisted.writer_state is WriterState.STOPPED
     assert persisted.writer_boot_id is None
+
+
+def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    legacy_name = config.device_udid.lower()
+    legacy_path = config.backup_root / "Backup-A" / legacy_name
+    legacy_path.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"legacy-manifest"),
+        ("Manifest.db", b"legacy-database"),
+        ("Info.plist", b"legacy-info"),
+        ("Status.plist", b"legacy-status"),
+    ):
+        (legacy_path / name).write_bytes(data)
+
+    runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+    )
+    runner.discovery = FakeDiscovery(config.device_udid.upper())
+
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert FakeBackupTool.calls[0][0] == legacy_name
+    assert (legacy_path / ".iphone-backup-generation.json").is_file()
+    assert not (config.backup_root / "Backup-A" / config.device_udid.upper()).exists()
