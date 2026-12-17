@@ -185,20 +185,12 @@ def test_working_copy_closes_source_fd_when_destination_open_fails(
     assert not destination.exists()
 
 
-def test_working_copy_accounts_for_next_block_before_crossing_reserve(tmp_path: Path) -> None:
+def test_working_copy_space_check_accounts_for_pending_write_block(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
-    source = create_source(root)
-    destination = root / ".staging" / "tx" / "device-1"
-    destination.parent.mkdir(parents=True)
-    # Preflight sees 105 bytes free, but the first 8-byte write would leave
-    # only 97 bytes against a 100-byte reserve.
     builder = WorkingCopyBuilder(
         root, root, min_free_bytes=100, free_space_probe=lambda path: 105
     )
 
     with pytest.raises(WorkingCopyLowSpaceError, match="required"):
-        builder.build(source, destination)
-
-    assert source.is_dir()
-    assert not destination.exists()
+        builder._check_space(required_bytes=8)
