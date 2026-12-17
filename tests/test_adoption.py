@@ -6,7 +6,7 @@ import pytest
 
 from iphone_backup.adoption import AdoptionError, LegacyGenerationAdopter
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
-from iphone_backup.models import Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 
 
 class FakeGuard:
@@ -88,3 +88,35 @@ def test_adoption_rejects_marker_for_another_slot(tmp_path: Path) -> None:
     adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
     with pytest.raises(AdoptionError, match="another slot or device"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_refreshes_durability_evidence_for_current_filesystem(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    stale = GenerationMarker(
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        device_udid="device-1",
+        backup_format="mobilebackup2",
+        tool_version="old",
+        created_at=datetime.now(timezone.utc),
+        full_backup=None,
+        parent_uuid=None,
+        verification=evidence(),
+        durability=DurabilityEvidence(
+            method="fsync+syncfs",
+            filesystem_type="btrfs",
+            regular_files=3,
+            completed_at=datetime.now(timezone.utc),
+        ),
+    )
+    write_marker(path, stale)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    assert adopted.generation_uuid == stale.generation_uuid
+    assert adopted.durability is not None
+    assert adopted.durability.filesystem_type == "ext4"
