@@ -61,9 +61,9 @@ def _make_readonly_snapshot(source: Path, destination: Path) -> None:
     for current, dirs, files in os.walk(destination, topdown=False, followlinks=False):
         directory = Path(current)
         for name in files:
-            (directory / name).chmod(0o400, follow_symlinks=False)
+            (directory / name).chmod(0o400)
         for name in dirs:
-            (directory / name).chmod(0o500, follow_symlinks=False)
+            (directory / name).chmod(0o500)
         directory.chmod(0o500)
 
 
