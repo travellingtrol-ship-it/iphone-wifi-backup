@@ -92,7 +92,7 @@ class BackupRestorer:
         verifier: EncryptedBackupVerifier,
         *,
         storage_guard=None,
-        discovery_factory=BonjourDeviceDiscovery,
+        discovery_factory=None,
     ):
         self.config = config
         self.verifier = verifier
@@ -100,7 +100,7 @@ class BackupRestorer:
             config.storage_mountpoint,
             config.filesystem_uuid,
         )
-        self.discovery_factory = discovery_factory
+        self.discovery_factory = discovery_factory or (\n            lambda udid: BonjourDeviceDiscovery(\n                udid, timeout_seconds=config.discovery_timeout_seconds\n            )\n        )
         self.lock = ExclusiveRunLock(config.lock_path)
 
     def restore(
