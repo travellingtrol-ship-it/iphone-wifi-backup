@@ -11,6 +11,7 @@ from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.generation import GenerationMarker, write_marker
 from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 from iphone_backup.restore import BackupRestorer, RestoreError
+from iphone_backup.verification import VerificationError
 
 
 class FakeGuard:
@@ -246,3 +247,80 @@ def test_restore_refuses_unexpected_device_on_lockdown_connection(
             confirmed_target_udid="target-device",
         )
     assert "restore_args" not in calls
+
+
+def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    original = create_backup(config)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    decoy = outside / config.device_udid
+    decoy.mkdir()
+    (decoy / "Manifest.db").write_bytes(b"outside")
+    (decoy / "Manifest.plist").write_bytes(b"outside")
+    write_marker(
+        decoy,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="decoy",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync+syncfs",
+                filesystem_type="ext4",
+                regular_files=3,
+                completed_at=datetime.now(timezone.utc),
+            ),
+        ),
+    )
+    slot_root = config.backup_root / "Backup-A"
+    parked = config.backup_root / "Backup-A-real"
+    slot_root.rename(parked)
+    slot_root.symlink_to(outside, target_is_directory=True)
+    verifier = FakeVerifier()
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+
+    with pytest.raises(RestoreError, match="selected backup path is missing or unsafe"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+    assert verifier.verified == []
+    assert original.exists()
+
+
+def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+
+    class MissingPasswordVerifier(FakeVerifier):
+        def backup_password(self):
+            raise VerificationError("Secret Service unavailable")
+
+    restorer = BackupRestorer(
+        config,
+        MissingPasswordVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+    with pytest.raises(RestoreError, match="password is unavailable from Secret Service"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
