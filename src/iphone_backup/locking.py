@@ -6,7 +6,7 @@ import os
 import stat
 from pathlib import Path
 
-from .durability import DurabilityError, open_directory_nofollow
+from .durability import DurabilityError, ensure_directory_path_nofollow
 
 
 class LockError(RuntimeError):
@@ -27,12 +27,11 @@ class ExclusiveRunLock:
     def acquire(self) -> None:
         if self._fd is not None:
             raise LockError("lock object is already acquired")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         parent_fd = -1
         fd = -1
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            parent_fd = open_directory_nofollow(self.path.parent)
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
             fd = os.open(self.path.name, flags, 0o600, dir_fd=parent_fd)
         except (OSError, DurabilityError) as exc:
             if fd >= 0:
