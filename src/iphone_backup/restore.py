@@ -155,14 +155,18 @@ class BackupRestorer:
                 try:
                     current_slot = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
                     current_backup = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
-                    if (current_slot.lstat().st_dev, current_slot.lstat().st_ino) != slot_identity:
+                    slot_before = current_slot.lstat()
+                    backup_before = current_backup.lstat()
+                    if (slot_before.st_dev, slot_before.st_ino) != slot_identity:
                         raise RestoreError("selected backup slot identity changed before snapshot creation")
-                    if (current_backup.lstat().st_dev, current_backup.lstat().st_ino) != backup_identity:
+                    if (backup_before.st_dev, backup_before.st_ino) != backup_identity:
                         raise RestoreError("selected backup identity changed before snapshot creation")
                     _make_readonly_snapshot(current_backup, snapshot_backup)
-                    if (current_slot.lstat().st_dev, current_slot.lstat().st_ino) != slot_identity:
+                    slot_after = current_slot.lstat()
+                    backup_after = current_backup.lstat()
+                    if (slot_after.st_dev, slot_after.st_ino) != slot_identity:
                         raise RestoreError("selected backup slot identity changed during snapshot creation")
-                    if (current_backup.lstat().st_dev, current_backup.lstat().st_ino) != backup_identity:
+                    if (backup_after.st_dev, backup_after.st_ino) != backup_identity:
                         raise RestoreError("selected backup identity changed during snapshot creation")
                     snapshot_marker = read_marker(snapshot_backup)
                     if snapshot_marker.generation_uuid != marker.generation_uuid or snapshot_marker.device_udid.casefold() != source_udid.casefold():
