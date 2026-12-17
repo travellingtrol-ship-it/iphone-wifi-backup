@@ -18,6 +18,80 @@ class DurabilityError(RuntimeError):
     """A required filesystem durability or inventory operation failed."""
 
 
+def mount_id_for_fd(fd: int) -> int:
+    """Read Linux's mount ID for an already-open descriptor (distinguishes bind mounts)."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii") as stream:
+            for line in stream:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError) as exc:
+        raise DurabilityError(f"cannot identify mount for open descriptor: {exc}") from exc
+    raise DurabilityError("kernel did not expose a mount ID for an open descriptor")
+
+
+def preflight_tree_mounts(
+    root_fd: int,
+    expected_mount_id: int,
+    display_path: Path,
+    *,
+    skip_root_names: tuple[str, ...] = (),
+) -> None:
+    """Inspect an entire tree without mutation and reject mount crossings or unsafe entries."""
+    def walk(directory_fd: int, current_path: Path, *, is_root: bool) -> None:
+        with os.scandir(directory_fd) as iterator:
+            names = sorted(entry.name for entry in iterator)
+        for name in names:
+            if is_root and name in skip_root_names:
+                continue
+            child_path = current_path / name
+            try:
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    raise DurabilityError(f"symlink in protected tree: {child_path}")
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        opened = os.fstat(child_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise DurabilityError(f"directory changed during mount preflight: {child_path}")
+                        if mount_id_for_fd(child_fd) != expected_mount_id:
+                            raise DurabilityError(f"nested mount boundary in protected tree: {child_path}")
+                        walk(child_fd, child_path, is_root=False)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        raise DurabilityError(f"hard-linked file in protected tree: {child_path}")
+                    file_fd = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        opened = os.fstat(file_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise DurabilityError(f"file changed during mount preflight: {child_path}")
+                        if mount_id_for_fd(file_fd) != expected_mount_id:
+                            raise DurabilityError(f"nested mount boundary in protected tree: {child_path}")
+                    finally:
+                        os.close(file_fd)
+                else:
+                    raise DurabilityError(f"unsupported special file in protected tree: {child_path}")
+            except DurabilityError:
+                raise
+            except OSError as exc:
+                raise DurabilityError(f"cannot safely preflight {child_path}: {exc}") from exc
+
+    if mount_id_for_fd(root_fd) != expected_mount_id:
+        raise DurabilityError(f"protected tree root is on an unexpected mount: {display_path}")
+    walk(root_fd, display_path, is_root=True)
+
+
 def open_directory_nofollow(path: Path) -> int:
     """Open an absolute directory path component-by-component without following symlinks."""
     absolute = Path(os.path.abspath(path))
