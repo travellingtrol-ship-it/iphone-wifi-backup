@@ -674,3 +674,27 @@ def test_commit_survives_backward_wall_clock_adjustment(tmp_path: Path) -> None:
     assert scheduler.last_success_at == future
     assert scheduler.last_full_b_at == future
     assert scheduler.last_full_a_at == observed
+
+
+def test_recovery_does_not_advance_after_visible_rename_until_parent_barriers_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+
+    def fail_recovery_barrier(*paths: str) -> None:
+        raise TransactionError("simulated recovered-rename fsync failure")
+
+    monkeypatch.setattr(manager, "_sync_visible_rename", fail_recovery_barrier)
+    with pytest.raises(TransactionError, match="recovered-rename fsync failure"):
+        manager.recover()
+
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.rollback_path).is_dir()
+    assert not Path(tx.active_path).exists()
