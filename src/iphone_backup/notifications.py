@@ -91,6 +91,13 @@ class SecretToolTokenProvider:
         return token
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward an authenticated notification request to a redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class NtfyNotifier:
     """Deliver an iPhone push notification through an authenticated ntfy topic."""
 
@@ -124,7 +131,8 @@ class NtfyNotifier:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            opener = urllib.request.build_opener(_NoRedirect())
+            with opener.open(request, timeout=self.timeout_seconds) as response:
                 if response.status < 200 or response.status >= 300:
                     raise NotificationError(f"ntfy returned HTTP {response.status}")
         except urllib.error.HTTPError as exc:
