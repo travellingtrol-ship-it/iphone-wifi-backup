@@ -1,4 +1,6 @@
 import json
+
+import pytest
 from pathlib import Path
 
 import iphone_backup.cli as cli_module
@@ -53,3 +55,22 @@ def test_status_reports_unmounted_if_ssd_disappears_during_free_space_check(
     status = json.loads(capsys.readouterr().out)
     assert status["storage_mounted"] is False
     assert status["free_bytes"] is None
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ("settings-audit-pending", 1),
+        ("backup-complete:settings-audit-pending", 1),
+        ("recovered:settings-audit-pending", 1),
+        ("backup-committed-retirement-pending", 1),
+        ("needs-operator:ambiguous transaction", 2),
+        ("backup-complete:A:full:committed", 0),
+        ("recovered:committed", 0),
+        ("device-unavailable", 0),
+        ("not-due", 0),
+        ("unknown-future-status", 1),
+    ],
+)
+def test_runner_result_exit_codes_are_explicit(result: str, expected: int) -> None:
+    assert cli_module._run_exit_code(result) == expected
