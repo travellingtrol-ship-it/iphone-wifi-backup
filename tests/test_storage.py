@@ -215,3 +215,83 @@ def test_safe_remove_tree_preflights_nested_mounts_before_deletion(
 
     assert early_file.read_text() == "preserve"
     assert (nested / "outside-data").read_text() == "preserve"
+
+
+def test_ensure_directory_repeats_parent_fsync_for_existing_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    existing = root / "Backup-A"
+    existing.mkdir(parents=True)
+    real_fsync = os.fsync
+    synced_paths = []
+
+    def recording_fsync(fd: int) -> None:
+        synced_paths.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", recording_fsync)
+    ensure_directory(root, existing)
+
+    assert root in synced_paths
+
+
+def test_ensure_directory_rejects_same_device_nested_mount_before_descending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    nested = root / "nested-bind"
+    nested.mkdir(parents=True)
+    real_mount_id = storage_module.mount_id_for_fd
+
+    def fake_mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        if target.endswith("/nested-bind"):
+            return 999
+        return real_mount_id(fd)
+
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", fake_mount_id)
+    with pytest.raises(StorageOperationError, match="mount boundary"):
+        ensure_directory(root, nested / "new-child")
+
+    assert not (nested / "new-child").exists()
+
+
+def test_storage_guard_validates_btrfs_using_mountinfo_source_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import io
+    import stat
+    from types import SimpleNamespace
+
+    mountpoint = tmp_path / "btrfs-mount"
+    mountpoint.mkdir()
+    filesystem_uuid = "11111111-2222-4333-8444-555555555555"
+    expected_rdev = os.makedev(259, 1)
+    device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
+    source_path = Path("/dev/fake-btrfs")
+    real_stat = Path.stat
+    real_open = builtins.open
+
+    def fake_stat(path: Path, *args, **kwargs):
+        if path == device_path or path == source_path:
+            return SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=expected_rdev)
+        if path == mountpoint:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=os.makedev(0, 42))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(storage_module.os.path, "ismount", lambda path: True)
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            return io.StringIO(
+                f"36 25 0:42 / {mountpoint} rw,relatime - btrfs {source_path} rw\\n"
+            )
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    guard = storage_module.StorageGuard(mountpoint, filesystem_uuid)
+
+    assert guard.validate() == "btrfs"
