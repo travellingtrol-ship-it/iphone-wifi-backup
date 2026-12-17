@@ -309,7 +309,7 @@ def test_runner_returns_error_for_unsafe_lock_path(
     assert result == "error"
 
 
-def test_runner_retries_pending_settings_audit_before_due_check(
+def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
