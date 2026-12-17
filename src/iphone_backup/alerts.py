@@ -138,7 +138,7 @@ class AlertService:
             )
         priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
         return self._send(
-            Notification("iPhone backup maintenance warning", "\\n".join(parts), priority),
+            Notification("iPhone backup maintenance warning", "\n".join(parts), priority),
             now,
             storage_due=storage.alert_due,
             full_due=full_age.alert_due,
@@ -171,7 +171,7 @@ class AlertService:
         if not assessment.alert_due:
             return []
         body = (
-            f"{assessment.reason}.\\n"
+            f"{assessment.reason}.\n"
             "A successful full backup is required to refresh the A/B recovery set."
         )
         return self._send(
