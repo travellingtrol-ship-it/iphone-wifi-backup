@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import os
+import stat
 from typing import Callable
 from uuid import uuid4
 
@@ -47,8 +48,27 @@ class LegacyGenerationAdopter:
             generation_info = path.stat()
         except OSError as exc:
             raise AdoptionError(f"cannot inspect backup filesystem identity: {exc}") from exc
-        if generation_info.st_dev != root_info.st_dev or os.path.ismount(path):
-            raise AdoptionError("legacy generation is a mountpoint or resides on another filesystem")
+        if (
+            (info.st_dev, info.st_ino) != (generation_info.st_dev, generation_info.st_ino)
+            or generation_info.st_dev != root_info.st_dev
+            or os.path.ismount(path)
+        ):
+            raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+        def revalidate_path_identity() -> None:
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise AdoptionError(f"legacy generation path changed during adoption: {exc}") from exc
+            if (
+                (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(current.st_mode)
+                or stat.S_ISLNK(current.st_mode)
+                or current.st_dev != root_info.st_dev
+                or os.path.ismount(path)
+            ):
+                raise AdoptionError("legacy generation path identity changed during adoption")
+
+        revalidate_path_identity()
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
@@ -105,7 +125,9 @@ class LegacyGenerationAdopter:
                 expected_transaction_id=marker.transaction_id,
             )
         self.storage_guard.validate()
+        revalidate_path_identity()
         fresh = self._verify(path, device_udid)
+        revalidate_path_identity()
         if fresh.file_count != marker.verification.file_count:
             raise AdoptionError("legacy generation file count changed during adoption")
         if fresh.level != marker.verification.level:
