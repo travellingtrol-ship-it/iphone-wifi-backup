@@ -6,7 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from .models import PersistentState
-from .scheduler import daily_alert_allowed, full_backup_overdue
+from .scheduler import full_backup_overdue
 
 
 GIB = 1024**3
@@ -44,7 +44,7 @@ def assess_storage(
             free_bytes=free_bytes,
             proceed=False,
             warning=True,
-            alert_due=daily_alert_allowed(state.last_storage_alert_at, now, timezone_name),
+            alert_due=True,
             reason=f"below the configured {min_free_bytes / GIB:g} GiB safety reserve; postpone backup",
         )
     if free_bytes < alert_free_bytes:
@@ -70,7 +70,7 @@ def assess_full_backup_age(
     timezone_name: str,
 ) -> FullBackupAssessment:
     overdue = full_backup_overdue(state.scheduler, now)
-    due = overdue and daily_alert_allowed(state.last_full_backup_alert_at, now, timezone_name)
+    due = overdue
     return FullBackupAssessment(
         overdue=overdue,
         alert_due=due,
