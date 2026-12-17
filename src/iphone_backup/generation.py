@@ -170,37 +170,50 @@ def write_marker(root: Path, marker: GenerationMarker) -> Path:
 
 
 def read_marker(root: Path) -> GenerationMarker:
-    """Read marker without following symlinks and reject replacement races."""
+    """Read the marker through a pinned generation directory descriptor."""
     root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         root_info = root.lstat()
-        if not stat.S_ISDIR(root_info.st_mode):
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
             raise GenerationError("generation root must be a real directory")
-        path = root / MARKER_NAME
-        marker_info = path.lstat()
+        root_fd = os.open(root, flags)
+    except GenerationError:
+        raise
+    except OSError as exc:
+        raise GenerationError(f"cannot safely open generation root: {exc}") from exc
+    try:
+        opened_root = os.fstat(root_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root changed while opening")
+        marker_info = os.stat(MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
         if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_nlink != 1:
             raise GenerationError("generation marker must be a single-link regular file")
         if marker_info.st_size > MAX_MARKER_BYTES:
             raise GenerationError("generation marker exceeds maximum size")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as stream:
+        marker_fd = os.open(
+            MARKER_NAME,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root_fd,
+        )
+        with os.fdopen(marker_fd, "rb") as stream:
             opened = os.fstat(stream.fileno())
             if (opened.st_dev, opened.st_ino) != (marker_info.st_dev, marker_info.st_ino):
                 raise GenerationError("generation marker changed while opening")
             raw = stream.read(MAX_MARKER_BYTES + 1)
         if len(raw) > MAX_MARKER_BYTES:
             raise GenerationError("generation marker exceeds maximum size")
-        data = json.loads(raw)
-        marker = GenerationMarker.from_dict(data)
-        final = root.lstat()
-        if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
-            raise GenerationError("generation root changed while reading marker")
+        marker = GenerationMarker.from_dict(json.loads(raw))
+        final_root = os.fstat(root_fd)
+        if (final_root.st_dev, final_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root identity changed while reading marker")
         return marker
     except GenerationError:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise GenerationError(f"cannot read generation marker: {exc}") from exc
+    finally:
+        os.close(root_fd)
 
 
 def require_generation(
