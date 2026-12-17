@@ -214,18 +214,19 @@ class BackupRunner:
             if device is None:
                 self.logger.info("paired iPhone is not currently discoverable; slot remains pending")
                 return "device-unavailable"
-            if device.udid != self.config.device_udid:
+            if device.udid.casefold() != self.config.device_udid.casefold():
                 raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
+            device_udid = self.config.device_udid
 
             slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
             ensure_directory(self.config.backup_root, slot_root)
-            active_path = slot_root / device.udid
+            active_path = slot_root / device_udid
             previous_uuid = None
             if self._path_exists(active_path):
                 previous_marker = self.adopter.adopt(
                     active_path,
                     slot=plan.slot,
-                    device_udid=device.udid,
+                    device_udid=device_udid,
                 )
                 previous_uuid = previous_marker.generation_uuid
 
@@ -233,10 +234,10 @@ class BackupRunner:
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
             candidate_parent = self.config.backup_root / ".staging" / transaction_id
-            candidate_path = candidate_parent / device.udid
-            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device.udid
-            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device.udid
-            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device.udid
+            candidate_path = candidate_parent / device_udid
+            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_udid
+            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_udid
+            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_udid
 
             tx = TransactionRecord(
                 transaction_id=transaction_id,
@@ -248,7 +249,7 @@ class BackupRunner:
                 rejected_path=str(rejected_path),
                 quarantine_path=str(quarantine_path),
                 candidate_uuid=candidate_uuid,
-                device_udid=device.udid,
+                device_udid=device_udid,
                 full_backup=full,
                 previous_uuid=previous_uuid,
             )
@@ -261,7 +262,7 @@ class BackupRunner:
 
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
-                device_udid=device.udid,
+                device_udid=device_udid,
                 mobdev2_host=device.host,
                 timeout_seconds=self.config.backup_timeout_seconds,
                 space_check_interval_seconds=self.config.space_check_interval_seconds,
@@ -285,12 +286,12 @@ class BackupRunner:
             if not self._path_exists(candidate_path) or candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
-            evidence = self.verifier.verify(candidate_path, device.udid)
+            evidence = self.verifier.verify(candidate_path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=candidate_uuid,
                 transaction_id=transaction_id,
                 slot=plan.slot,
-                device_udid=device.udid,
+                device_udid=device_udid,
                 backup_format="mobilebackup2",
                 tool_version=self._tool_version(),
                 created_at=now.astimezone(timezone.utc),
@@ -305,11 +306,11 @@ class BackupRunner:
                 "backup committed: slot=%s mode=%s device=%s host=%s",
                 plan.slot.value,
                 "full" if full else "incremental",
-                device.udid,
+                device_udid,
                 device.host,
             )
             try:
-                inventory = self.settings_inventory.inventory(active_path, device.udid)
+                inventory = self.settings_inventory.inventory(active_path, device_udid)
                 changes = self.settings_audit.capture(
                     inventory,
                     generation_uuid=candidate_uuid,
