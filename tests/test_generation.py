@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,3 +81,30 @@ def test_wrong_generation_uuid_fails_closed(tmp_path: Path) -> None:
             transaction_id=actual.transaction_id,
             slot=Slot.A,
         )
+
+
+def test_write_marker_does_not_follow_generation_root_replaced_by_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    parked = tmp_path / "candidate-real"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_open = os.open
+    swapped = False
+
+    def swap_root_before_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == root and not swapped:
+            root.rename(parked)
+            root.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("iphone_backup.generation.os.open", swap_root_before_open)
+    with pytest.raises(GenerationError, match="safely open"):
+        write_marker(root, marker())
+
+    assert not (outside / MARKER_NAME).exists()
+    assert not (parked / MARKER_NAME).exists()
