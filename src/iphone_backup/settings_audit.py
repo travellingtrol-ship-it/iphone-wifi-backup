@@ -149,37 +149,138 @@ class SettingsAudit:
             return {}
         return filter_settings_inventory(data["entries"])
 
+    MAX_LOG_SEGMENT_BYTES = 32 * 1024 * 1024
+
     def _append_log(self, record: dict) -> None:
         parent_fd = -1
-        created = False
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        if len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+            raise SettingsAuditError("one settings audit record exceeds the maximum segment size")
         try:
             parent_fd = ensure_directory_path_nofollow(self.state_directory)
+            current_size = 0
             try:
-                os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                current_info = os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                created = True
+                current_info = None
+            if current_info is not None:
+                if not stat.S_ISREG(current_info.st_mode) or current_info.st_nlink != 1:
+                    raise SettingsAuditError("settings audit log must be a single-link regular file")
+                current_size = current_info.st_size
+                if current_size > self.MAX_LOG_SEGMENT_BYTES:
+                    raise SettingsAuditError("current settings audit segment exceeds its size limit")
+
+            if current_size + len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+                archive_numbers = []
+                for name in os.listdir(parent_fd):
+                    match = re.fullmatch(r"settings-changes-(\\d{8})\\.jsonl", name)
+                    if match:
+                        archive_numbers.append(int(match.group(1)))
+                archive_name = f"settings-changes-{max(archive_numbers, default=0) + 1:08d}.jsonl"
+                if current_info is not None:
+                    try:
+                        os.stat(archive_name, dir_fd=parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise SettingsAuditError("settings audit archive name already exists")
+                    os.rename(
+                        self.log_path.name,
+                        archive_name,
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                    )
+                    os.fsync(parent_fd)
+                current_info = None
+                current_size = 0
+
+            created = current_info is None
             fd = os.open(self.log_path.name, flags, 0o600, dir_fd=parent_fd)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise SettingsAuditError("settings audit log must be a single-link regular file")
-                payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                if info.st_size + len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+                    raise SettingsAuditError("settings audit segment admission check failed")
                 view = memoryview(payload)
                 while view:
                     written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while appending settings audit record")
                     view = view[written:]
                 os.fsync(fd)
             finally:
                 os.close(fd)
             if created:
                 os.fsync(parent_fd)
+        except SettingsAuditError:
+            raise
         except (OSError, ValueError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
         finally:
             if parent_fd >= 0:
                 os.close(parent_fd)
 
+    def _read_log_file(self, parent_fd: int, name: str, *, repair_tail: bool) -> list[dict]:
+        try:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot inspect settings audit segment {name}: {exc}") from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size > self.MAX_LOG_SEGMENT_BYTES
+        ):
+            raise SettingsAuditError(f"settings audit segment is not a safe bounded regular file: {name}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise SettingsAuditError(f"settings audit segment changed while opening: {name}")
+                raw = stream.read(self.MAX_LOG_SEGMENT_BYTES + 1)
+        except SettingsAuditError:
+            raise
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot read settings audit segment {name}: {exc}") from exc
+        if len(raw) > self.MAX_LOG_SEGMENT_BYTES:
+            raise SettingsAuditError(f"settings audit segment exceeds its size limit: {name}")
+        if raw and not raw.endswith(b"\\n"):
+            if not repair_tail:
+                raise SettingsAuditError(f"archived settings audit segment has an incomplete record: {name}")
+            last_complete = raw.rfind(b"\\n") + 1
+            write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                write_fd = os.open(name, write_flags, dir_fd=parent_fd)
+                try:
+                    current = os.fstat(write_fd)
+                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError(f"settings audit segment changed before tail repair: {name}")
+                    os.ftruncate(write_fd, last_complete)
+                    os.fsync(write_fd)
+                finally:
+                    os.close(write_fd)
+            except SettingsAuditError:
+                raise
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
+            raw = raw[:last_complete]
+        records: list[dict] = []
+        try:
+            for line in raw.splitlines():
+                if not line:
+                    continue
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("record is not an object")
+                records.append(record)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise SettingsAuditError(f"settings audit segment contains a malformed complete record: {name}") from exc
+        return records
 
     def _read_log_records(self) -> list[dict]:
         try:
@@ -188,57 +289,18 @@ class SettingsAudit:
             raise SettingsAuditError(f"cannot safely open settings log directory: {exc}") from exc
         try:
             try:
-                info = os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                return []
+                names = os.listdir(parent_fd)
             except OSError as exc:
-                raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
-                raise SettingsAuditError("settings audit log is not a safe regular file")
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            try:
-                fd = os.open(self.log_path.name, flags, dir_fd=parent_fd)
-                with os.fdopen(fd, "rb") as stream:
-                    opened = os.fstat(stream.fileno())
-                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                        raise SettingsAuditError("settings audit log changed while opening")
-                    raw = stream.read(32 * 1024 * 1024 + 1)
-            except SettingsAuditError:
-                raise
-            except OSError as exc:
-                raise SettingsAuditError(f"cannot read settings audit log: {exc}") from exc
-            if len(raw) > 32 * 1024 * 1024:
-                raise SettingsAuditError("settings audit log exceeds its size limit")
-            if raw and not raw.endswith(b"\n"):
-                # Discard only an incomplete trailing record after an interrupted append.
-                last_complete = raw.rfind(b"\n") + 1
-                write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-                try:
-                    write_fd = os.open(self.log_path.name, write_flags, dir_fd=parent_fd)
-                    try:
-                        current = os.fstat(write_fd)
-                        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                            raise SettingsAuditError("settings audit log changed before tail repair")
-                        os.ftruncate(write_fd, last_complete)
-                        os.fsync(write_fd)
-                    finally:
-                        os.close(write_fd)
-                except SettingsAuditError:
-                    raise
-                except OSError as exc:
-                    raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
-                raw = raw[:last_complete]
+                raise SettingsAuditError(f"cannot list settings audit segments: {exc}") from exc
+            archives = []
+            for name in names:
+                match = re.fullmatch(r"settings-changes-(\\d{8})\\.jsonl", name)
+                if match:
+                    archives.append((int(match.group(1)), name))
             records: list[dict] = []
-            try:
-                for line in raw.splitlines():
-                    if not line:
-                        continue
-                    record = json.loads(line.decode("utf-8"))
-                    if not isinstance(record, dict):
-                        raise ValueError("record is not an object")
-                    records.append(record)
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                raise SettingsAuditError(f"settings audit log contains a malformed complete record: {exc}") from exc
+            for _, name in sorted(archives):
+                records.extend(self._read_log_file(parent_fd, name, repair_tail=False))
+            records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
             return records
         finally:
             os.close(parent_fd)
