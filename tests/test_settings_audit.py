@@ -1,3 +1,4 @@
+import fcntl
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -289,3 +290,63 @@ def test_incomplete_audit_record_preserves_last_good_snapshot_and_is_idempotent(
         captured_at=now + timedelta(days=1),
     ) == []
     assert audit.snapshot_path.read_bytes() == snapshot_before
+
+
+
+def test_retry_resynchronizes_existing_log_record_before_marking_audit_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    first, interrupted = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+
+    log_info = audit.log_path.stat()
+    real_fsync = audit_module.os.fsync
+    failed = False
+
+    def fail_append_file_sync(fd: int) -> None:
+        nonlocal failed
+        info = os.fstat(fd)
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if (
+            not failed
+            and (info.st_dev, info.st_ino) == (log_info.st_dev, log_info.st_ino)
+            and (flags & os.O_ACCMODE) == os.O_WRONLY
+        ):
+            failed = True
+            raise OSError("simulated audit append fsync failure")
+        real_fsync(fd)
+
+    import os
+    monkeypatch.setattr(audit_module.os, "fsync", fail_append_file_sync)
+    with pytest.raises(SettingsAuditError, match="cannot append settings audit log"):
+        audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+    assert failed
+
+    monkeypatch.setattr(audit_module.os, "fsync", real_fsync)
+    log_info = audit.log_path.stat()
+    directory_info = audit.state_directory.stat()
+    synced_log = False
+    synced_directory = False
+
+    def record_retry_barriers(fd: int) -> None:
+        nonlocal synced_log, synced_directory
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (log_info.st_dev, log_info.st_ino):
+            synced_log = True
+        if (info.st_dev, info.st_ino) == (directory_info.st_dev, directory_info.st_ino):
+            synced_directory = True
+        real_fsync(fd)
+
+    monkeypatch.setattr(audit_module.os, "fsync", record_retry_barriers)
+    changes = audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+
+    assert synced_log
+    assert synced_directory
+    assert changes[0]["previous_sha256"] == "a" * 64
+    records = audit._read_log_records()
+    assert [record["generation_uuid"] for record in records] == [first, interrupted]
