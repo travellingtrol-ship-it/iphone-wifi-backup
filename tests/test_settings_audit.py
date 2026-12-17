@@ -139,3 +139,26 @@ def test_interrupted_partial_audit_log_tail_is_discarded_before_next_append(tmp_
     records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
     assert [record["generation_uuid"] for record in records] == [first, second]
     assert records[-1]["changes"][0]["previous_sha256"] == "a" * 64
+
+
+def test_retry_for_same_generation_rejects_changed_inventory_and_preserves_baseline(
+    tmp_path: Path,
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    original = "a" * 64
+    changed = "b" * 64
+
+    audit.capture({pref: original}, generation_uuid=generation, captured_at=now)
+    snapshot_before = audit.snapshot_path.read_bytes()
+    log_before = audit.log_path.read_bytes()
+
+    with pytest.raises(SettingsAuditError, match="different inventory"):
+        audit.capture({pref: changed}, generation_uuid=generation, captured_at=now)
+
+    assert audit.snapshot_path.read_bytes() == snapshot_before
+    assert audit.log_path.read_bytes() == log_before
+    snapshot = json.loads(audit.snapshot_path.read_text())
+    assert snapshot["entries"][pref] == original
