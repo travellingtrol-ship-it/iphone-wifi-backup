@@ -205,7 +205,7 @@ def test_reconciliation_rejects_malformed_latest_complete_record(tmp_path: Path)
 def test_audit_log_rotates_into_bounded_segments_without_losing_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(SettingsAudit, "MAX_LOG_SEGMENT_BYTES", 500)
+    monkeypatch.setattr(SettingsAudit, "MAX_LOG_SEGMENT_BYTES", 1024)
     audit = SettingsAudit(tmp_path)
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     pref = "HomeDomain/Library/Preferences/settings.plist"
