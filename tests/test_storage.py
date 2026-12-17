@@ -172,7 +172,7 @@ def test_durable_rename_restores_entry_if_source_name_is_exchanged(
         return real_rename(src_fd, src_name, dst_fd, dst_name)
 
     monkeypatch.setattr(storage_module, "_rename_noreplace", exchange_source_then_rename)
-    with pytest.raises(StorageOperationError, match="source identity changed during operation"):
+    with pytest.raises(StorageOperationError, match="rename source identity changed"):
         durable_rename(root, source, destination)
 
     assert (source / "payload").read_text() == "replacement"
