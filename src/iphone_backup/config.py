@@ -153,6 +153,16 @@ class BackupConfig:
             lock_path.absolute().relative_to(state_dir.absolute())
         except ValueError as exc:
             raise ConfigurationError("lock_path must be inside state_directory") from exc
+        reserved_lock_paths = {
+            state_dir,
+            state_dir / "state.json",
+            state_dir / "state.json.lock",
+            state_dir / "runner.log",
+        }
+        if lock_path.parent != state_dir or lock_path in reserved_lock_paths:
+            raise ConfigurationError(
+                "lock_path must be a dedicated file directly inside state_directory"
+            )
 
         notification_config = NotificationConfig(**notifications)
         for key in ("sendmail", "email_sender", "email_recipient", "ntfy_server", "ntfy_topic",
