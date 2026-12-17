@@ -67,6 +67,23 @@ def _make_readonly_snapshot(source: Path, destination: Path) -> None:
         directory.chmod(0o500)
 
 
+def _make_tree_removable(root: Path) -> None:
+    """Restore owner write permissions so TemporaryDirectory can clean the snapshot."""
+    if not root.exists() or root.is_symlink():
+        return
+    for current, dirs, files in os.walk(root, topdown=False, followlinks=False):
+        directory = Path(current)
+        for name in files:
+            item = directory / name
+            if not item.is_symlink():
+                item.chmod(0o600)
+        for name in dirs:
+            item = directory / name
+            if not item.is_symlink():
+                item.chmod(0o700)
+        directory.chmod(0o700)
+
+
 class BackupRestorer:
     def __init__(
         self,
@@ -153,58 +170,62 @@ class BackupRestorer:
                 snapshot_parent = Path(private_directory)
                 snapshot_backup = snapshot_parent / source_udid
                 try:
-                    current_slot = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
-                    current_backup = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
-                    slot_before = current_slot.lstat()
-                    backup_before = current_backup.lstat()
-                    if (slot_before.st_dev, slot_before.st_ino) != slot_identity:
-                        raise RestoreError("selected backup slot identity changed before snapshot creation")
-                    if (backup_before.st_dev, backup_before.st_ino) != backup_identity:
-                        raise RestoreError("selected backup identity changed before snapshot creation")
-                    _make_readonly_snapshot(current_backup, snapshot_backup)
-                    slot_after = current_slot.lstat()
-                    backup_after = current_backup.lstat()
-                    if (slot_after.st_dev, slot_after.st_ino) != slot_identity:
-                        raise RestoreError("selected backup slot identity changed during snapshot creation")
-                    if (backup_after.st_dev, backup_after.st_ino) != backup_identity:
-                        raise RestoreError("selected backup identity changed during snapshot creation")
-                    snapshot_marker = read_marker(snapshot_backup)
-                    if snapshot_marker.generation_uuid != marker.generation_uuid or snapshot_marker.device_udid.casefold() != source_udid.casefold():
-                        raise RestoreError("private restore snapshot has a different generation identity")
-                    evidence = self.verifier.verify(snapshot_backup, source_udid)
-                    if (
-                        evidence.file_count != marker.verification.file_count
-                        or evidence.level != marker.verification.level
-                    ):
-                        raise RestoreError("private restore snapshot verification differs from its generation marker")
-                except RestoreError:
-                    raise
-                except (OSError, GenerationError, VerificationError, shutil.Error) as exc:
-                    raise RestoreError("could not create and verify a private restore snapshot") from exc
-
-                discovery = self.discovery_factory(target_udid)
-                try:
-                    device = discovery.discover()
-                except DeviceDiscoveryError as exc:
-                    raise RestoreError("target iPhone could not be discovered over paired Wi-Fi") from exc
-                if device is None or device.udid.casefold() != target_udid.casefold():
-                    raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
-
-                try:
-                    password = self.verifier.backup_password()
-                except VerificationError as exc:
-                    raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
-
-                try:
-                    asyncio.run(self._restore_async(
-                        host=device.host,
-                        target_udid=target_udid,
-                        source_udid=source_udid,
-                        slot_root=snapshot_parent,
-                        password=password,
-                    ))
-                except Exception as exc:
-                    raise RestoreError(f"encrypted restore failed ({type(exc).__name__})") from exc
+                    try:
+                        current_slot = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+                        current_backup = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+                        slot_before = current_slot.lstat()
+                        backup_before = current_backup.lstat()
+                        if (slot_before.st_dev, slot_before.st_ino) != slot_identity:
+                            raise RestoreError("selected backup slot identity changed before snapshot creation")
+                        if (backup_before.st_dev, backup_before.st_ino) != backup_identity:
+                            raise RestoreError("selected backup identity changed before snapshot creation")
+                        _make_readonly_snapshot(current_backup, snapshot_backup)
+                        slot_after = current_slot.lstat()
+                        backup_after = current_backup.lstat()
+                        if (slot_after.st_dev, slot_after.st_ino) != slot_identity:
+                            raise RestoreError("selected backup slot identity changed during snapshot creation")
+                        if (backup_after.st_dev, backup_after.st_ino) != backup_identity:
+                            raise RestoreError("selected backup identity changed during snapshot creation")
+                        snapshot_marker = read_marker(snapshot_backup)
+                        if snapshot_marker.generation_uuid != marker.generation_uuid or snapshot_marker.device_udid.casefold() != source_udid.casefold():
+                            raise RestoreError("private restore snapshot has a different generation identity")
+                        evidence = self.verifier.verify(snapshot_backup, source_udid)
+                        if (
+                            evidence.file_count != marker.verification.file_count
+                            or evidence.level != marker.verification.level
+                        ):
+                            raise RestoreError("private restore snapshot verification differs from its generation marker")
+                    except RestoreError:
+                        raise
+                    except (OSError, GenerationError, VerificationError, shutil.Error) as exc:
+                        raise RestoreError("could not create and verify a private restore snapshot") from exc
+    
+                    discovery = self.discovery_factory(target_udid)
+                    try:
+                        device = discovery.discover()
+                    except DeviceDiscoveryError as exc:
+                        raise RestoreError("target iPhone could not be discovered over paired Wi-Fi") from exc
+                    if device is None or device.udid.casefold() != target_udid.casefold():
+                        raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
+    
+                    try:
+                        password = self.verifier.backup_password()
+                    except VerificationError as exc:
+                        raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
+    
+                    try:
+                        asyncio.run(self._restore_async(
+                            host=device.host,
+                            target_udid=target_udid,
+                            source_udid=source_udid,
+                            slot_root=snapshot_parent,
+                            password=password,
+                        ))
+                    except Exception as exc:
+                        raise RestoreError(f"encrypted restore failed ({type(exc).__name__})") from exc
+    
+                finally:
+                    _make_tree_removable(snapshot_backup)
         except RestoreError:
             raise
         except OSError as exc:
