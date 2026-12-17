@@ -109,6 +109,33 @@ class StateStore:
         except (TypeError, ValueError, KeyError, AttributeError) as exc:
             raise StateCorruptError(f"state document violates its schema: {exc}") from exc
 
+    def has_persisted_state(self) -> bool:
+        """Return whether a validly located state file exists, without inventing defaults."""
+        with self._lock(exclusive=False):
+            try:
+                parent_fd = open_directory_nofollow(self.path.parent)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"cannot safely inspect state directory: {exc}") from exc
+            try:
+                try:
+                    info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                except OSError as exc:
+                    raise StateStoreError(f"cannot inspect state file: {exc}") from exc
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StateCorruptError("state path must be a single-link regular file")
+                return True
+            finally:
+                os.close(parent_fd)
+
+    def _check_encoded_size(self, state: PersistentState) -> None:
+        payload = (json.dumps(state.to_dict(), sort_keys=True, separators=(",", ":")) + "\\n").encode()
+        if len(payload) > MAX_STATE_BYTES:
+            raise StateStoreError(
+                f"encoded state would exceed the maximum permitted size ({MAX_STATE_BYTES} bytes)"
+            )
+
     def load(self) -> PersistentState:
         """Load state, returning an in-memory initial state when no file exists."""
         with self._lock(exclusive=False):
@@ -137,6 +164,7 @@ class StateStore:
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
+            self._check_encoded_size(updated)
             try:
                 atomic_write_json(self.path, updated.to_dict(), mode=0o600)
             except (OSError, DurabilityError) as exc:
