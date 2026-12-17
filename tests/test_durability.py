@@ -49,14 +49,35 @@ def test_fsync_tree_rejects_hardlinks(tmp_path: Path) -> None:
         fsync_tree(root)
 
 
-def test_fsync_tree_rejects_mount_boundary_by_device(tmp_path: Path) -> None:
+def test_fsync_tree_rejects_mount_boundary_by_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "candidate"
     root.mkdir()
-    (root / "payload").write_text("payload")
-    # This invariant is checked against st_dev during traversal. A normal
-    # temporary directory stays on one device; the assertion exercises the
-    # ordinary successful path without requiring privileged mount operations.
-    assert fsync_tree(root) == 1
+    payload = root / "payload"
+    payload.write_text("payload")
+    import iphone_backup.durability as durability
+
+    real_fstat = os.fstat
+
+    class DifferentDevice:
+        def __init__(self, info):
+            self._info = info
+        def __getattr__(self, name):
+            return getattr(self._info, name)
+        @property
+        def st_dev(self):
+            return self._info.st_dev + 1
+
+    def fake_fstat(fd: int):
+        info = real_fstat(fd)
+        if os.readlink(f"/proc/self/fd/{fd}").endswith("/payload"):
+            return DifferentDevice(info)
+        return info
+
+    monkeypatch.setattr(durability.os, "fstat", fake_fstat)
+    with pytest.raises(DurabilityError, match="different filesystem"):
+        fsync_tree(root)
 
 
 @pytest.mark.skipif(not hasattr(os, "uname") or os.uname().sysname != "Linux",
@@ -126,7 +147,14 @@ def test_ensure_directory_path_nofollow_fsyncs_parent_for_new_components(
     os.close(fd)
 
     assert target.is_dir()
-    assert len(calls) >= 2
+    expected_parents = {
+        (tmp_path.stat().st_dev, tmp_path.stat().st_ino),
+        (
+            (tmp_path / "new-parent").stat().st_dev,
+            (tmp_path / "new-parent").stat().st_ino,
+        ),
+    }
+    assert expected_parents.issubset(set(calls))
 
 
 def test_fsync_tree_rejects_same_device_nested_bind_mount(
