@@ -252,6 +252,8 @@ class BackupRunner:
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
+                if recovery == "committed" and not self._complete_pending_settings_audit():
+                    return "recovered:settings-audit-pending"
                 return f"recovered:{recovery}"
 
             if not self._complete_pending_settings_audit():
