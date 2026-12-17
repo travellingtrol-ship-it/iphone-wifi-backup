@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Mapping
 from uuid import UUID
 
-from .durability import atomic_write_json, fsync_directory
+from .durability import atomic_write_json, fsync_directory, open_directory_nofollow
 
 
 class SettingsAuditError(RuntimeError):
@@ -78,33 +78,62 @@ class SettingsAudit:
         self.snapshot_path = self.state_directory / "settings-snapshot.json"
         self.log_path = self.state_directory / "settings-changes.jsonl"
 
-    def _read_previous(self) -> dict[str, str]:
+    def _read_snapshot_document(self) -> dict | None:
         try:
-            info = self.snapshot_path.lstat()
-        except FileNotFoundError:
-            return {}
+            parent_fd = open_directory_nofollow(self.snapshot_path.parent)
         except OSError as exc:
-            raise SettingsAuditError(f"cannot inspect previous settings snapshot: {exc}") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8 * 1024 * 1024:
-            raise SettingsAuditError("previous settings snapshot is not a safe regular file")
+            raise SettingsAuditError(f"cannot safely open settings state directory: {exc}") from exc
         try:
-            data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
-            if data.get("schema_version") != 1 or not isinstance(data.get("entries"), dict):
+            try:
+                info = os.stat(self.snapshot_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot inspect previous settings snapshot: {exc}") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8 * 1024 * 1024:
+                raise SettingsAuditError("previous settings snapshot is not a safe regular file")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                fd = os.open(self.snapshot_path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError("settings snapshot changed while opening")
+                    raw = stream.read(8 * 1024 * 1024 + 1)
+            except SettingsAuditError:
+                raise
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot read previous settings snapshot: {exc}") from exc
+        finally:
+            os.close(parent_fd)
+        if len(raw) > 8 * 1024 * 1024:
+            raise SettingsAuditError("previous settings snapshot exceeds its size limit")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("entries"), dict):
                 raise SettingsAuditError("previous settings snapshot has an unsupported schema")
-            return filter_settings_inventory(data["entries"])
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError) as exc:
+            return data
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SettingsAuditError(f"previous settings snapshot is unreadable: {exc}") from exc
+
+    def _read_previous(self) -> dict[str, str]:
+        data = self._read_snapshot_document()
+        if data is None:
+            return {}
+        return filter_settings_inventory(data["entries"])
 
     def _append_log(self, record: dict) -> None:
         self.state_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent_fd = -1
         created = False
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
+            parent_fd = open_directory_nofollow(self.state_directory)
             try:
-                self.log_path.lstat()
+                os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
                 created = True
-            fd = os.open(self.log_path, flags, 0o600)
+            fd = os.open(self.log_path.name, flags, 0o600, dir_fd=parent_fd)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -118,23 +147,31 @@ class SettingsAudit:
             finally:
                 os.close(fd)
             if created:
-                fsync_directory(self.state_directory)
+                os.fsync(parent_fd)
         except (OSError, ValueError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
 
     def _read_log_records(self) -> list[dict]:
         try:
-            info = self.log_path.lstat()
-        except FileNotFoundError:
-            return []
+            parent_fd = open_directory_nofollow(self.log_path.parent)
         except OSError as exc:
-            raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
+            raise SettingsAuditError(f"cannot safely open settings log directory: {exc}") from exc
+        try:
+            try:
+                info = os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return []
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot inspect settings audit log: {exc}") from exc
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 32 * 1024 * 1024:
             raise SettingsAuditError("settings audit log is not a safe regular file")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            fd = os.open(self.log_path, flags)
+            fd = os.open(self.log_path.name, flags, dir_fd=parent_fd)
             with os.fdopen(fd, "rb") as stream:
                 opened = os.fstat(stream.fileno())
                 if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
@@ -152,7 +189,7 @@ class SettingsAudit:
             last_complete = raw.rfind(b"\n") + 1
             write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
-                write_fd = os.open(self.log_path, write_flags)
+                write_fd = os.open(self.log_path.name, write_flags, dir_fd=parent_fd)
                 try:
                     current = os.fstat(write_fd)
                     if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
@@ -178,6 +215,8 @@ class SettingsAudit:
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise SettingsAuditError(f"settings audit log contains a malformed complete record: {exc}") from exc
         return records
+        finally:
+            os.close(parent_fd)
 
     def _log_contains_generation(self, generation_uuid: str) -> bool:
         return any(
@@ -200,10 +239,8 @@ class SettingsAudit:
         except (ValueError, SettingsAuditError):
             raise SettingsAuditError("latest settings audit record cannot repair its snapshot")
         try:
-            snapshot = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            snapshot = None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            snapshot = self._read_snapshot_document()
+        except SettingsAuditError as exc:
             raise SettingsAuditError(f"cannot inspect settings snapshot during reconciliation: {exc}") from exc
         if isinstance(snapshot, dict) and snapshot.get("generation_uuid") == generation_uuid:
             return
