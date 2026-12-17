@@ -175,3 +175,35 @@ def test_fsync_tree_rejects_same_device_nested_bind_mount(
     monkeypatch.setattr(durability, "mount_id_for_fd", mount_id)
     with pytest.raises(DurabilityError, match="nested mount boundary"):
         durability.fsync_tree(root)
+
+
+def test_open_directory_nofollow_closes_child_fd_when_parent_fsync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    real_open = durability.os.open
+    real_fsync = durability.os.fsync
+    opened = []
+    fsync_calls = 0
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fail_second_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:
+            raise OSError("simulated parent directory fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(durability.os, "open", tracking_open)
+    monkeypatch.setattr(durability.os, "fsync", fail_second_fsync)
+    with pytest.raises(OSError, match="parent directory fsync"):
+        durability.open_directory_nofollow(tmp_path / "child")
+
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)

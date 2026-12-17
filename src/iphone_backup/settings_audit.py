@@ -308,7 +308,10 @@ class SettingsAudit:
             records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
             # Re-establish directory-entry durability as well: an earlier
             # append may have created or rotated a segment before fsync failed.
-            os.fsync(parent_fd)
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot sync settings audit directory: {exc}") from exc
             return records
         finally:
             os.close(parent_fd)
@@ -320,7 +323,19 @@ class SettingsAudit:
         ]
         if len(matches) > 1:
             raise SettingsAuditError("generation UUID appears more than once in settings audit log")
-        return matches[0] if matches else None
+        if not matches:
+            return None
+        record = matches[0]
+        if record.get("status") == "incomplete":
+            failure_reason = record.get("failure_reason", record.get("error_type"))
+            if (
+                record.get("schema_version") != 1
+                or not isinstance(failure_reason, str)
+                or not failure_reason.strip()
+                or not isinstance(record.get("captured_at"), str)
+            ):
+                raise SettingsAuditError("incomplete settings audit record has an invalid schema or failure reason")
+        return record
 
     def _reconcile_snapshot_from_log(self) -> None:
         records = self._read_log_records()
@@ -362,13 +377,20 @@ class SettingsAudit:
                 and snapshot.get("generation_uuid") == generation_uuid
                 and snapshot.get("entries") == entries):
             return
+        snapshot_document = {
+            "schema_version": 1,
+            "captured_at": latest.get("captured_at"),
+            "generation_uuid": generation_uuid,
+            "entries": entries,
+        }
+        snapshot_payload = json.dumps(snapshot_document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        # A legacy oversized complete record must not make every later backup
+        # unrecoverable. Keep the last known-good snapshot; the next capture
+        # can compare against it and publish a bounded replacement.
+        if len(snapshot_payload) > 8 * 1024 * 1024:
+            return
         try:
-            atomic_write_json(self.snapshot_path, {
-                "schema_version": 1,
-                "captured_at": latest.get("captured_at"),
-                "generation_uuid": generation_uuid,
-                "entries": entries,
-            }, mode=0o600)
+            atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
         except (OSError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot reconcile settings snapshot from audit log: {exc}") from exc
 
@@ -410,6 +432,7 @@ class SettingsAudit:
             "changes": [],
             "current_entries": {},
             "error_type": error_type[:80],
+            "failure_reason": error_type[:160],
         })
 
     def capture(
@@ -463,14 +486,41 @@ class SettingsAudit:
             "changes": changes,
             "current_entries": current,
         }
-        self._append_log(record)
-        try:
-            atomic_write_json(self.snapshot_path, {
+        snapshot_document = {
+            "schema_version": 1,
+            "captured_at": record["captured_at"],
+            "generation_uuid": generation_uuid,
+            "entries": current,
+        }
+        snapshot_payload = json.dumps(snapshot_document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        record_payload = (
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        if len(snapshot_payload) > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
+            reason = (
+                "settings snapshot exceeds the 8 MiB limit"
+                if len(snapshot_payload) > 8 * 1024 * 1024
+                else "settings audit record exceeds the 32 MiB segment limit"
+            )
+            # Supplemental audit is explicitly incomplete, not a blocker for
+            # the already-committed encrypted backup or future scheduled runs.
+            self._append_log({
                 "schema_version": 1,
+                "status": "incomplete",
                 "captured_at": record["captured_at"],
                 "generation_uuid": generation_uuid,
-                "entries": current,
-            }, mode=0o600)
+                "slot": "",
+                "baseline": False,
+                "change_count": 0,
+                "changes": [],
+                "current_entries": {},
+                "error_type": "SettingsAuditSizeLimit",
+                "failure_reason": reason,
+            })
+            return []
+        self._append_log(record)
+        try:
+            atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
         except (OSError, DurabilityError) as exc:
             raise SettingsAuditError(f"cannot persist settings snapshot: {exc}") from exc
         return changes

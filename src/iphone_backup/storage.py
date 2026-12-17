@@ -60,20 +60,33 @@ class StorageGuard:
         mountpoint = str(self.mountpoint.resolve())
         filesystem_type = None
         mounted_source = None
+        mount_fd = -1
         try:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            mount_fd = os.open(self.mountpoint, flags)
+            visible_mount_id = mount_id_for_fd(mount_fd)
             with open("/proc/self/mountinfo", encoding="utf-8") as stream:
                 for line in stream:
                     fields = line.split()
                     if len(fields) < 10 or "-" not in fields:
                         continue
+                    try:
+                        record_mount_id = int(fields[0])
+                    except ValueError:
+                        continue
                     mounted_path = _decode_mountinfo_path(fields[4])
-                    if mounted_path == mountpoint:
+                    # A mountpoint can have hidden overmount records. Trust
+                    # only the record belonging to the mount actually opened.
+                    if mounted_path == mountpoint and record_mount_id == visible_mount_id:
                         separator = fields.index("-")
                         filesystem_type = fields[separator + 1]
                         mounted_source = _decode_mountinfo_path(fields[separator + 2])
                         break
-        except OSError as exc:
-            raise StorageIdentityError(f"cannot inspect mount filesystem type: {exc}") from exc
+        except (OSError, DurabilityError) as exc:
+            raise StorageIdentityError(f"cannot inspect visible mount filesystem type: {exc}") from exc
+        finally:
+            if mount_fd >= 0:
+                os.close(mount_fd)
         if filesystem_type not in self.supported_filesystems:
             raise StorageIdentityError(
                 f"unsupported or unidentified backup filesystem: {filesystem_type!r}"

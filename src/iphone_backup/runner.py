@@ -608,6 +608,13 @@ class BackupRunner:
             write_marker(candidate_path, marker)
             self.transaction_manager.register_candidate(tx)
             result = self.transaction_manager.promote()
+            if result == "rolled_back":
+                self.logger.error(
+                    "backup attempt failed; the previous generation was restored: slot=%s device=%s",
+                    plan.slot.value,
+                    device_udid,
+                )
+                return "backup-failed:rolled-back"
             self.logger.info(
                 "backup committed: slot=%s mode=%s device=%s host=%s",
                 plan.slot.value,

@@ -895,3 +895,86 @@ def test_operator_can_confirm_writer_stop_after_startup_identity_was_not_persist
     store.update(lambda state: replace(state, transaction=current))
     manager.confirm_writer_stopped(tx.transaction_id)
     assert store.load().transaction.writer_state is WriterState.STOPPED
+
+
+def test_resume_preserves_retirement_phase_after_operator_intervention(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRE_INTENT)
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRING)
+
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.RETIRING,
+            recovery_note="temporary verification failure",
+        ),
+    ))
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_missing_committed_active_generation_latches_needs_operator(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    lost_active = tmp_path / "lost-active-generation"
+    Path(tx.active_path).rename(lost_active)
+
+    with pytest.raises(NeedsOperatorError, match="active generation path is missing or unsafe"):
+        manager._continue_retirement(store.load().transaction)
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.rollback_path).is_dir()
+    assert lost_active.is_dir()
+
+
+def test_rollback_can_reject_marked_candidate_without_promotion_durability(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    candidate = Path(tx.candidate_path)
+    marker = read_marker(candidate)
+    update_marker(candidate, replace(marker, durability=None))
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.PREPARING,
+            durability=None,
+            recovery_note="registration interrupted before durability evidence",
+        ),
+    ))
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().transaction is None

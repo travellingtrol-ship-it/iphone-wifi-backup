@@ -350,3 +350,73 @@ def test_retry_resynchronizes_existing_log_record_before_marking_audit_complete(
     assert changes[0]["previous_sha256"] == "a" * 64
     records = audit._read_log_records()
     assert [record["generation_uuid"] for record in records] == [first, interrupted]
+
+
+def test_oversized_snapshot_is_recorded_incomplete_and_future_capture_continues(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    oversized = {
+        f"HomeDomain/Library/Preferences/{index:06d}-{'x' * 110}.plist": "a" * 64
+        for index in range(90000)
+    }
+    oversized_generation = str(uuid4())
+    assert audit.capture(oversized, generation_uuid=oversized_generation) == []
+    incomplete = audit.record_for_generation(oversized_generation)
+    assert incomplete is not None
+    assert incomplete["status"] == "incomplete"
+    assert "8 MiB" in incomplete["failure_reason"]
+    assert not audit.snapshot_path.exists()
+
+    small_generation = str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    assert audit.capture({pref: "b" * 64}, generation_uuid=small_generation) == []
+    assert json.loads(audit.snapshot_path.read_text())["entries"][pref] == "b" * 64
+
+
+def test_incomplete_record_schema_is_checked_by_all_idempotent_entry_points(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    audit._ensure_state_directory()
+    audit._append_log({
+        "schema_version": 1,
+        "status": "incomplete",
+        "generation_uuid": generation,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.record_for_generation(generation)
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.capture_failure(
+            generation_uuid=generation,
+            slot="A",
+            captured_at=datetime.now(timezone.utc),
+            error_type="InventoryError",
+        )
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.capture(
+            {"HomeDomain/Library/Preferences/settings.plist": "a" * 64},
+            generation_uuid=generation,
+        )
+
+
+def test_audit_directory_fsync_failure_is_classified_as_settings_audit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path / "settings-audit")
+    generation = str(uuid4())
+    audit.capture({}, generation_uuid=generation)
+    directory_info = audit.state_directory.stat()
+    real_fsync = audit_module.os.fsync
+
+    def fail_directory_sync(fd: int) -> None:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (directory_info.st_dev, directory_info.st_ino):
+            raise OSError("simulated log directory fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(audit_module.os, "fsync", fail_directory_sync)
+    with pytest.raises(SettingsAuditError, match="sync settings audit directory"):
+        audit.record_for_generation(generation)

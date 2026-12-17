@@ -105,9 +105,13 @@ def open_directory_nofollow(path: Path) -> int:
     try:
         for component in absolute.parts[1:]:
             next_fd = os.open(component, flags, dir_fd=fd)
-            # Repeat the parent barrier for existing components too: an earlier
-            # mkdir may have succeeded even if its fsync failed.
-            os.fsync(fd)
+            try:
+                # Repeat the parent barrier for existing components too: an earlier
+                # mkdir may have succeeded even if its fsync failed.
+                os.fsync(fd)
+            except BaseException:
+                os.close(next_fd)
+                raise
             os.close(fd)
             fd = next_fd
         if not stat.S_ISDIR(os.fstat(fd).st_mode):

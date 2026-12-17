@@ -302,7 +302,7 @@ def test_storage_guard_validates_btrfs_using_mountinfo_source_device(
     def fake_open(path, *args, **kwargs):
         if path == "/proc/self/mountinfo":
             return io.StringIO(
-                f"36 25 0:42 / {mountpoint} rw,relatime - btrfs {source_path} rw\\n"
+                f"36 25 0:42 / {mountpoint} rw,relatime - btrfs {source_path} rw\n"
             )
         return real_open(path, *args, **kwargs)
 
@@ -346,3 +346,40 @@ def test_safe_remove_tree_retries_parent_barrier_when_target_is_already_absent(
     monkeypatch.setattr(storage_module.os, "fsync", record_retry)
     safe_remove_tree(root, target)
     assert synced
+
+
+def test_storage_guard_uses_mountinfo_record_for_visible_overmount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import stat
+    from types import SimpleNamespace
+    import iphone_backup.storage as storage_module
+
+    mountpoint = tmp_path / "backup"
+    mountpoint.mkdir()
+    guard = storage_module.StorageGuard(mountpoint, "test-uuid")
+    block_info = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(8, 1))
+    real_stat = Path.stat
+
+    def fake_path_stat(path: Path, *args, **kwargs):
+        if path == guard.device_path or str(path) == "/dev/disk/by-uuid/test-uuid":
+            return block_info
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_path_stat)
+    monkeypatch.setattr(storage_module.os.path, "ismount", lambda path: True)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", lambda fd: 22)
+    visible_path = str(mountpoint.resolve())
+    mountinfo = (
+        f"21 1 0:41 / {visible_path} rw - ext4 /dev/other rw\n"
+        f"22 1 0:42 / {visible_path} rw - btrfs /dev/disk/by-uuid/test-uuid rw\n"
+    )
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            from io import StringIO
+            return StringIO(mountinfo)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    assert guard.validate() == "btrfs"

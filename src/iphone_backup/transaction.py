@@ -521,7 +521,7 @@ class TransactionManager:
             self._verify_candidate(tx, tx.active_path)
             resumed = replace(
                 tx,
-                phase=TransactionPhase.COMMITTED,
+                phase=resume_phase,
                 recovery_note=None,
                 operator_resume_phase=None,
             )
@@ -795,6 +795,11 @@ class TransactionManager:
             self._verify_candidate(tx, tx.active_path)
         except NeedsOperatorError:
             raise
+        except StorageOperationError as exc:
+            self._operator(
+                tx,
+                f"committed active generation path is missing or unsafe; previous generation is preserved: {exc}",
+            )
         except TransactionError as exc:
             self._operator(
                 tx,
@@ -996,10 +1001,14 @@ class TransactionManager:
                                 continue
                             raise
                         if marker.generation_uuid == tx.candidate_uuid and marker.transaction_id == tx.transaction_id:
-                            self._assert_candidate(tx, value)
+                            # A PREPARING candidate may have a valid identity
+                            # marker but no promotion durability barrier yet.
+                            # Rollback must still be able to reject that exact
+                            # unregistered candidate after validating identity.
+                            self._assert_candidate(tx, value, require_durability=False)
                             sources.append(value)
                 if rejected:
-                    self._assert_candidate(tx, tx.rejected_path)
+                    self._assert_candidate(tx, tx.rejected_path, require_durability=False)
                     if not sources:
                         self._sync_visible_rename(
                             tx.active_path, tx.candidate_path, tx.rejected_path
