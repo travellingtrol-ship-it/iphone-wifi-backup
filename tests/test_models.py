@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from iphone_backup.models import (
     TransactionPhase,
     TransactionRecord,
     VerificationEvidence,
+    WriterState,
     VerificationLevel,
 )
 
@@ -137,7 +139,8 @@ def test_boolean_revision_is_rejected() -> None:
 
 
 def test_transaction_roundtrip_preserves_writer_process_group_identity() -> None:
-    transaction = make_transaction()
+    transaction = sample_state().transaction
+    assert transaction is not None
     transaction = replace(
         transaction,
         phase=TransactionPhase.PREPARING,
@@ -150,6 +153,7 @@ def test_transaction_roundtrip_preserves_writer_process_group_identity() -> None
 
 
 def test_running_writer_requires_process_group_identity() -> None:
-    transaction = make_transaction()
+    transaction = sample_state().transaction
+    assert transaction is not None
     with pytest.raises(ModelError, match="persisted process-group ID"):
         replace(transaction, writer_state=WriterState.RUNNING)
