@@ -281,6 +281,8 @@ class TransactionManager:
         self._validate_storage()
         if tx.phase is not TransactionPhase.PREPARING:
             raise TransactionError("new transaction must begin in PREPARING")
+        if tx.writer_state is not WriterState.NOT_STARTED or tx.writer_pgid is not None:
+            raise TransactionError("new transactions must begin before the backup writer starts")
         self._staging_root(tx)
         if self.state_store.load().transaction is not None:
             raise TransactionError("another transaction is already active")
