@@ -100,7 +100,11 @@ class BackupRestorer:
             config.storage_mountpoint,
             config.filesystem_uuid,
         )
-        self.discovery_factory = discovery_factory or (\n            lambda udid: BonjourDeviceDiscovery(\n                udid, timeout_seconds=config.discovery_timeout_seconds\n            )\n        )
+        self.discovery_factory = discovery_factory or (
+            lambda udid: BonjourDeviceDiscovery(
+                udid, timeout_seconds=config.discovery_timeout_seconds
+            )
+        )
         self.lock = ExclusiveRunLock(config.lock_path)
 
     def restore(
