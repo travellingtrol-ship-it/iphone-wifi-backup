@@ -120,6 +120,7 @@ def test_adoption_refreshes_durability_evidence_for_current_filesystem(tmp_path:
     assert adopted.generation_uuid == stale.generation_uuid
     assert adopted.durability is not None
     assert adopted.durability.filesystem_type == "ext4"
+    assert read_marker(path).durability == adopted.durability
 
 
 def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
