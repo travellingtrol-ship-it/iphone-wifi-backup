@@ -37,7 +37,7 @@ class ExclusiveRunLock:
         except (OSError, DurabilityError) as exc:
             if fd >= 0:
                 os.close(fd)
-            raise LockError(f"cannot safely open runner lock: {exc}") from exc
+            raise LockError(f"cannot open runner lock safely: {exc}") from exc
         finally:
             if parent_fd >= 0:
                 os.close(parent_fd)
