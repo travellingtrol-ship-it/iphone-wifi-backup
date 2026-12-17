@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import iphone_backup.storage as storage_module
@@ -110,7 +111,7 @@ def test_safe_remove_tree_rejects_symlink_without_following_it(tmp_path: Path) -
     outside.mkdir()
     (outside / "keep").write_text("safe")
     (target / "link").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(StorageOperationError, match="unsafe entry"):
+    with pytest.raises(StorageOperationError, match="symlink in protected tree"):
         safe_remove_tree(root, target)
     assert (outside / "keep").read_text() == "safe"
 
