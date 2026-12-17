@@ -546,11 +546,16 @@ class TransactionManager:
         }:
             return self._continue_rollback(tx)
         if tx.phase is TransactionPhase.PREPARING:
+            if tx.writer_state in (WriterState.STARTING, WriterState.RUNNING):
+                self._operator(tx, "PREPARING transaction cannot establish that its backup writer has stopped")
             if self._exists(tx.candidate_path):
+                if tx.writer_state is not WriterState.STOPPED:
+                    self._operator(tx, "candidate marker exists without persisted writer-stop confirmation")
                 self._assert_candidate(tx, tx.candidate_path, require_durability=False)
                 self.register_candidate(tx)
                 return self.promote()
-            self._operator(tx, "PREPARING transaction has no verified candidate marker; writer completion is unknown")
+            self.abort_preparing(writer_stopped=True)
+            return "aborted"
         if tx.phase is TransactionPhase.DONE:
             return self._clear_done(tx)
         raise TransactionError(f"unsupported transaction phase: {tx.phase.value}")
