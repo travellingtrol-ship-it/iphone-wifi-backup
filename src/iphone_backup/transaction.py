@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from .durability import DurabilityError, durable_candidate, fsync_directory, mount_id_for_fd, preflight_tree_mounts
-from .generation import GenerationError, GenerationMarker, read_marker, update_marker
+from .generation import MARKER_NAME, GenerationError, GenerationMarker, read_marker, update_marker
 from .models import (
     DurabilityEvidence,
     PersistentState,
