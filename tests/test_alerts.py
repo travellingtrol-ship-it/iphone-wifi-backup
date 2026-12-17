@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from iphone_backup.alerts import AlertService
 from iphone_backup.models import PersistentState, SchedulerState
 from iphone_backup.notifications import ChannelResult
@@ -128,3 +130,16 @@ def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> Non
     assert [item.channel for item in second] == ["iphone"]
     assert dispatcher.calls == [{"email", "iphone"}, {"iphone"}]
     assert alerts._channels_due_today(now) == {"iphone"}
+
+
+def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"schema_version": 1, "email": null, "iphone": null}')
+    delivery_path = tmp_path / "alert-delivery.json"
+    delivery_path.symlink_to(outside)
+    alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
+
+    with pytest.raises(RuntimeError, match="single-link regular file"):
+        alerts._channels_due_today(datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc))
