@@ -105,3 +105,25 @@ def test_durable_candidate_uses_pinned_root_for_syncfs(tmp_path: Path, monkeypat
     info = root.stat()
     assert seen == [(info.st_dev, info.st_ino, str(root))]
     assert evidence["regular_files"] == 1
+
+
+def test_ensure_directory_path_nofollow_fsyncs_parent_for_new_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    calls = []
+    real_fsync = durability.os.fsync
+
+    def record_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        calls.append((info.st_dev, info.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(durability.os, "fsync", record_fsync)
+    target = tmp_path / "new-parent" / "new-child"
+    fd = durability.ensure_directory_path_nofollow(target)
+    os.close(fd)
+
+    assert target.is_dir()
+    assert len(calls) >= 2
