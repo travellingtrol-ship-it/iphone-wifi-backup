@@ -229,8 +229,6 @@ class TransactionManager:
                 revision=state.revision,
                 scheduler=scheduler if scheduler is not None else state.scheduler,
                 transaction=tx,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
         try:
@@ -318,8 +316,6 @@ class TransactionManager:
                     revision=state.revision,
                     scheduler=state.scheduler,
                     transaction=tx,
-                    last_storage_alert_at=state.last_storage_alert_at,
-                    last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
                 )
             )
@@ -422,8 +418,6 @@ class TransactionManager:
                 revision=state.revision,
                 scheduler=replace(state.scheduler, pending_slot=tx.slot),
                 transaction=None,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
         self.state_store.update(clear)
@@ -489,8 +483,6 @@ class TransactionManager:
                     revision=state.revision,
                     scheduler=state.scheduler,
                     transaction=ready,
-                    last_storage_alert_at=state.last_storage_alert_at,
-                    last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
                 )
             )
@@ -783,8 +775,6 @@ class TransactionManager:
                         revision=state.revision,
                         scheduler=scheduler,
                         transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
-                        last_storage_alert_at=state.last_storage_alert_at,
-                        last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=PendingSettingsAudit(
                             generation_uuid=tx.candidate_uuid,
                             active_path=tx.active_path,
@@ -1078,8 +1068,6 @@ class TransactionManager:
                         revision=state.revision,
                         scheduler=replace(state.scheduler, pending_slot=tx.slot),
                         transaction=replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None),
-                        last_storage_alert_at=state.last_storage_alert_at,
-                        last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=state.pending_settings_audit,
                     )
                 self.state_store.update(finish_rollback)
@@ -1101,8 +1089,6 @@ class TransactionManager:
                 revision=state.revision,
                 scheduler=state.scheduler,
                 transaction=None,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
         self.state_store.update(clear)
