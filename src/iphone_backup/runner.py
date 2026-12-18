@@ -387,15 +387,16 @@ class BackupRunner:
         marker,
         inventory: dict[str, str] | None = None,
         inventory_error: Exception | None = None,
+        now: datetime | None = None,
     ) -> None:
         """Use the verifier's in-memory manifest; retry audit errors without affecting commit."""
         if marker is None:
             return
-        now = marker.created_at
+        retry_now = now or datetime.now(timezone.utc)
         try:
             pending = self.state_store.load().pending_settings_audit
             if pending is not None and pending.generation_uuid != marker.generation_uuid:
-                if not self._complete_pending_settings_audit(now):
+                if not self._complete_pending_settings_audit(retry_now):
                     self.settings_audit.capture_failure(
                         generation_uuid=marker.generation_uuid,
                         slot=marker.slot.value,
@@ -425,10 +426,10 @@ class BackupRunner:
                 raise SettingsAuditError("pending settings audit does not identify the committed generation")
 
             if inventory_error is not None:
-                self._defer_settings_audit_failure(pending, inventory_error, now)
+                self._defer_settings_audit_failure(pending, inventory_error, retry_now)
                 return
             if inventory is None:
-                self._complete_pending_settings_audit(now)
+                self._complete_pending_settings_audit(retry_now)
                 return
 
             try:
@@ -439,7 +440,7 @@ class BackupRunner:
                 )
                 self._clear_pending_settings_audit(pending)
             except SettingsAuditError as exc:
-                self._defer_settings_audit_failure(pending, exc, now)
+                self._defer_settings_audit_failure(pending, exc, retry_now)
         except Exception:
             self.logger.exception(
                 "supplemental settings audit could not be completed for generation %s; backup remains committed",
@@ -488,7 +489,7 @@ class BackupRunner:
                 raise SettingsAuditError("pending audit device identity does not match the active backup")
             inventory = self.settings_inventory.inventory(active_path, pending.device_udid)
         except (SettingsInventoryError, GenerationError, SettingsAuditError) as exc:
-            return self._defer_settings_audit_failure(pending, exc, now)
+            return self._defer_settings_audit_failure(pending, exc, retry_now)
         except StateStoreError:
             self.logger.exception(
                 "settings audit state could not be updated for committed generation %s",
@@ -509,7 +510,7 @@ class BackupRunner:
             )
             return True
         except SettingsAuditError as exc:
-            return self._defer_settings_audit_failure(pending, exc, now)
+            return self._defer_settings_audit_failure(pending, exc, retry_now)
         except StateStoreError:
             self.logger.exception(
                 "settings audit state could not be updated for committed generation %s",
@@ -713,6 +714,7 @@ class BackupRunner:
                     self.inplace_updater.last_committed_marker,
                     self.inplace_updater.last_settings_inventory,
                     self.inplace_updater.last_settings_inventory_error,
+                    now=now,
                 )
                 return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
@@ -723,10 +725,10 @@ class BackupRunner:
                         self.retry_state.clear()
                     except RetryStateError:
                         self.logger.exception("transaction recovered, but retry state could not be cleared")
-                    self._complete_pending_settings_audit(now)
+                    self._complete_pending_settings_audit(retry_now)
                 return f"recovered:{recovery}"
 
-            if not self._complete_pending_settings_audit(now):
+            if not self._complete_pending_settings_audit(retry_now):
                 self.logger.error("supplemental settings audit remains pending; backup scheduling will continue")
                 try:
                     self.alerts.operational_alert(
