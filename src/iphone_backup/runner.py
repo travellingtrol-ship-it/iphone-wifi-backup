@@ -289,7 +289,7 @@ class BackupRunner:
         if pending is None:
             new_pending = PendingSettingsAudit(
                 generation_uuid=marker.generation_uuid,
-                active_path=str(marker_path := self.config.backup_root / f"Backup-{marker.slot.value}" / self.config.device_udid),
+                active_path=str(self.inplace_updater.last_committed_path),
                 device_udid=self.config.device_udid,
                 captured_at=marker.created_at,
             )
