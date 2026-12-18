@@ -1,4 +1,4 @@
-"""Daily alert orchestration with one shared throttle across both channels and alert types."""
+"""Per-alert-class daily throttling with independent email and iPhone delivery."""
 from __future__ import annotations
 
 import json
@@ -9,10 +9,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .durability import atomic_write_json, open_directory_nofollow
-from .models import PersistentState
 from .monitor import GIB, assess_backup_age, assess_storage
 from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
+
+
+ALERT_CLASSES = ("storage", "backup_age", "operational")
 
 
 class AlertService:
@@ -32,7 +34,8 @@ class AlertService:
         self.min_free_bytes = min_free_bytes
         self.alert_free_bytes = alert_free_bytes
 
-    def _channel_deliveries(self) -> dict[str, datetime]:
+    def _channel_deliveries(self) -> dict[str, dict[str, datetime]]:
+        """Read schema 2 per-class delivery timestamps; safely migrate schema 1."""
         path = self.state_store.path.with_name("alert-delivery.json")
         try:
             parent_fd = open_directory_nofollow(path.parent)
@@ -42,7 +45,7 @@ class AlertService:
             try:
                 info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
-                return {}
+                return {"email": {}, "iphone": {}}
             except OSError as exc:
                 raise RuntimeError("alert delivery state cannot be inspected safely") from exc
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -64,43 +67,62 @@ class AlertService:
                 raise RuntimeError("alert delivery state cannot be read safely") from exc
         finally:
             os.close(parent_fd)
-        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+
+        if not isinstance(raw, dict):
             raise RuntimeError("alert delivery state has an unsupported schema")
-        deliveries: dict[str, datetime] = {}
-        for channel in ("email", "iphone"):
-            value = raw.get(channel)
-            if value is None:
-                continue
-            if not isinstance(value, str):
-                raise RuntimeError("alert delivery timestamp is malformed")
-            try:
-                timestamp = datetime.fromisoformat(value)
-            except ValueError as exc:
-                raise RuntimeError("alert delivery timestamp is malformed") from exc
-            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-                raise RuntimeError("alert delivery timestamp lacks a timezone")
-            deliveries[channel] = timestamp
+        version = raw.get("schema_version")
+        deliveries: dict[str, dict[str, datetime]] = {"email": {}, "iphone": {}}
+        if version == 1:
+            # The old shared per-channel throttle may have represented a
+            # combined warning. Conservatively migrate it to every class for
+            # that local day so migration cannot create duplicate alerts.
+            for channel in deliveries:
+                value = raw.get(channel)
+                if value is not None:
+                    timestamp = self._parse_timestamp(value)
+                    deliveries[channel] = {kind: timestamp for kind in ALERT_CLASSES}
+            return deliveries
+        if version != 2:
+            raise RuntimeError("alert delivery state has an unsupported schema")
+
+        for channel in deliveries:
+            values = raw.get(channel, {})
+            if not isinstance(values, dict) or set(values) - set(ALERT_CLASSES):
+                raise RuntimeError("alert delivery class map is malformed")
+            deliveries[channel] = {
+                kind: self._parse_timestamp(value)
+                for kind, value in values.items()
+            }
         return deliveries
 
-    def _channels_due_today(self, now: datetime) -> set[str]:
-        deliveries = self._channel_deliveries()
-        local_date = now.astimezone(self.timezone).date()
-        return {
-            channel for channel in ("email", "iphone")
-            if channel not in deliveries
-            or deliveries[channel].astimezone(self.timezone).date() != local_date
-        }
+    @staticmethod
+    def _parse_timestamp(value: object) -> datetime:
+        if not isinstance(value, str):
+            raise RuntimeError("alert delivery timestamp is malformed")
+        try:
+            timestamp = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise RuntimeError("alert delivery timestamp is malformed") from exc
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise RuntimeError("alert delivery timestamp lacks a timezone")
+        return timestamp
 
-    def _record_channel_deliveries(self, now: datetime, channels: set[str]) -> None:
+    def _record_channel_deliveries(
+        self, now: datetime, delivered: dict[str, set[str]]
+    ) -> None:
         deliveries = self._channel_deliveries()
-        for channel in channels:
-            if channel in {"email", "iphone"}:
-                deliveries[channel] = now
+        for channel, classes in delivered.items():
+            for kind in classes:
+                if channel in deliveries and kind in ALERT_CLASSES:
+                    deliveries[channel][kind] = now
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             **{
-                channel: deliveries[channel].astimezone(self.timezone).isoformat()
-                for channel in ("email", "iphone") if channel in deliveries
+                channel: {
+                    kind: timestamp.astimezone(self.timezone).isoformat()
+                    for kind, timestamp in values.items()
+                }
+                for channel, values in deliveries.items()
             },
         }
         atomic_write_json(
@@ -109,38 +131,47 @@ class AlertService:
             mode=0o600,
         )
 
-    def _record_event(self, now: datetime, *, storage_due: bool) -> None:
-        def update(current: PersistentState) -> PersistentState:
-            return PersistentState(
-                revision=current.revision,
-                scheduler=current.scheduler,
-                transaction=current.transaction,
-                last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
-                last_full_backup_alert_at=current.last_full_backup_alert_at,
-                pending_settings_audit=current.pending_settings_audit,
-            )
-        self.state_store.update(update)
-
-    def _send(
+    def _send_classes(
         self,
-        notification: Notification,
+        messages: dict[str, str],
         now: datetime,
         *,
-        storage_due: bool,
-
+        priority: int = 3,
+        title: str = "iPhone backup maintenance warning",
     ):
-        channels = self._channels_due_today(now)
-        if not channels:
+        """Send each class to channels whose own daily slot is still available."""
+        if not messages:
             return []
-        results = self.dispatcher.send(notification, channels=channels)
-        successful = {result.channel for result in results if result.delivered}
-        if successful:
-            self._record_channel_deliveries(now, successful)
-            self._record_event(now, storage_due=storage_due)
-        return results
+        deliveries = self._channel_deliveries()
+        local_date = now.astimezone(self.timezone).date()
+        groups: dict[frozenset[str], set[str]] = {}
+        for channel, channel_deliveries in deliveries.items():
+            due = frozenset(
+                kind for kind in messages
+                if kind not in channel_deliveries
+                or channel_deliveries[kind].astimezone(self.timezone).date() != local_date
+            )
+            if due:
+                groups.setdefault(due, set()).add(channel)
+
+        all_results = []
+        for classes, channels in groups.items():
+            body = "\n".join(messages[kind] for kind in ALERT_CLASSES if kind in classes)
+            results = self.dispatcher.send(
+                Notification(title, body, priority),
+                channels=channels,
+            )
+            all_results.extend(results)
+            successful: dict[str, set[str]] = {}
+            for result in results:
+                if result.delivered:
+                    successful[result.channel] = set(classes)
+            if successful:
+                self._record_channel_deliveries(now, successful)
+        return all_results
 
     def daily_alert(self, free_bytes: int, now: datetime):
-        """Send a combined warning, retrying only channels that failed earlier today."""
+        """Evaluate storage and backup-age conditions without sharing their throttle slots."""
         state = self.state_store.load()
         storage = assess_storage(
             free_bytes, state, now, self.timezone_name,
@@ -148,25 +179,19 @@ class AlertService:
             alert_free_bytes=self.alert_free_bytes,
         )
         backup_age = assess_backup_age(state, now)
-        if not storage.alert_due and not backup_age.alert_due:
-            return []
-
-        parts = []
+        messages: dict[str, str] = {}
         if storage.alert_due:
             free_gib = free_bytes / GIB
-            parts.append(
+            messages["storage"] = (
                 f"Storage: {storage.reason}. Available space: {free_gib:.1f} GiB. "
                 f"The backup scheduler preserves the {self.min_free_bytes / GIB:g} GiB minimum reserve."
             )
         if backup_age.alert_due:
-            parts.append(f"Backup age: {backup_age.reason}.")
+            messages["backup_age"] = (
+                f"Backup age: {backup_age.reason}. A successful incremental or full backup resets this warning."
+            )
         priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
-        return self._send(
-            Notification("iPhone backup maintenance warning", "\n".join(parts), priority),
-            now,
-            storage_due=storage.alert_due,
-
-        )
+        return self._send_classes(messages, now, priority=priority)
 
     def storage_alert(self, free_bytes: int, now: datetime):
         state = self.state_store.load()
@@ -178,15 +203,11 @@ class AlertService:
         if not assessment.alert_due:
             return []
         priority = 5 if free_bytes < self.min_free_bytes else 3
-        return self._send(
-            Notification(
-                "iPhone backup SSD storage warning",
-                f"{assessment.reason}. Available space: {free_bytes / GIB:.1f} GiB.",
-                priority,
-            ),
+        return self._send_classes(
+            {"storage": f"{assessment.reason}. Available space: {free_bytes / GIB:.1f} GiB."},
             now,
-            storage_due=True,
-
+            priority=priority,
+            title="iPhone backup SSD storage warning",
         )
 
     def backup_age_alert(self, now: datetime):
@@ -194,12 +215,19 @@ class AlertService:
         assessment = assess_backup_age(state, now)
         if not assessment.alert_due:
             return []
-        return self._send(
-            Notification(
-                "iPhone backup overdue",
-                f"{assessment.reason}. A successful incremental or full backup resets this warning.",
-                3,
-            ),
+        return self._send_classes(
+            {"backup_age": f"{assessment.reason}. A successful incremental or full backup resets this warning."},
             now,
-            storage_due=False,
+            title="iPhone backup overdue",
+        )
+
+    def operational_alert(self, message: str, now: datetime):
+        """Throttle persistent operator-blocked and unattended-configuration warnings separately."""
+        if not message.strip():
+            raise ValueError("operational alert message is required")
+        return self._send_classes(
+            {"operational": message.strip()},
+            now,
+            priority=4,
+            title="iPhone backup needs attention",
         )
