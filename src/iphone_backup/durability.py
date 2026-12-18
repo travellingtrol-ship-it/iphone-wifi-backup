@@ -206,13 +206,8 @@ def _lstat(path: Path) -> os.stat_result:
         raise DurabilityError(f"cannot inspect candidate path {path}: {exc}") from exc
 
 
-def fsync_tree(root: Path) -> int:
-    """Inventory and fsync a tree through directory file descriptors.
-
-    Relative openat/stat operations prevent a path component from being swapped
-    for a symlink between inventory and file open. Only regular files and
-    directories are accepted; hardlinks and nested mount boundaries fail closed.
-    """
+def _walk_tree(root: Path, *, sync: bool) -> int:
+    """Validate a tree through pinned descriptors; optionally fsync every file and directory."""
     root = Path(root)
     try:
         root_before = root.lstat()
@@ -256,7 +251,8 @@ def fsync_tree(root: Path) -> int:
                         if mount_id_for_fd(child_fd) != root_mount_id:
                             raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
                         walk(child_fd, child_path)
-                        os.fsync(child_fd)
+                        if sync:
+                            os.fsync(child_fd)
                     finally:
                         os.close(child_fd)
                 elif stat.S_ISREG(info.st_mode):
@@ -274,7 +270,8 @@ def fsync_tree(root: Path) -> int:
                             raise DurabilityError(f"candidate file changed during inventory: {child_path}")
                         if mount_id_for_fd(file_fd) != root_mount_id:
                             raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
-                        os.fsync(file_fd)
+                        if sync:
+                            os.fsync(file_fd)
                     finally:
                         os.close(file_fd)
                     file_count += 1
@@ -284,19 +281,31 @@ def fsync_tree(root: Path) -> int:
                 raise
             except OSError as exc:
                 raise DurabilityError(f"cannot safely inventory {child_path}: {exc}") from exc
-        os.fsync(directory_fd)
+        if sync:
+            os.fsync(directory_fd)
 
     try:
         walk(root_fd, root)
     except OSError as exc:
-        raise DurabilityError(f"directory durability barrier failed for {root}: {exc}") from exc
+        action = "durability barrier" if sync else "safety inventory"
+        raise DurabilityError(f"{action} failed for {root}: {exc}") from exc
     finally:
         os.close(root_fd)
 
     final = _lstat(root)
     if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
-        raise DurabilityError("candidate root identity changed during durability barrier")
+        raise DurabilityError("candidate root identity changed during tree walk")
     return file_count
+
+
+def validate_tree(root: Path) -> int:
+    """Read-only safety inventory: reject symlinks, hardlinks, special files and mount boundaries."""
+    return _walk_tree(root, sync=False)
+
+
+def fsync_tree(root: Path) -> int:
+    """Inventory and fsync a tree through descriptor-pinned, no-follow operations."""
+    return _walk_tree(root, sync=True)
 
 
 def sync_filesystem_fd(fd: int, *, label: str = "candidate") -> None:
