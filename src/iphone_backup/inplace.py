@@ -252,3 +252,457 @@ def remove_in_progress_marker(slot_root: Path) -> None:
         raise InPlaceError("cannot durably clear target update marker") from exc
     finally:
         os.close(directory_fd)
+
+
+class InPlaceBackupUpdater:
+    """Refresh only the older A/B slot; the latest verified slot remains untouched."""
+
+    def __init__(
+        self,
+        config,
+        storage_guard,
+        state_store,
+        verifier,
+        *,
+        free_space_probe,
+        logger,
+    ):
+        self.config = config
+        self.storage_guard = storage_guard
+        self.state_store = state_store
+        self.verifier = verifier
+        self.free_space_probe = free_space_probe
+        self.logger = logger
+        self.journal = InPlaceJournalStore(config.state_directory / IN_PLACE_JOURNAL_NAME)
+
+    def _slot_root(self, slot: str) -> Path:
+        return self.config.backup_root / f"Backup-{slot}"
+
+    def _device_path(self, slot: str) -> Path:
+        from .storage import resolve_device_backup_path
+        slot_root = self._slot_root(slot)
+        return resolve_device_backup_path(self.config.backup_root, slot_root, self.config.device_udid)
+
+    @staticmethod
+    def _path_exists(path: Path) -> bool:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _info_signature(path: Path):
+        info_path = path / "Info.plist"
+        try:
+            info = info_path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise InPlaceError("backup Info.plist must be a single-link regular file")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def _verify_generation(self, path: Path, slot: str):
+        from .generation import GenerationError, read_marker
+        marker = read_marker(path)
+        if marker.slot.value != slot or marker.device_udid.casefold() != self.config.device_udid.casefold():
+            raise InPlaceError("generation marker does not identify the expected slot and iPhone")
+        if marker.durability is None:
+            raise InPlaceError("generation has no recorded filesystem durability evidence")
+        evidence = self.verifier.verify(path)
+        if evidence.level.value not in {"payload-audit", "physical-restore"}:
+            raise InPlaceError("generation does not meet the payload-audit verification level")
+        return marker
+
+    def _validate_anchor(self, record: InPlaceRecord) -> None:
+        if record.anchor_path is None:
+            return
+        from .durability import fsync_tree
+        from .storage import StorageOperationError
+        anchor = Path(record.anchor_path)
+        try:
+            self.storage_guard.validate()
+            self.storage_guard.validate_path_on_mount(anchor)
+            self._verify_generation(anchor, record.anchor_slot)
+            # This descriptor-based walk also rejects hardlinks, symlinks,
+            # special files and nested mount boundaries. A hardlink shared
+            # with the target could otherwise mutate the protected anchor.
+            fsync_tree(anchor)
+        except Exception as exc:
+            raise InPlaceError(f"protected recovery anchor is unavailable or unsafe: {type(exc).__name__}") from exc
+
+    def _writer_group_exists(self, record: InPlaceRecord) -> bool:
+        if record.writer_pgid is None:
+            return False
+        from .transaction import current_boot_id
+        observed_boot = current_boot_id()
+        if record.writer_boot_id and observed_boot and record.writer_boot_id != observed_boot:
+            return False
+        try:
+            os.killpg(record.writer_pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            # Permission errors are ambiguous; fail closed as still running.
+            return True
+
+    def _mark_needs_operator(self, record: InPlaceRecord, reason: str) -> str:
+        self.journal.save(replace(record, phase="NEEDS_OPERATOR", error=reason))
+        self.logger.critical("in-place backup transaction %s requires operator resolution: %s", record.transaction_id, reason)
+        return "needs-operator"
+
+    def recover(self) -> str | None:
+        """Reconcile journal, writer process group and generation identity after restart."""
+        record = self.journal.load()
+        if record is None:
+            for slot in ("A", "B"):
+                marker = self._slot_root(slot) / IN_PROGRESS_MARKER_NAME
+                if self._path_exists(marker):
+                    return "dirty"
+            return None
+        if record.phase == "NEEDS_OPERATOR":
+            return "needs-operator"
+        if self._writer_group_exists(record):
+            return "writer-still-running"
+
+        try:
+            self._validate_anchor(record)
+        except InPlaceError as exc:
+            return self._mark_needs_operator(record, str(exc))
+
+        target = Path(record.target_path)
+        try:
+            marker = __import__("iphone_backup.generation", fromlist=["read_marker"]).read_marker(target)
+        except Exception:
+            marker = None
+        if (
+            marker is not None
+            and marker.transaction_id == record.transaction_id
+            and marker.generation_uuid == record.candidate_generation_uuid
+            and record.phase in {"MARKER_COMMITTED", "STATE_COMMITTED", "VERIFYING", "WRITING"}
+        ):
+            try:
+                self._finalize(record, marker)
+                return "committed"
+            except InPlaceError as exc:
+                return self._mark_needs_operator(record, str(exc))
+
+        failed = replace(
+            record,
+            phase="FAILED",
+            writer_pgid=None,
+            writer_boot_id=None,
+            error=record.error or "writer stopped before a verifiable generation marker was committed",
+        )
+        self.journal.save(failed)
+        return "dirty"
+
+    def _commit_scheduler(self, record: InPlaceRecord, marker) -> None:
+        from dataclasses import replace as dc_replace
+        from .models import PendingSettingsAudit, PersistentState
+        from .state_store import StateStoreError
+
+        now = marker.created_at
+
+        def commit(state):
+            scheduler = state.scheduler
+            if record.anchor_slot is None:
+                if scheduler.last_success_at is not None:
+                    raise InPlaceError("scheduler acquired a successful backup during initial A/B bootstrap")
+            elif scheduler.last_slot not in {record.anchor_slot, record.target_slot}:
+                raise InPlaceError("scheduler latest-slot identity conflicts with in-place transaction journal")
+            if scheduler.last_slot == record.target_slot and scheduler.last_success_at is not None:
+                if scheduler.last_success_at >= record.started_at:
+                    return state
+                raise InPlaceError("scheduler points at target slot with an older commit timestamp")
+            updated_scheduler = dc_replace(
+                scheduler,
+                last_success_at=now,
+                last_slot=Slot(record.target_slot),
+                pending_slot=None,
+                last_full_a_at=now if record.full_backup and record.target_slot == "A" else scheduler.last_full_a_at,
+                last_full_b_at=now if record.full_backup and record.target_slot == "B" else scheduler.last_full_b_at,
+            )
+            pending = PendingSettingsAudit(
+                generation_uuid=marker.generation_uuid,
+                active_path=record.target_path,
+                device_udid=record.device_udid,
+                captured_at=now,
+            )
+            return dc_replace(state, scheduler=updated_scheduler, pending_settings_audit=pending)
+
+        try:
+            self.state_store.update(commit)
+        except (StateStoreError, InPlaceError):
+            raise
+        except Exception as exc:
+            raise InPlaceError("cannot durably commit in-place scheduler state") from exc
+
+    def _finalize(self, record: InPlaceRecord, marker) -> None:
+        from .durability import durable_candidate
+        from .generation import update_marker
+        from .models import DurabilityEvidence
+        from datetime import datetime, timezone
+
+        self._validate_anchor(record)
+        target = Path(record.target_path)
+        evidence = self.verifier.verify(target, allow_in_progress=True)
+        if evidence.file_count is None or evidence.file_count <= 0:
+            raise InPlaceError("committed target has no payload audit evidence")
+        filesystem_type = self.storage_guard.validate()
+        self.storage_guard.validate_path_on_mount(target)
+        barrier = durable_candidate(target, filesystem_type=filesystem_type)
+        durability = DurabilityEvidence(
+            method=str(barrier["method"]),
+            filesystem_type=str(barrier["filesystem_type"]),
+            regular_files=int(barrier["regular_files"]),
+            completed_at=datetime.fromtimestamp(
+                int(barrier["completed_unix_ns"]) / 1_000_000_000,
+                timezone.utc,
+            ),
+        )
+        updated_marker = replace(marker, verification=evidence, durability=durability)
+        update_marker(
+            target,
+            updated_marker,
+            expected_generation_uuid=marker.generation_uuid,
+            expected_transaction_id=marker.transaction_id,
+        )
+        self.journal.save(replace(record, phase="MARKER_COMMITTED", writer_pgid=None, writer_boot_id=None))
+        self._commit_scheduler(record, updated_marker)
+        self.journal.save(replace(record, phase="STATE_COMMITTED", writer_pgid=None, writer_boot_id=None))
+        remove_in_progress_marker(self._slot_root(record.target_slot))
+        self.journal.clear()
+
+    def _tree_bytes(self, root: Path) -> int:
+        total = 0
+        stack = [root]
+        while stack:
+            directory = stack.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        total += info.st_size
+                    else:
+                        raise InPlaceError("full-backup size estimate encountered an unsafe filesystem entry")
+        return total
+
+    def _full_preflight(self, anchor_path: Path | None) -> bool:
+        from .storage import available_bytes
+        gib = 1024**3
+        if anchor_path is not None:
+            estimate = self._tree_bytes(anchor_path)
+        else:
+            estimate = int(getattr(self.config, "initial_full_backup_estimate_bytes", 350 * gib))
+        margin = max(20 * gib, estimate // 10)
+        required = estimate + margin + self.config.min_free_bytes
+        free = self.free_space_probe(self.config.storage_mountpoint)
+        if free < required:
+            self.logger.warning(
+                "full backup postponed by headroom preflight: %s GiB free, %s GiB required including reserve and margin",
+                round(free / gib, 1),
+                round(required / gib, 1),
+            )
+            return False
+        return True
+
+    def run(self, *, slot: str, device, now: datetime, full_requested: bool) -> str:
+        from .backup_tool import BackupToolConfig, PymobiledeviceBackupTool, BackupToolError, ShutdownIncompleteError
+        from .durability import durable_candidate, fsync_tree
+        from .generation import GenerationMarker, GenerationError, read_marker, update_marker, write_marker
+        from .models import DurabilityEvidence, Slot
+        from .storage import ensure_directory, resolve_device_backup_path, safe_remove_tree
+        from .transaction import current_boot_id
+        from importlib.metadata import version
+
+        recovery = self.recover()
+        if recovery == "writer-still-running":
+            return recovery
+        if recovery == "needs-operator":
+            return recovery
+        if recovery == "committed":
+            return "recovered:in-place-commit"
+        if recovery == "dirty":
+            self.journal.clear()
+
+        state = self.state_store.load()
+        if state.transaction is not None:
+            raise InPlaceError("legacy swap transaction is still present; operator recovery is required")
+        self.storage_guard.validate()
+        self.storage_guard.validate_path_on_mount(self.config.backup_root)
+
+        anchor_slot = None
+        anchor_path = None
+        if state.scheduler.last_success_at is not None:
+            anchor_slot = state.scheduler.last_slot.value
+            if anchor_slot == slot:
+                raise InPlaceError("scheduler selected the latest verified slot for overwrite")
+            anchor_path = self._device_path(anchor_slot)
+            anchor_record = InPlaceRecord(
+                transaction_id=str(uuid4()),
+                target_slot=slot,
+                anchor_slot=anchor_slot,
+                device_udid=self.config.device_udid,
+                target_path=str(self._device_path(slot)),
+                anchor_path=str(anchor_path),
+                previous_generation_uuid=str(uuid4()),
+                candidate_generation_uuid=str(uuid4()),
+                full_backup=True,
+                phase="PREPARING",
+                started_at=now,
+            )
+            try:
+                self._validate_anchor(anchor_record)
+            except InPlaceError as exc:
+                raise InPlaceError(f"no verified protected recovery anchor: {exc}") from exc
+        else:
+            if slot != "A" or not full_requested:
+                raise InPlaceError("without a committed anchor, only the initial full A backup is permitted")
+            for other_slot in ("A", "B"):
+                other_root = self._slot_root(other_slot)
+                if self._path_exists(other_root) and any(other_root.iterdir()):
+                    raise InPlaceError("backup data exists but scheduler has no committed anchor; explicit initialization is required")
+
+        slot_root = self._slot_root(slot)
+        ensure_directory(self.config.storage_mountpoint, slot_root)
+        target_path = resolve_device_backup_path(self.config.backup_root, slot_root, self.config.device_udid)
+        marker_path = slot_root / IN_PROGRESS_MARKER_NAME
+        dirty = self._path_exists(marker_path)
+        previous_marker = None
+        target_valid = False
+        if self._path_exists(target_path) and not dirty:
+            try:
+                previous_marker = self._verify_generation(target_path, slot)
+                fsync_tree(target_path)
+                target_valid = True
+            except Exception as exc:
+                self.logger.warning("older A/B slot is not eligible for incremental update; it will be rebuilt full: %s", type(exc).__name__)
+        full = bool(full_requested or dirty or not target_valid)
+        if not full and previous_marker is None:
+            full = True
+        if full and not self._full_preflight(anchor_path):
+            return "postponed-low-space-preflight"
+
+        transaction_id = str(uuid4())
+        candidate_uuid = str(uuid4())
+        record = InPlaceRecord(
+            transaction_id=transaction_id,
+            target_slot=slot,
+            anchor_slot=anchor_slot,
+            device_udid=self.config.device_udid,
+            target_path=str(target_path),
+            anchor_path=str(anchor_path) if anchor_path is not None else None,
+            previous_generation_uuid=previous_marker.generation_uuid if previous_marker and not full else None,
+            candidate_generation_uuid=candidate_uuid,
+            full_backup=full,
+            phase="PREPARING",
+            started_at=now.astimezone(timezone.utc),
+        )
+        self.journal.save(record)
+        write_in_progress_marker(slot_root, record)
+
+        if full and self._path_exists(target_path):
+            safe_remove_tree(self.config.backup_root, target_path)
+        ensure_directory(self.config.storage_mountpoint, slot_root)
+
+        info_before = self._info_signature(target_path) if self._path_exists(target_path) else None
+
+        def writer_started(pgid: int) -> None:
+            self.journal.save(replace(
+                record,
+                phase="WRITING",
+                writer_pgid=pgid,
+                writer_boot_id=current_boot_id(),
+            ))
+
+        def writer_stopped() -> None:
+            current = self.journal.load() or record
+            self.journal.save(replace(
+                current,
+                phase="VERIFYING",
+                writer_pgid=None,
+                writer_boot_id=None,
+            ))
+
+        tool_config = BackupToolConfig(
+            executable=self.config.pymobiledevice3,
+            device_udid=self.config.device_udid,
+            mobdev2_host=device.host,
+            timeout_seconds=self.config.backup_timeout_seconds,
+            space_check_interval_seconds=self.config.space_check_interval_seconds,
+            graceful_stop_seconds=self.config.graceful_stop_seconds,
+            terminate_seconds=self.config.terminate_seconds,
+            kill_reap_seconds=self.config.kill_reap_seconds,
+            min_free_bytes=self.config.min_free_bytes,
+        )
+        backup_tool = PymobiledeviceBackupTool(
+            tool_config,
+            free_space_probe=lambda path: self.free_space_probe(path),
+            on_started=writer_started,
+            on_stopped=writer_stopped,
+        )
+        try:
+            backup_tool.run(slot_root, full=full, storage_mount=self.config.storage_mountpoint)
+        except ShutdownIncompleteError:
+            raise
+        except Exception as exc:
+            current = self.journal.load() or record
+            self.journal.save(replace(
+                current,
+                phase="FAILED",
+                writer_pgid=None,
+                writer_boot_id=None,
+                error=type(exc).__name__,
+            ))
+            raise
+
+        if not self._path_exists(target_path) or target_path.is_symlink() or not target_path.is_dir():
+            self.journal.save(replace(record, phase="FAILED", error="backup directory missing after writer exit"))
+            raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+        info_after = self._info_signature(target_path)
+        if info_after is None or info_after == info_before:
+            self.journal.save(replace(record, phase="FAILED", error="Info.plist did not change"))
+            raise BackupToolError("pymobiledevice3 returned without updating Info.plist")
+
+        evidence = self.verifier.verify(target_path, allow_in_progress=True)
+        filesystem_type = self.storage_guard.validate()
+        self.storage_guard.validate_path_on_mount(target_path)
+        barrier = durable_candidate(target_path, filesystem_type=filesystem_type)
+        durability = DurabilityEvidence(
+            method=str(barrier["method"]),
+            filesystem_type=str(barrier["filesystem_type"]),
+            regular_files=int(barrier["regular_files"]),
+            completed_at=datetime.fromtimestamp(
+                int(barrier["completed_unix_ns"]) / 1_000_000_000,
+                timezone.utc,
+            ),
+        )
+        new_marker = GenerationMarker(
+            generation_uuid=candidate_uuid,
+            transaction_id=transaction_id,
+            slot=Slot(slot),
+            device_udid=self.config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version=version("pymobiledevice3"),
+            created_at=now.astimezone(timezone.utc),
+            full_backup=full,
+            parent_uuid=previous_marker.generation_uuid if previous_marker and not full else None,
+            verification=evidence,
+            durability=durability,
+        )
+        if previous_marker is not None and not full:
+            update_marker(
+                target_path,
+                new_marker,
+                expected_generation_uuid=previous_marker.generation_uuid,
+                expected_transaction_id=previous_marker.transaction_id,
+            )
+        else:
+            write_marker(target_path, new_marker)
+        self.journal.save(replace(record, phase="MARKER_COMMITTED"))
+        self._finalize(record, new_marker)
+        return f"backup-complete:{slot}:{'full' if full else 'incremental'}:in-place"
