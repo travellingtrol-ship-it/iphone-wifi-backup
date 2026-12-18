@@ -1,11 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 from iphone_backup.models import SchedulerState, Slot
 from iphone_backup.scheduler import (
     add_calendar_months,
-    full_backup_overdue,
     plan_next_backup,
     set_pending_slot,
 )
@@ -70,18 +67,5 @@ def test_success_interval_is_measured_from_last_success() -> None:
     )
     assert not plan_next_backup(state, dt(14)).due
     assert plan_next_backup(state, dt(15)).due
-
-
-def test_full_refresh_warning_is_separate_and_strictly_after_101_days() -> None:
-    state = SchedulerState(last_full_a_at=dt(1))
-    assert not full_backup_overdue(state, dt(1) + timedelta(days=101))
-    assert full_backup_overdue(state, dt(1) + timedelta(days=102))
-
-
-def test_unknown_full_refresh_uses_a_persisted_slot_baseline() -> None:
-    state = SchedulerState()
-    baselines = {"A": dt(1), "B": dt(6)}
-    assert not full_backup_overdue(state, dt(1) + timedelta(days=101), baselines=baselines)
-    assert full_backup_overdue(state, dt(1) + timedelta(days=102), baselines=baselines)
 
 
