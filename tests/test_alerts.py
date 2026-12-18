@@ -196,3 +196,53 @@ def test_first_successless_run_starts_age_clock_without_immediate_warning(tmp_pa
     overdue = alerts.backup_age_alert(now + timedelta(days=11))
     assert len(overdue) == 2
     assert len(dispatcher.sent) == 1
+
+
+
+def test_quarterly_full_refresh_warning_has_30_day_cooldown(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=now - timedelta(days=1),
+            last_full_a_at=now - timedelta(days=102),
+            last_full_b_at=now - timedelta(days=97),
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    first = alerts.daily_alert(200 * 1024**3, now)
+    assert len(first) == 2
+    assert len(dispatcher.sent) == 1
+    assert "Quarterly full refresh" in dispatcher.sent[0].body
+
+    assert alerts.daily_alert(200 * 1024**3, now + timedelta(days=1)) == []
+    assert len(dispatcher.sent) == 1
+
+    later = alerts.daily_alert(200 * 1024**3, now + timedelta(days=31))
+    assert len(later) == 2
+    assert len(dispatcher.sent) == 2
+
+
+def test_full_refresh_warning_waits_if_daily_storage_warning_was_already_sent(
+    tmp_path: Path,
+) -> None:
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=now - timedelta(days=1),
+            last_full_a_at=now - timedelta(days=102),
+            last_full_b_at=now - timedelta(days=97),
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    assert len(alerts.storage_alert(70 * 1024**3, now)) == 2
+    assert alerts.full_refresh_alert(now) == []
+    assert len(dispatcher.sent) == 1
+
+    assert len(alerts.full_refresh_alert(now + timedelta(days=1))) == 2
+    assert len(dispatcher.sent) == 2
