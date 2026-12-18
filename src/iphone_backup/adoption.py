@@ -149,6 +149,12 @@ class LegacyGenerationAdopter:
         try:
             evidence = self.verifier(path, device_udid)
         except Exception as exc:
+            message = str(exc)
+            if "no completion receipt" in message:
+                raise AdoptionError(
+                    "this backup was made before completion receipts were required. "
+                    "It cannot be adopted automatically. Make a fresh backup or delete the old one."
+                ) from exc
             raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
         if not isinstance(evidence, VerificationEvidence):
             raise AdoptionError("legacy verifier returned invalid evidence")
