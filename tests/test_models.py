@@ -179,3 +179,17 @@ def test_transaction_round_trips_writer_boot_identity_and_accepts_legacy_missing
     assert TransactionRecord.from_dict(serialized).writer_boot_id == transaction.writer_boot_id
     serialized.pop("writer_boot_id")
     assert TransactionRecord.from_dict(serialized).writer_boot_id is None
+
+
+
+def test_persistent_state_ignores_legacy_alert_timestamps_and_drops_them_on_save() -> None:
+    legacy = PersistentState().to_dict()
+    legacy["last_storage_alert_at"] = "2026-12-17T08:00:00+00:00"
+    legacy["last_full_backup_alert_at"] = "2026-12-16T08:00:00+00:00"
+
+    restored = PersistentState.from_dict(legacy)
+
+    assert restored == PersistentState()
+    saved = restored.to_dict()
+    assert "last_storage_alert_at" not in saved
+    assert "last_full_backup_alert_at" not in saved
