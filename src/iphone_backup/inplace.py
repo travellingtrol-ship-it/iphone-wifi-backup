@@ -269,6 +269,7 @@ class InPlaceBackupUpdater:
         *,
         free_space_probe,
         logger,
+        settings_inventory_callback=None,
     ):
         self.config = config
         self.storage_guard = storage_guard
@@ -276,6 +277,9 @@ class InPlaceBackupUpdater:
         self.verifier = verifier
         self.free_space_probe = free_space_probe
         self.logger = logger
+        self.settings_inventory_callback = settings_inventory_callback
+        self.last_settings_inventory = None
+        self.last_settings_inventory_error = None
         self.journal = InPlaceJournalStore(config.state_directory / IN_PLACE_JOURNAL_NAME)
         self.last_committed_marker = None
         self.last_committed_path = None
@@ -318,6 +322,51 @@ class InPlaceBackupUpdater:
         if evidence.level.value not in {"payload_audit", "physical_restore"}:
             raise InPlaceError("generation does not meet the payload-audit verification level")
         return marker
+
+    def _read_target_marker(self, path: Path, slot: str):
+        """Trust the last committed marker; verify the protected anchor and new result fully."""
+        from .generation import GenerationError, read_marker
+        from .models import VerificationLevel
+
+        if not self._path_exists(path):
+            return None
+        if path.is_symlink() or not path.is_dir():
+            raise InPlaceError("inactive A/B target is not a real directory; refusing overwrite")
+        try:
+            marker = read_marker(path)
+        except Exception as exc:
+            try:
+                with os.scandir(path) as entries:
+                    has_entries = next(entries, None) is not None
+            except OSError as scan_exc:
+                raise InPlaceError("cannot safely inspect inactive A/B target") from scan_exc
+            if not has_entries:
+                return None
+            raise InPlaceError(
+                "inactive A/B target contains data but has no valid generation marker; operator review is required"
+            ) from exc
+        if marker.slot.value != slot or marker.device_udid.casefold() != self.config.device_udid.casefold():
+            raise InPlaceError("inactive A/B generation marker identifies a different slot or iPhone")
+        if (
+            marker.durability is None
+            or marker.verification is None
+            or marker.verification.level not in {
+                VerificationLevel.PAYLOAD_AUDIT,
+                VerificationLevel.PHYSICAL_RESTORE,
+            }
+        ):
+            return None
+        self.storage_guard.validate_path_on_mount(path)
+        return marker
+
+    def _verify_candidate(self, path: Path, *, allow_in_progress: bool):
+        if self.settings_inventory_callback is None:
+            return self.verifier.verify(path, allow_in_progress=allow_in_progress), None, None
+        return self.verifier.verify_with_inventory(
+            path,
+            allow_in_progress=allow_in_progress,
+            inventory_callback=self.settings_inventory_callback,
+        )
 
     def _validate_anchor(self, record: InPlaceRecord) -> None:
         if record.anchor_path is None:
@@ -452,7 +501,11 @@ class InPlaceBackupUpdater:
         target = Path(record.target_path)
         if revalidate:
             self._validate_anchor(record)
-            evidence = self.verifier.verify(target, allow_in_progress=True)
+            evidence, inventory, inventory_error = self._verify_candidate(
+                target, allow_in_progress=True
+            )
+            self.last_settings_inventory = inventory
+            self.last_settings_inventory_error = inventory_error
             if evidence.file_count is None or evidence.file_count <= 0:
                 raise InPlaceError("committed target has no payload audit evidence")
             filesystem_type = self.storage_guard.validate()
@@ -596,12 +649,15 @@ class InPlaceBackupUpdater:
         previous_marker = None
         target_valid = False
         if self._path_exists(target_path) and not dirty:
-            try:
-                previous_marker = self._verify_generation(target_path, slot)
+            previous_marker = self._read_target_marker(target_path, slot)
+            if previous_marker is not None:
+                # The target's last committed marker proves it passed the full
+                # payload audit. The protected anchor is fully reverified above,
+                # and the updated target receives a fresh full payload audit
+                # after the writer exits. This avoids decrypting the same
+                # inactive manifest twice on every incremental run.
                 fsync_tree(target_path)
                 target_valid = True
-            except Exception as exc:
-                self.logger.warning("older A/B slot is not eligible for incremental update; it will be rebuilt full: %s", type(exc).__name__)
         full = bool(full_requested or dirty or not target_valid)
         if not full and previous_marker is None:
             full = True
@@ -693,7 +749,11 @@ class InPlaceBackupUpdater:
             self.journal.save(replace(record, phase="FAILED", error="Info.plist did not change"))
             raise BackupToolError("pymobiledevice3 returned without updating Info.plist")
 
-        evidence = self.verifier.verify(target_path, allow_in_progress=True)
+        evidence, inventory, inventory_error = self._verify_candidate(
+            target_path, allow_in_progress=True
+        )
+        self.last_settings_inventory = inventory
+        self.last_settings_inventory_error = inventory_error
         filesystem_type = self.storage_guard.validate()
         self.storage_guard.validate_path_on_mount(target_path)
         barrier = durable_candidate(target_path, filesystem_type=filesystem_type)
