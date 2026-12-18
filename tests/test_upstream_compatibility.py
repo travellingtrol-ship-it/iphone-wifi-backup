@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 import inspect
-import os
-import re
-import subprocess
 from importlib.metadata import version
 
 from packaging.version import Version
@@ -13,7 +10,9 @@ from pyiosbackup.keybag import Keybag
 from pyiosbackup.manifest_dbs.mbdb import ManifestDbMbdb
 from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
 from pyiosbackup.manifest_plist import ManifestPlist
+from pymobiledevice3.cli.backup import cli as backup_cli
 from pymobiledevice3.lockdown import get_mobdev2_lockdowns
+from typer.main import get_command
 
 
 def test_pinned_pyiosbackup_interfaces_import_and_support_manifest_adapter() -> None:
@@ -34,15 +33,9 @@ def test_pymobiledevice3_wifi_discovery_signature_is_compatible() -> None:
     assert "timeout" in parameters
 
 
-def test_pymobiledevice3_backup_cli_exposes_required_flags() -> None:
-    result = subprocess.run(
-        ["pymobiledevice3", "backup2", "backup", "--help"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160"},
-    )
-    help_text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
-    for flag in ("--full", "--mobdev2", "--mobdev2-host", "--udid"):
-        assert flag in help_text
+def test_pymobiledevice3_backup_command_exposes_required_options() -> None:
+    command_group = get_command(backup_cli)
+    backup_command = command_group.get_command(None, "backup")
+    assert backup_command is not None
+    option_names = {parameter.name for parameter in backup_command.params}
+    assert {"full", "mobdev2", "mobdev2_host", "udid"} <= option_names
