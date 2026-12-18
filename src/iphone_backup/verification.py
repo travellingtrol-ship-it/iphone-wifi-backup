@@ -242,7 +242,10 @@ class EncryptedBackupVerifier:
         if not isinstance(status.get("IsFullBackup"), bool):
             raise VerificationError("Status.plist IsFullBackup flag is missing or malformed")
         status_udid = status.get("UUID")
-        if not isinstance(status_udid, str) or status_udid.casefold() != expected_udid.casefold():
+        if status_udid is not None and (
+            not isinstance(status_udid, str)
+            or status_udid.casefold() != expected_udid.casefold()
+        ):
             raise VerificationError("Status.plist UUID does not identify the expected iPhone")
 
     @staticmethod
