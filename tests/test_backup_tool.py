@@ -273,3 +273,78 @@ def test_successful_process_exit_after_deadline_is_reported_as_timeout(
     )
     with pytest.raises(BackupTimeoutError, match="exceeded 1 seconds"):
         tool.run(tmp_path, full=False, storage_mount=tmp_path)
+
+
+
+def _make_output_writer(tmp_path: Path, output: str) -> Path:
+    executable = tmp_path / "pymobiledevice3-test"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"sys.stdout.write({output!r})\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write('stderr-diagnostic\\n')\n"
+        "sys.stderr.flush()\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    return executable
+
+
+def _logging_tool(executable: Path, log_directory: Path, *, max_bytes: int = 1024, keep: int = 2):
+    return PymobiledeviceBackupTool(
+        BackupToolConfig(
+            executable=executable,
+            device_udid="device-1",
+            mobdev2_host="192.0.2.10",
+            timeout_seconds=30,
+            space_check_interval_seconds=10,
+            graceful_stop_seconds=1,
+            terminate_seconds=1,
+            kill_reap_seconds=2,
+            min_free_bytes=1,
+            log_directory=log_directory,
+            log_max_bytes=max_bytes,
+            log_keep=keep,
+        ),
+        free_space_probe=lambda path: 100 * 1024**3,
+    )
+
+
+def test_backup_tool_captures_stdout_and_stderr_to_private_log(tmp_path: Path) -> None:
+    executable = _make_output_writer(tmp_path, "writer diagnostic output\\n")
+    tool = _logging_tool(executable, tmp_path / "logs")
+
+    assert tool.run(tmp_path, full=True, storage_mount=tmp_path) == 0
+    assert tool.last_log_path is not None
+    content = tool.last_log_path.read_text(encoding="utf-8")
+    assert "writer diagnostic output" in content
+    assert "stderr-diagnostic" in content
+    assert tool.last_log_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_backup_tool_caps_log_size_and_rotates_old_runs(tmp_path: Path) -> None:
+    log_directory = tmp_path / "logs"
+    log_directory.mkdir()
+    for index in range(3):
+        (log_directory / f"pymobiledevice3-old-{index}.log").write_text("old", encoding="utf-8")
+    executable = _make_output_writer(tmp_path, "x" * 10000)
+    tool = _logging_tool(executable, log_directory, max_bytes=1024, keep=2)
+
+    assert tool.run(tmp_path, full=True, storage_mount=tmp_path) == 0
+    logs = sorted(log_directory.glob("pymobiledevice3-*.log"))
+    assert len(logs) == 2
+    assert tool.last_log_path is not None
+    assert tool.last_log_path.stat().st_size == 1024
+
+
+def test_backup_tool_refuses_symlinked_log_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "logs"
+    link.symlink_to(outside, target_is_directory=True)
+    executable = _make_output_writer(tmp_path, "diagnostic\\n")
+    tool = _logging_tool(executable, link)
+
+    with pytest.raises(BackupToolError, match="diagnostic log directory"):
+        tool.run(tmp_path, full=True, storage_mount=tmp_path)
