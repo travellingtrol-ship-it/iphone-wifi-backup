@@ -134,7 +134,7 @@ def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("iphone_backup.runner.BonjourDeviceDiscovery", FakeDiscovery)
     monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
     monkeypatch.setattr("iphone_backup.inplace.PymobiledeviceBackupTool", FakeBackupTool)
-    monkeypatch.setattr("iphone_backup.inplace.InPlaceBackupUpdater._full_preflight", lambda self, anchor: True)
+    monkeypatch.setattr("iphone_backup.inplace.InPlaceBackupUpdater._full_preflight", lambda self, anchor, target: True)
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
     monkeypatch.setattr("iphone_backup.runner.importlib.metadata.version", lambda name: "test-version")
 
