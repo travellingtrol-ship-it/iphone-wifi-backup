@@ -265,7 +265,7 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
     monkeypatch.setattr(Path, "open", real_path_open)
     monkeypatch.setattr(builtins, "open", real_builtin_open)
-    assert result == "backup-complete:A:incremental"
+    assert result == "backup-complete:A:incremental:in-place"
     assert target.stat().st_ino == target_inode_before
     assert anchor.stat().st_ino == anchor_inode_before
     assert _inventory(anchor, real_read_bytes) == protected_before
