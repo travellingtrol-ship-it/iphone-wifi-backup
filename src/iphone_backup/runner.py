@@ -22,7 +22,7 @@ from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .inplace import InPlaceBackupUpdater, InPlaceError
-from .retry import RetryStateStore, RetryStateError
+from .retry import RetryState, RetryStateStore, RetryStateError
 from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
@@ -521,14 +521,20 @@ class BackupRunner:
                 )
                 return "needs-operator"
             if inplace_recovery == "committed":
-                self.retry_state.clear()
+                try:
+                    self.retry_state.clear()
+                except RetryStateError:
+                    self.logger.exception("in-place backup recovered, but retry state could not be cleared")
                 self._complete_pending_settings_audit()
                 return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
                 if recovery == "committed":
-                    self.retry_state.clear()
+                    try:
+                        self.retry_state.clear()
+                    except RetryStateError:
+                        self.logger.exception("transaction recovered, but retry state could not be cleared")
                     self._complete_pending_settings_audit()
                 return f"recovered:{recovery}"
 
@@ -572,6 +578,16 @@ class BackupRunner:
                     now,
                 )
                 return "needs-operator:retry-state"
+            if (
+                retry_state.last_failure_at is not None
+                and state.scheduler.last_success_at is not None
+                and state.scheduler.last_success_at >= retry_state.last_failure_at
+            ):
+                try:
+                    self.retry_state.clear()
+                except RetryStateError:
+                    self.logger.exception("could not clear stale retry state after a successful backup")
+                retry_state = RetryState()
             if retry_state.next_retry_at is not None and now < retry_state.next_retry_at:
                 if retry_state.attempts >= 3:
                     self.alerts.operational_alert(
@@ -607,7 +623,10 @@ class BackupRunner:
                 full_requested=plan.full,
             )
             if result.startswith("backup-complete:"):
-                self.retry_state.clear()
+                try:
+                    self.retry_state.clear()
+                except RetryStateError:
+                    self.logger.exception("backup committed, but retry state could not be cleared")
                 if not self._complete_pending_settings_audit():
                     self.logger.error("backup committed; supplemental settings audit remains pending")
                     try:
