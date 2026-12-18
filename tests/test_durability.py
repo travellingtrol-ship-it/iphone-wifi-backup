@@ -207,3 +207,32 @@ def test_open_directory_nofollow_closes_child_fd_when_parent_fsync_fails(
     for fd in opened:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+
+def test_validate_tree_checks_safety_without_fsyncing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.durability as durability
+
+    root = tmp_path / "committed-anchor"
+    (root / "nested").mkdir(parents=True)
+    (root / "one").write_bytes(b"payload-one")
+    (root / "nested" / "two").write_bytes(b"payload-two")
+
+    def unexpected_fsync(fd: int) -> None:
+        raise AssertionError("read-only validation must not fsync committed payloads")
+
+    monkeypatch.setattr(durability.os, "fsync", unexpected_fsync)
+    assert durability.validate_tree(root) == 2
+
+
+def test_validate_tree_rejects_hardlinks_without_writing(tmp_path: Path) -> None:
+    from iphone_backup.durability import validate_tree
+
+    root = tmp_path / "committed-anchor"
+    root.mkdir()
+    payload = root / "payload"
+    payload.write_bytes(b"payload")
+    os.link(payload, root / "second-name")
+
+    with pytest.raises(DurabilityError, match="hard-linked file"):
+        validate_tree(root)
