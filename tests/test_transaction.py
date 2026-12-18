@@ -819,13 +819,7 @@ def test_rollback_checks_full_candidate_identity_before_displacing_source(
     assert current is not None
     manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
     marker = read_marker(Path(tx.candidate_path))
-    update_marker(
-        Path(tx.candidate_path),
-        replace(marker, slot=Slot.B),
-        expected_generation_uuid=tx.candidate_uuid,
-        expected_transaction_id=tx.transaction_id,
-        allow_identity_change=True,
-    )
+    write_marker(Path(tx.candidate_path), replace(marker, slot=Slot.B))
 
     with pytest.raises(NeedsOperatorError):
         manager.recover()
