@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from iphone_backup.models import PersistentState, SchedulerState
-from iphone_backup.monitor import GIB, assess_full_backup_age, assess_storage
+from iphone_backup.monitor import GIB, assess_backup_age, assess_storage
 
 
 def now() -> datetime:
@@ -36,12 +36,12 @@ def test_storage_assessment_reports_condition_independent_of_delivery_throttle()
     assert result.alert_due
 
 
-def test_full_backup_alert_after_ten_days() -> None:
+def test_backup_age_alert_after_ten_days_without_any_success() -> None:
     state = PersistentState(scheduler=SchedulerState(
         last_success_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
         last_full_a_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
     ))
-    result = assess_full_backup_age(state, now(), "Europe/Brussels")
+    result = assess_backup_age(state, now())
     assert result.overdue
     assert result.alert_due
 
@@ -70,4 +70,22 @@ def test_custom_minimum_reserve_postpones_backup() -> None:
         alert_free_bytes=100 * GIB,
     )
     assert not result.proceed
+    assert result.alert_due
+
+
+
+def test_recent_incremental_success_resets_backup_age_warning_even_if_full_is_old() -> None:
+    state = PersistentState(scheduler=SchedulerState(
+        last_success_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+        last_full_a_at=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+        last_full_b_at=datetime(2026, 9, 6, 12, 0, tzinfo=timezone.utc),
+    ))
+    result = assess_backup_age(state, now())
+    assert not result.overdue
+    assert not result.alert_due
+
+
+def test_no_recorded_success_is_reported_as_overdue() -> None:
+    result = assess_backup_age(PersistentState(), now())
+    assert result.overdue
     assert result.alert_due
