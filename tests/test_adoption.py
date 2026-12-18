@@ -1,0 +1,161 @@
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.adoption import AdoptionError, LegacyGenerationAdopter
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
+from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+
+
+class FakeGuard:
+    def validate(self):
+        return "ext4"
+
+
+def evidence(count=2):
+    return VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=datetime.now(timezone.utc),
+        file_count=count,
+        manifest_ok=True,
+    )
+
+
+def legacy_backup(root: Path) -> Path:
+    path = root / "Backup-A" / "device-1"
+    path.mkdir(parents=True)
+    (path / "Manifest.db").write_bytes(b"manifest")
+    (path / "payload").write_bytes(b"payload")
+    return path
+
+
+def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    verifier_calls = []
+
+    def verifier(directory, device_udid):
+        verifier_calls.append((directory, device_udid))
+        return evidence()
+
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier)
+    marker = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert marker.full_backup is None
+    assert marker.parent_uuid is None
+    assert marker.device_udid == "device-1"
+    assert marker.durability is not None
+    assert read_marker(path).generation_uuid == marker.generation_uuid
+    assert read_marker(path).durability == marker.durability
+    assert len(verifier_calls) == 2
+
+
+def test_adoption_refuses_unverified_legacy_backup(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    adopter = LegacyGenerationAdopter(
+        root,
+        FakeGuard(),
+        lambda directory, udid: VerificationEvidence(),
+    )
+    with pytest.raises(AdoptionError, match="lacks encrypted-manifest"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_rejects_marker_for_another_slot(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    write_marker(
+        path,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid="device-1",
+            backup_format="mobilebackup2",
+            tool_version="test",
+            created_at=datetime.now(timezone.utc),
+            full_backup=None,
+            parent_uuid=None,
+            verification=evidence(),
+        ),
+    )
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+    with pytest.raises(AdoptionError, match="another slot or device"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_refreshes_durability_evidence_for_current_filesystem(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    stale = GenerationMarker(
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        device_udid="device-1",
+        backup_format="mobilebackup2",
+        tool_version="old",
+        created_at=datetime.now(timezone.utc),
+        full_backup=None,
+        parent_uuid=None,
+        verification=evidence(),
+        durability=DurabilityEvidence(
+            method="fsync+syncfs",
+            filesystem_type="btrfs",
+            regular_files=3,
+            completed_at=datetime.now(timezone.utc),
+        ),
+    )
+    write_marker(path, stale)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    assert adopted.generation_uuid == stale.generation_uuid
+    assert adopted.durability is not None
+    assert adopted.durability.filesystem_type == "ext4"
+    assert read_marker(path).durability == adopted.durability
+
+
+def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.adoption as adoption_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    monkeypatch.setattr(adoption_module.os.path, "ismount", lambda candidate: Path(candidate) == path)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    with pytest.raises(AdoptionError, match="is a mountpoint, or resides on another filesystem"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_mismatch_keeps_marker_incomplete_and_can_be_retried(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    calls = 0
+
+    def changing_verifier(directory, device_udid):
+        nonlocal calls
+        calls += 1
+        return evidence(2 if calls in (1, 3) else 3)
+
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), changing_verifier)
+    with pytest.raises(AdoptionError, match="file count changed"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    incomplete = read_marker(path)
+    assert incomplete.durability is None
+    assert incomplete.verification.file_count == 2
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert adopted.durability is not None
+    assert adopted.verification.file_count == 2

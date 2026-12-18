@@ -1,0 +1,40 @@
+# Copy to ~/.config/iphone-backup/config.toml and replace the placeholders.
+# This file contains paths and identifiers only; encryption and push tokens stay in Secret Service.
+
+[device]
+udid = "REPLACE_WITH_IPHONE_UDID"
+
+[storage]
+filesystem_uuid = "REPLACE_WITH_EXTERNAL_SSD_FILESYSTEM_UUID"
+mountpoint = "/run/media/USER/FILESYSTEM_UUID"
+backup_root = "/run/media/USER/FILESYSTEM_UUID/iPhone-Backups"
+min_free_gib = 50
+alert_free_gib = 100
+
+[paths]
+state_directory = "~/.local/state/iphone-backup"
+lock_path = "~/.local/state/iphone-backup/runner.lock"
+
+[tools]
+pymobiledevice3 = "~/iphone-verify-env/bin/pymobiledevice3"
+secret_tool = "/usr/bin/secret-tool"
+keyring_service = "iphone-backup"
+
+[schedule]
+timezone = "Europe/Brussels"
+discovery_timeout_seconds = 8
+backup_timeout_seconds = 28800
+space_check_interval_seconds = 30
+graceful_stop_seconds = 30
+terminate_seconds = 10
+kill_reap_seconds = 10
+
+# Configure both delivery channels when ready.
+[notifications]
+# sendmail = "/usr/bin/msmtp"
+# email_sender = "backup-host@example.invalid"
+# email_recipient = "owner@example.invalid"
+# ntfy_server = "https://ntfy.example.invalid"
+# ntfy_topic = "private-topic-name"
+# ntfy_token_service = "iphone-backup-notifications"
+# ntfy_token_key = "ntfy-token"

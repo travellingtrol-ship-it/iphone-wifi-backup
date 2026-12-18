@@ -1,0 +1,164 @@
+"""Adopt previously verified USB/Wi-Fi backups into the new generation protocol."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+import os
+import stat
+from typing import Callable
+from uuid import uuid4
+
+from .durability import durable_candidate
+from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
+from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from .storage import path_under_root
+
+
+class AdoptionError(RuntimeError):
+    """An existing generation could not be adopted without ambiguity."""
+
+
+class LegacyGenerationAdopter:
+    def __init__(
+        self,
+        backup_root: Path,
+        storage_guard,
+        verifier: Callable[[Path, str], VerificationEvidence],
+        *,
+        tool_version: str = "legacy-origin-unknown",
+    ):
+        self.backup_root = Path(backup_root)
+        self.storage_guard = storage_guard
+        self.verifier = verifier
+        self.tool_version = tool_version
+
+    def adopt(self, path: Path, *, slot: Slot, device_udid: str) -> GenerationMarker:
+        path = path_under_root(self.backup_root, path, allow_missing=False)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect legacy generation: {exc}") from exc
+        if not path.is_dir() or path.is_symlink():
+            raise AdoptionError("legacy generation must be a real directory")
+
+        filesystem_type = self.storage_guard.validate()
+        try:
+            root_info = self.backup_root.stat()
+            generation_info = path.stat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect backup filesystem identity: {exc}") from exc
+        if (
+            (info.st_dev, info.st_ino) != (generation_info.st_dev, generation_info.st_ino)
+            or generation_info.st_dev != root_info.st_dev
+            or os.path.ismount(path)
+        ):
+            raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+        def revalidate_path_identity() -> None:
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise AdoptionError(f"legacy generation path changed during adoption: {exc}") from exc
+            if (
+                (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(current.st_mode)
+                or stat.S_ISLNK(current.st_mode)
+                or current.st_dev != root_info.st_dev
+                or os.path.ismount(path)
+            ):
+                raise AdoptionError("legacy generation path identity changed during adoption")
+
+        revalidate_path_identity()
+        marker_path = path / MARKER_NAME
+        try:
+            marker_path.lstat()
+            marker_exists = True
+        except FileNotFoundError:
+            marker_exists = False
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect generation marker: {exc}") from exc
+
+        needs_barrier = False
+        if marker_exists:
+            try:
+                marker = read_marker(path)
+            except GenerationError as exc:
+                raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
+            if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
+                raise AdoptionError("existing generation marker belongs to another slot or device")
+            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
+        else:
+            evidence = self._verify(path, device_udid)
+            marker = GenerationMarker(
+                generation_uuid=str(uuid4()),
+                transaction_id=str(uuid4()),
+                slot=slot,
+                device_udid=device_udid,
+                backup_format="mobilebackup2",
+                tool_version=self.tool_version,
+                created_at=datetime.now(timezone.utc),
+                full_backup=None,
+                parent_uuid=None,
+                verification=evidence,
+            )
+            try:
+                write_marker(path, marker)
+            except GenerationError as exc:
+                raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
+            needs_barrier = True
+
+        barrier = None
+        if needs_barrier:
+            barrier = durable_candidate(path, filesystem_type=filesystem_type)
+            self.storage_guard.validate()
+            revalidate_path_identity()
+
+        # Publish no durability claim until a fresh verification after the
+        # durability barrier agrees with the evidence recorded in the marker.
+        # An interrupted or mismatched adoption remains visibly incomplete
+        # (durability=None) and can be retried without stale evidence.
+        fresh = self._verify(path, device_udid)
+        revalidate_path_identity()
+        if fresh.file_count != marker.verification.file_count:
+            raise AdoptionError("legacy generation file count changed during adoption")
+        if fresh.level != marker.verification.level:
+            raise AdoptionError("legacy generation verification level changed during adoption")
+
+        if barrier is not None:
+            durability = DurabilityEvidence(
+                method=str(barrier["method"]),
+                filesystem_type=str(barrier["filesystem_type"]),
+                regular_files=int(barrier["regular_files"]),
+                completed_at=datetime.fromtimestamp(
+                    int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc
+                ),
+            )
+            marker = replace(marker, durability=durability)
+            update_marker(
+                path,
+                marker,
+                expected_generation_uuid=marker.generation_uuid,
+                expected_transaction_id=marker.transaction_id,
+            )
+            self.storage_guard.validate()
+            revalidate_path_identity()
+        return marker
+
+    def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
+        try:
+            evidence = self.verifier(path, device_udid)
+        except Exception as exc:
+            raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
+        if not isinstance(evidence, VerificationEvidence):
+            raise AdoptionError("legacy verifier returned invalid evidence")
+        if (
+            evidence.level not in {
+                VerificationLevel.ENCRYPTED_MANIFEST,
+                VerificationLevel.PAYLOAD_AUDIT,
+                VerificationLevel.PHYSICAL_RESTORE,
+            }
+            or not evidence.manifest_ok
+            or evidence.file_count is None
+        ):
+            raise AdoptionError("legacy backup lacks encrypted-manifest verification")
+        return evidence

@@ -1,0 +1,987 @@
+from dataclasses import replace
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.durability import fsync_directory
+from iphone_backup.generation import GenerationMarker, read_marker, update_marker, write_marker
+from iphone_backup.models import (
+    DurabilityEvidence,
+    PersistentState,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationEvidence,
+    VerificationLevel,
+    WriterState,
+)
+from iphone_backup.state_store import StateStore
+from iphone_backup.storage import durable_rename
+from iphone_backup.transaction import NeedsOperatorError, TransactionError, TransactionManager
+
+
+class FakeStorageGuard:
+    def __init__(self, root: Path):
+        self.root = root
+        self.mountpoint = root
+
+    def validate(self):
+        return "ext4"
+
+
+def evidence() -> VerificationEvidence:
+    now = datetime.now(timezone.utc)
+    return VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=now,
+        file_count=2,
+        manifest_ok=True,
+    )
+
+
+def make_generation(
+    path: Path,
+    *,
+    generation_uuid: str,
+    transaction_id: str,
+    slot: Slot = Slot.A,
+    full_backup: bool = True,
+    payload: bool = True,
+    parent_uuid: str | None = None,
+) -> None:
+    path.mkdir(parents=True)
+    if payload:
+        (path / "Manifest.db").write_bytes(b"manifest")
+        (path / "payload").write_bytes(b"payload")
+    write_marker(
+        path,
+        GenerationMarker(
+            generation_uuid=generation_uuid,
+            transaction_id=transaction_id,
+            slot=slot,
+            device_udid="test-device",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=full_backup,
+            parent_uuid=parent_uuid,
+            verification=evidence(),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=2,
+                completed_at=datetime.now(timezone.utc),
+            ),
+        ),
+    )
+
+
+def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True):
+    root = tmp_path / "ssd"
+    root.mkdir()
+    slot = Slot.A
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    previous_uuid = str(uuid4()) if with_previous else None
+    candidate_path = root / ".staging" / txid
+    active_path = root / "Backup-A"
+    rollback_path = root / ".rollback" / txid
+    rejected_path = root / ".rejected" / txid
+    quarantine_path = root / ".quarantine" / txid
+    if previous_uuid:
+        make_generation(
+            active_path,
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            full_backup=True,
+        )
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=slot,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(rollback_path),
+        rejected_path=str(rejected_path),
+        quarantine_path=str(quarantine_path),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=full_backup,
+        previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(tx.transaction_id)
+    manager.mark_writer_running(tx.transaction_id, 12345)
+    manager.mark_writer_stopped(tx.transaction_id)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=full_backup,
+        parent_uuid=previous_uuid if not full_backup else None,
+    )
+    manager.register_candidate(tx)
+    return manager, store, root, tx
+
+
+def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    registered = store.load().transaction
+    assert registered is not None
+    assert registered.durability is not None
+    assert registered.durability.filesystem_type == "ext4"
+    assert registered.verification.manifest_ok
+    assert manager.promote() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+    pending_audit = store.load().pending_settings_audit
+    assert pending_audit is not None
+    assert pending_audit.generation_uuid == tx.candidate_uuid
+    assert pending_audit.active_path == tx.active_path
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_a_at is not None
+    assert scheduler.last_slot is Slot.A
+    assert scheduler.pending_slot is None
+
+
+def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
+    assert manager.promote() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_full_a_at is not None
+
+
+def test_rollback_preserves_previous_and_quarantines_candidate(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    assert manager.rollback() == "rolled_back"
+    assert (root / "Backup-A").is_dir()
+    assert Path(tx.rejected_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_after_old_generation_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    assert manager.recover() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+
+
+def test_recovery_after_candidate_install_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    assert manager.recover() == "committed"
+    assert store.load().transaction is None
+
+
+def test_recovery_resumes_partial_quarantine_deletion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    (Path(tx.quarantine_path) / "payload").unlink()
+    assert manager.recover() == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_recovery_handles_crash_after_quarantine_marker_unlink(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    q = Path(tx.quarantine_path)
+    for child in q.iterdir():
+        if child.name != ".iphone-backup-generation.json":
+            child.unlink()
+    (q / ".iphone-backup-generation.json").unlink()
+    fsync_directory(q)
+    assert manager.recover() == "committed"
+    assert not q.exists()
+    assert store.load().transaction is None
+
+
+def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=state.scheduler,
+        transaction=replace(state.transaction, phase=TransactionPhase.COMMITTED),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    marker_path = Path(tx.active_path) / ".iphone-backup-generation.json"
+    marker_path.unlink()
+    write_marker(
+        Path(tx.active_path),
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid="test-device",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=evidence(),
+        ),
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    assert Path(tx.rollback_path).is_dir()
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_recovery_after_quarantine_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRE_INTENT),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    assert manager.recover() == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_recovery_after_candidate_rejection_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_after_previous_restore_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.PREVIOUS_RESTORE_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.rollback_path), Path(tx.active_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.rejected_path).is_dir()
+    assert store.load().transaction is None
+
+
+def test_incremental_candidate_requires_matching_parent_and_does_not_advance_full_clock(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, full_backup=False)
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_a_at is None
+
+
+def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    txid = str(uuid4())
+    previous_uuid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate_path = root / ".staging" / txid
+    active_path = root / "Backup-A"
+    make_generation(
+        active_path,
+        generation_uuid=previous_uuid,
+        transaction_id=str(uuid4()),
+    )
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=False,
+        previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=False,
+        parent_uuid=str(uuid4()),
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.register_candidate(tx)
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert active_path.is_dir()
+    assert candidate_path.is_dir()
+
+
+def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, device_udid: VerificationEvidence()
+    with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
+        manager.promote()
+    # Candidate verification occurs before parking, so the active generation
+    # never leaves its slot when the staged candidate fails verification.
+    assert Path(tx.active_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert Path(tx.candidate_path).is_dir()
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidate(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(root / ".staging" / txid / "device-1"),
+        active_path=str(root / "Backup-A" / "device-1"),
+        rollback_path=str(root / ".rollback" / txid / "device-1"),
+        rejected_path=str(root / ".rejected" / txid / "device-1"),
+        quarantine_path=str(root / ".quarantine" / txid / "device-1"),
+        candidate_uuid=str(uuid4()),
+        device_udid="device-1",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate = Path(tx.candidate_path)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    with pytest.raises(TransactionError, match="confirmed writer exit"):
+        manager.abort_preparing(writer_stopped=False)
+    assert candidate.is_dir()
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not candidate.exists()
+    assert not candidate.parent.exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
+    make_generation(
+        candidate,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=True,
+    )
+    assert manager.recover() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+
+
+def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, _, tx = setup_transaction(tmp_path)
+
+    def fail_update(*args, **kwargs):
+        raise StateStoreError("simulated state disk failure")
+
+    store.update = fail_update  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR state"):
+        manager._operator(tx, "candidate identity is ambiguous")
+
+
+def test_recovery_aborts_unmarked_candidate_when_writer_never_started(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=str(uuid4()),
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    assert manager.recover() == "aborted"
+    assert not candidate.exists()
+    assert store.load().transaction is None
+
+
+def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = root / ".quarantine" / "manual-test"
+    generation_uuid = str(uuid4())
+    transaction_id = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=generation_uuid,
+        transaction_id=transaction_id,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("preserve")
+    (quarantine / "escape").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(NeedsOperatorError, match="symlink in protected tree"):
+        manager._delete_generation_tree(quarantine, generation_uuid, Slot.A)
+
+    assert (outside / "keep").read_text() == "preserve"
+    assert quarantine.is_dir()
+    assert store.load().transaction is not None
+
+
+def test_recovery_rechecks_ambiguous_paths_after_operator_state_write_failure(
+    tmp_path: Path,
+) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+
+    # Three simultaneous generation locations are ambiguous and must never
+    # be promoted or retired. Simulate a transient failure to persist the halt.
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    make_generation(
+        Path(tx.rollback_path),
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+    )
+    original_update = store.update
+    calls = 0
+
+    def fail_once(transform):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise StateStoreError("simulated transient state-store failure")
+        return original_update(transform)
+
+    store.update = fail_once  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR"):
+        manager.recover()
+
+    # The durable phase remains SWAP_INTENT, but all conflicting paths remain.
+    assert store.load().transaction.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+
+    # On restart/retry the same filesystem ambiguity is re-detected and
+    # durably latched before any rename or promotion can occur.
+    with pytest.raises(NeedsOperatorError, match="ambiguous paths at SWAP_INTENT"):
+        manager.recover()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+
+
+def test_retirement_preflights_bind_mounts_before_deleting_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability_module
+    import iphone_backup.storage as storage_module
+    import iphone_backup.transaction as transaction_module
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = Path(tx.quarantine_path)
+    quarantine.parent.mkdir(parents=True)
+    retired_uuid = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=retired_uuid,
+        transaction_id=str(uuid4()),
+    )
+    early_file = quarantine / "a-first-file"
+    early_file.write_text("must remain untouched")
+    nested = quarantine / "z-nested-bind-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/z-nested-bind-mount") else 1
+
+    monkeypatch.setattr(durability_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(transaction_module, "mount_id_for_fd", mount_id)
+
+    with pytest.raises(NeedsOperatorError, match="mount preflight"):
+        manager._delete_generation_tree(quarantine, retired_uuid, Slot.A)
+
+    assert early_file.read_text() == "must remain untouched"
+    assert (nested / "outside-data").read_text() == "preserve"
+
+
+def test_commit_survives_backward_wall_clock_adjustment(tmp_path: Path) -> None:
+    manager, store, _root, _tx = setup_transaction(tmp_path)
+    future = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    observed = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(
+            state.scheduler,
+            last_success_at=future,
+            last_full_b_at=future,
+        ),
+        transaction=state.transaction,
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    manager.clock = lambda: observed
+
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at == future
+    assert scheduler.last_full_b_at == future
+    assert scheduler.last_full_a_at == observed
+
+
+def test_recovery_does_not_advance_after_visible_rename_until_parent_barriers_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+
+    def fail_recovery_barrier(*paths: str) -> None:
+        raise TransactionError("simulated recovered-rename fsync failure")
+
+    monkeypatch.setattr(manager, "_sync_visible_rename", fail_recovery_barrier)
+    with pytest.raises(TransactionError, match="recovered-rename fsync failure"):
+        manager.recover()
+
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.rollback_path).is_dir()
+    assert not Path(tx.active_path).exists()
+
+
+def test_abort_preparing_removes_only_its_transaction_private_staging_tree(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    sibling = root / ".staging" / "another-transaction"
+    sibling.mkdir(parents=True)
+    (sibling / "keep").write_text("preserve")
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=state.scheduler,
+        transaction=replace(state.transaction, phase=TransactionPhase.PREPARING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    (Path(tx.candidate_path) / ".iphone-backup-generation.json").unlink()
+
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not Path(tx.candidate_path).exists()
+    assert (sibling / "keep").read_text() == "preserve"
+
+
+def test_begin_preparing_rejects_candidate_outside_private_staging_layout(
+    tmp_path: Path,
+) -> None:
+    manager, _store, root, tx = setup_transaction(tmp_path)
+    malicious = replace(tx, candidate_path=str(root / "Backup-A" / "other-device"))
+
+    with pytest.raises(TransactionError, match="transaction-private"):
+        manager._staging_root(malicious)
+
+
+def test_unverifiable_installed_candidate_rolls_back_only_after_previous_reverifies(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+
+    def verifier(path: Path, device_udid: str):
+        if Path(path) == Path(tx.active_path):
+            raise RuntimeError("candidate manifest is unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+
+    assert manager.promote() == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_success_at is None
+
+
+def test_postcommit_verification_failure_persists_needs_operator_and_preserves_previous(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    active_checks = 0
+
+    def verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("committed manifest became unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+    with pytest.raises(NeedsOperatorError, match="committed active generation"):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert state.scheduler.last_success_at is not None
+    assert read_marker(Path(tx.rollback_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_invalid_staged_candidate_is_rejected_before_previous_generation_is_parked(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    marker_path = Path(tx.candidate_path) / ".iphone-backup-generation.json"
+    marker_path.write_text("{corrupt")
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.previous_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_rollback_checks_full_candidate_identity_before_displacing_source(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    marker = read_marker(Path(tx.candidate_path))
+    update_marker(
+        Path(tx.candidate_path),
+        replace(marker, slot=Slot.B),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.candidate_path)).slot is Slot.B
+    assert Path(tx.candidate_path).is_dir()
+    assert not Path(tx.rejected_path).exists()
+
+
+def test_operator_can_confirm_precommit_rollback_to_verified_previous_generation(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    current = store.load().transaction
+    assert current is not None
+    with pytest.raises(NeedsOperatorError):
+        manager._operator(current, "simulated pre-commit ambiguity")
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert store.load().transaction is None
+
+
+def test_operator_can_only_resume_forward_after_commit(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    active_checks = 0
+
+    def flaky_verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("temporary verification failure")
+        return read_marker(path).verification
+
+    manager.verification_runner = flaky_verifier
+    with pytest.raises(NeedsOperatorError):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.operator_resume_phase is TransactionPhase.COMMITTED
+    with pytest.raises(TransactionError, match="cannot be rolled back"):
+        manager.resolve_operator_state(tx.transaction_id, "rollback")
+
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert store.load().transaction is None
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_operator_can_confirm_writer_stop_after_startup_identity_was_not_persisted(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    # Return to a PREPARING transaction with an ambiguous start handshake.
+    current = replace(
+        current,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.STARTING,
+        writer_pgid=None,
+    )
+    store.update(lambda state: replace(state, transaction=current))
+    manager.confirm_writer_stopped(tx.transaction_id)
+    assert store.load().transaction.writer_state is WriterState.STOPPED
+
+
+def test_resume_preserves_retirement_phase_after_operator_intervention(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRE_INTENT)
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRING)
+
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.RETIRING,
+            recovery_note="temporary verification failure",
+        ),
+    ))
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_missing_committed_active_generation_latches_needs_operator(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    lost_active = tmp_path / "lost-active-generation"
+    Path(tx.active_path).rename(lost_active)
+
+    with pytest.raises(NeedsOperatorError, match="active generation path is missing or unsafe"):
+        manager._continue_retirement(store.load().transaction)
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.rollback_path).is_dir()
+    assert lost_active.is_dir()
+
+
+def test_rollback_can_reject_marked_candidate_without_promotion_durability(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    candidate = Path(tx.candidate_path)
+    marker = read_marker(candidate)
+    update_marker(
+        candidate,
+        replace(marker, durability=None),
+        expected_generation_uuid=marker.generation_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.PREPARING,
+            durability=None,
+            recovery_note="registration interrupted before durability evidence",
+        ),
+    ))
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().transaction is None
