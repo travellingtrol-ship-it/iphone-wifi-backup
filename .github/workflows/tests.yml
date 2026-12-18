@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install clean rebuild package and pinned runtime dependencies
-        run: python -m pip install --no-build-isolation -e ".[test]"
+        run: python -m pip install -e ".[test]"
       - name: Check installed dependency consistency
         run: python -m pip check
       - name: Compile clean rebuild package
