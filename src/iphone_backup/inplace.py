@@ -499,8 +499,7 @@ class InPlaceBackupUpdater:
                         raise InPlaceError("full-backup size estimate encountered an unsafe filesystem entry")
         return total
 
-    def _full_preflight(self, anchor_path: Path | None) -> bool:
-        from .storage import available_bytes
+    def _full_preflight(self, anchor_path: Path | None, target_path: Path) -> bool:
         gib = 1024**3
         if anchor_path is not None:
             estimate = self._tree_bytes(anchor_path)
@@ -509,10 +508,13 @@ class InPlaceBackupUpdater:
         margin = max(20 * gib, estimate // 10)
         required = estimate + margin + self.config.min_free_bytes
         free = self.free_space_probe(self.config.storage_mountpoint)
-        if free < required:
+        reclaimable = self._tree_bytes(target_path) if self._path_exists(target_path) else 0
+        effective_headroom = free + reclaimable
+        if effective_headroom < required:
             self.logger.warning(
-                "full backup postponed by headroom preflight: %s GiB free, %s GiB required including reserve and margin",
+                "full backup postponed by headroom preflight: %s GiB free plus %s GiB reclaimable, %s GiB required including reserve and margin",
                 round(free / gib, 1),
+                round(reclaimable / gib, 1),
                 round(required / gib, 1),
             )
             return False
@@ -599,7 +601,7 @@ class InPlaceBackupUpdater:
         full = bool(full_requested or dirty or not target_valid)
         if not full and previous_marker is None:
             full = True
-        if full and not self._full_preflight(anchor_path):
+        if full and not self._full_preflight(anchor_path, target_path):
             return "postponed-low-space-preflight"
 
         transaction_id = str(uuid4())
