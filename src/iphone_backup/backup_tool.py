@@ -110,20 +110,39 @@ def _wait_for_exit(process: subprocess.Popen, pgid: int, timeout: float) -> bool
     return process.returncode is not None and not _group_exists(pgid)
 
 
-def _pin_process_identity(process: subprocess.Popen) -> int | None:
+def _pin_process_identity(
+    process: subprocess.Popen,
+    *,
+    fallback_reap_seconds: float = 10.0,
+) -> int | None:
     """Hold a pidfd so a reaped leader's numeric PID cannot be reused as a PGID."""
     if not isinstance(process, subprocess.Popen):
-        # Lightweight process doubles are used by unit tests. Real Popen
-        # instances on the supported Linux platform must have pidfd support.
+        # Lightweight process doubles are used by unit tests.
         return None
     opener = getattr(os, "pidfd_open", None)
-    if opener is None:
-        raise ShutdownIncompleteError("safe process-group supervision requires Linux pidfd support")
     try:
+        if opener is None:
+            raise OSError("pidfd_open is unavailable")
         return opener(process.pid, 0)
     except OSError as exc:
-        raise ShutdownIncompleteError(
-            "could not pin the backup writer identity before supervising its process group"
+        # The child has not been polled/reaped yet. Kill its original session
+        # while its PID is still reserved by this unreaped child, then reap it.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=fallback_reap_seconds)
+        except subprocess.TimeoutExpired as wait_exc:
+            raise ShutdownIncompleteError(
+                "cannot pin writer identity and the fallback kill did not reap its leader"
+            ) from wait_exc
+        if _group_exists(process.pid):
+            raise ShutdownIncompleteError(
+                "cannot pin writer identity and the killed process group still exists"
+            ) from exc
+        raise BackupToolError(
+            "Linux pidfd support is required for safe supervision; the writer was stopped before backup"
         ) from exc
 
 
@@ -138,7 +157,9 @@ def stop_process_group(
     """Escalate signals with bounded waits while a pidfd pins the process-group identity."""
     owned_identity = identity_fd is None
     if identity_fd is None:
-        identity_fd = _pin_process_identity(process)
+        identity_fd = _pin_process_identity(
+            process, fallback_reap_seconds=kill_reap_seconds
+        )
     try:
         pgid = process.pid
         if process.poll() is not None and not _group_exists(pgid):
@@ -371,7 +392,9 @@ class PymobiledeviceBackupTool:
                 notify_stopped()
                 raise BackupToolError(f"cannot start pymobiledevice3: {exc}{log_suffix()}") from exc
 
-            process_identity_fd = _pin_process_identity(process)
+            process_identity_fd = _pin_process_identity(
+                process, fallback_reap_seconds=self.config.kill_reap_seconds
+            )
 
             if use_pipe:
                 output_pipe = process.stdout
