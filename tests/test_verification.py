@@ -91,7 +91,7 @@ def install_pyiosbackup(monkeypatch: pytest.MonkeyPatch):
             return data
 
     monkeypatch.setattr(archiver, "unarchive", fake_unarchive)
-    monkeypatch.setattr(Keybag, "from_manifest", FakeKeybag.from_manifest)
+    monkeypatch.setattr(Keybag, "from_manifest", staticmethod(FakeKeybag.from_manifest))
 
     real_connect = sqlite3.connect
 
