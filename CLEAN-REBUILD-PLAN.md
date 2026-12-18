@@ -13,7 +13,8 @@ This document supersedes the earlier copy-based incremental working-copy design 
 - One successful verified backup opportunity every five days; the interval starts after success.
 - A/B alternation. The most recently successful slot is the protected recovery anchor; only the older slot may be refreshed.
 - Quarterly full refreshes, A then B five days later. The safe A/B alternation can defer a due refresh until that slot is inactive; the actual allowed drift must be documented and tested.
-- Warn if more than ten days pass without any successful verified backup, whether incremental or full. A successful incremental resets the warning.
+- Warn daily if more than ten days pass without any successful verified backup, whether incremental or full. A successful incremental resets the warning.
+- Separately warn at most once every 30 days when either slot's quarterly full refresh is more than 101 days past its last full or its persisted initial full-refresh baseline. This reminder never replaces or suppresses the ten-day any-backup warning or a critical storage warning.
 - Below 100 GiB free, storage warning. Below 50 GiB, postpone or stop safely. Full rebuilds require estimated data size plus a safety margin and the 50 GiB reserve.
 - Storage, backup-age and operational warnings have independent daily delivery slots per channel.
 - Device absence leaves the slot pending. Failed or interrupted work never advances schedule credit.
