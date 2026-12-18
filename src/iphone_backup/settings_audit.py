@@ -387,7 +387,7 @@ class SettingsAudit:
         # A legacy oversized complete record must not make every later backup
         # unrecoverable. Keep the last known-good snapshot; the next capture
         # can compare against it and publish a bounded replacement.
-        if len(snapshot_payload) > 8 * 1024 * 1024:
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024:
             return
         try:
             atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
@@ -496,10 +496,10 @@ class SettingsAudit:
         record_payload = (
             json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        if len(snapshot_payload) > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
             reason = (
                 "settings snapshot exceeds the 8 MiB limit"
-                if len(snapshot_payload) > 8 * 1024 * 1024
+                if len(snapshot_payload) + 1 > 8 * 1024 * 1024
                 else "settings audit record exceeds the 32 MiB segment limit"
             )
             # Supplemental audit is explicitly incomplete, not a blocker for
