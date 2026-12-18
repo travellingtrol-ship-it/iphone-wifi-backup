@@ -12318,3 +12318,2132 @@ def test_inventory_fails_closed_when_settings_file_cannot_be_decrypted(tmp_path:
     inventory = PyiosbackupSettingsInventory(FakeVerifier(FakeBackup(entries)))
     with pytest.raises(SettingsInventoryError, match="cannot decrypt settings artifact"):
         inventory.inventory(tmp_path / "backup", "device-1")
+
+========================================================================================
+FILE: tests/test_state_store.py
+BLOB SHA: 39cc502ae6e3f5f8837e6f29ffbecf643a9c9557
+========================================================================================
+import threading
+from pathlib import Path
+from datetime import datetime, timezone
+from dataclasses import replace
+
+import pytest
+
+from iphone_backup.models import PersistentState
+from iphone_backup.state_store import (
+    StateConflictError,
+    StateCorruptError,
+    StateStore,
+    StateStoreError,
+)
+
+
+def test_missing_state_loads_initial_value_and_first_save_uses_revision_one(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    assert store.load() == PersistentState()
+    saved = store.save(PersistentState(), expected_revision=None)
+    assert saved.revision == 1
+    assert store.load() == saved
+
+
+def test_compare_and_swap_rejects_stale_revision(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    first = store.save(PersistentState(), expected_revision=None)
+    with pytest.raises(StateConflictError, match="state revision changed"):
+        store.save(PersistentState(), expected_revision=None)
+    second = store.save(first, expected_revision=first.revision)
+    assert second.revision == 2
+
+
+def test_update_serializes_concurrent_writers(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    workers = 5
+    iterations = 8
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            store = StateStore(path)
+            for _ in range(iterations):
+                store.update(lambda state: state)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert all(not thread.is_alive() for thread in threads)
+    assert StateStore(path).load().revision == workers * iterations
+
+
+def test_state_symlink_is_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    state = tmp_path / "state.json"
+    state.symlink_to(target)
+    with pytest.raises(StateCorruptError, match="single-link regular file"):
+        StateStore(state).load()
+
+
+def test_malformed_json_is_rejected_without_overwriting(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text("{broken")
+    with pytest.raises(StateCorruptError, match="not valid JSON"):
+        StateStore(path).update(lambda state: state)
+    assert path.read_text() == "{broken"
+
+
+def test_state_store_rejects_symlinked_state_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "external"
+    outside.mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(outside, target_is_directory=True)
+    store = StateStore(internal / "state" / "state.json")
+    with pytest.raises(StateStoreError, match="safely open state directory|state lock operation"):
+        store.load()
+    assert list(outside.iterdir()) == []
+
+
+def test_state_store_detects_directory_symlink_swap_after_construction(tmp_path: Path) -> None:
+    internal = tmp_path / "internal"
+    state_directory = internal / "state"
+    state_directory.mkdir(parents=True)
+    outside = tmp_path / "external"
+    outside.mkdir()
+    store = StateStore(state_directory / "state.json")
+
+    parked = internal / "state-real"
+    state_directory.rename(parked)
+    state_directory.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(StateStoreError):
+        store.load()
+
+    assert list(outside.iterdir()) == []
+    assert parked.is_dir()
+
+
+def test_state_store_rejects_oversized_update_without_replacing_existing_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.state_store as state_store_module
+
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    store.save(PersistentState(), expected_revision=None)
+    original = path.read_bytes()
+    monkeypatch.setattr(state_store_module, "MAX_STATE_BYTES", len(original))
+
+    with pytest.raises(StateStoreError, match="encoded state would exceed"):
+        store.update(
+            lambda state: replace(
+                state,
+                last_storage_alert_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+            )
+        )
+
+    assert path.read_bytes() == original
+    assert store.load().revision == 1
+
+
+def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    assert store.has_persisted_state() is False
+    store.save(PersistentState(), expected_revision=None)
+    assert store.has_persisted_state() is True
+
+========================================================================================
+FILE: tests/test_storage.py
+BLOB SHA: 2819d15c210ade7b04a239ec52cd80112c44115a
+========================================================================================
+import os
+from pathlib import Path
+
+import iphone_backup.storage as storage_module
+
+import pytest
+
+from iphone_backup.storage import (
+    StorageOperationError,
+    available_bytes,
+    durable_rename,
+    ensure_directory,
+    path_under_root,
+    safe_remove_tree,
+)
+
+
+def test_path_under_root_rejects_escape(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    with pytest.raises(StorageOperationError, match="escapes backup root"):
+        path_under_root(root, tmp_path / "outside" / "data")
+
+
+def test_path_under_root_rejects_symlink_component(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError, match="symlink"):
+        path_under_root(root, root / "link" / "payload")
+
+
+def test_ensure_directory_creates_nested_paths(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    result = ensure_directory(root, root / ".staging" / "tx-1")
+    assert result.is_dir()
+
+
+def test_durable_rename_moves_directory_and_flushes_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    (root / "source").mkdir(parents=True)
+    (root / "source" / "payload").write_text("data")
+    ensure_directory(root, root / ".rollback")
+    destination = root / ".rollback" / "generation"
+    real_fsync = os.fsync
+    synced = []
+
+    def record_fsync(fd: int) -> None:
+        synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", record_fsync)
+    durable_rename(root, root / "source", destination)
+    assert not (root / "source").exists()
+    assert (destination / "payload").read_text() == "data"
+    assert root in synced
+    assert destination.parent in synced
+
+
+def test_durable_rename_rejects_existing_destination(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    (root / "source").mkdir(parents=True)
+    (root / "destination").mkdir()
+    with pytest.raises(StorageOperationError, match="destination already exists"):
+        durable_rename(root, root / "source", root / "destination")
+
+
+def test_available_bytes_reports_positive_capacity(tmp_path: Path) -> None:
+    assert available_bytes(tmp_path) > 0
+
+
+def test_durable_rename_rejects_destination_parent_replaced_with_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    destination_parent = root / ".rollback"
+    source.mkdir(parents=True)
+    destination_parent.mkdir()
+    (source / "payload").write_text("data")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_open_directory = storage_module._open_directory_beneath
+    calls = 0
+
+    def swap_after_source_parent(root_arg, directory):
+        nonlocal calls
+        fd = real_open_directory(root_arg, directory)
+        calls += 1
+        if calls == 1:
+            parked = root / ".rollback-real"
+            destination_parent.rename(parked)
+            destination_parent.symlink_to(outside, target_is_directory=True)
+        return fd
+
+    monkeypatch.setattr(storage_module, "_open_directory_beneath", swap_after_source_parent)
+    with pytest.raises(StorageOperationError):
+        durable_rename(root, source, destination_parent / "generation")
+
+    assert (source / "payload").read_text() == "data"
+    assert not (outside / "generation").exists()
+
+
+def test_safe_remove_tree_removes_nested_staging_tree(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    (target / "nested").mkdir(parents=True)
+    (target / "nested" / "payload").write_text("partial")
+    safe_remove_tree(root, target)
+    assert not target.exists()
+
+
+def test_safe_remove_tree_rejects_symlink_without_following_it(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    target.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("safe")
+    (target / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError, match="symlink in protected tree"):
+        safe_remove_tree(root, target)
+    assert (outside / "keep").read_text() == "safe"
+
+
+def test_ensure_directory_rejects_symlink_component(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(StorageOperationError):
+        ensure_directory(root, root / "link" / "new")
+    assert not (outside / "new").exists()
+
+
+def test_mountinfo_path_decoder_preserves_unicode_and_decodes_octal_escapes() -> None:
+    decoded = storage_module._decode_mountinfo_path(r"/media/Backup-\303\251\040Drive\134folder")
+    assert decoded == r"/media/Backup-é Drive\folder"
+
+
+def test_durable_rename_does_not_replace_destination_created_after_precheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    source.mkdir(parents=True)
+    (source / "payload").write_text("original")
+    destination = root / "destination"
+    real_rename = storage_module._rename_noreplace
+    seen = {}
+
+    def create_destination_then_rename(src_fd, src_name, dst_fd, dst_name):
+        destination.mkdir()
+        seen["destination_inode"] = destination.stat().st_ino
+        return real_rename(src_fd, src_name, dst_fd, dst_name)
+
+    monkeypatch.setattr(storage_module, "_rename_noreplace", create_destination_then_rename)
+    with pytest.raises(StorageOperationError, match="durable rename failed"):
+        durable_rename(root, source, destination)
+
+    assert (source / "payload").read_text() == "original"
+    assert destination.is_dir()
+    assert list(destination.iterdir()) == []
+    assert destination.stat().st_ino == seen["destination_inode"]
+
+
+def test_durable_rename_restores_entry_if_source_name_is_exchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    source = root / "source"
+    source.mkdir(parents=True)
+    (source / "payload").write_text("original")
+    parked = root / "parked-original"
+    destination = root / "destination"
+    real_rename = storage_module._rename_noreplace
+    exchanged = False
+
+    def exchange_source_then_rename(src_fd, src_name, dst_fd, dst_name):
+        nonlocal exchanged
+        if not exchanged:
+            exchanged = True
+            source.rename(parked)
+            source.mkdir()
+            (source / "payload").write_text("replacement")
+        return real_rename(src_fd, src_name, dst_fd, dst_name)
+
+    monkeypatch.setattr(storage_module, "_rename_noreplace", exchange_source_then_rename)
+    with pytest.raises(StorageOperationError, match="rename source identity changed"):
+        durable_rename(root, source, destination)
+
+    # The raced replacement is restored to the original source name; the
+    # original object remains parked and the destination stays absent.
+    assert (source / "payload").read_text() == "replacement"
+    assert (parked / "payload").read_text() == "original"
+    assert not destination.exists()
+
+
+def test_safe_remove_tree_preflights_nested_mounts_before_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability_module
+    import iphone_backup.storage as storage_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    staging = root / ".staging" / "partial"
+    staging.mkdir(parents=True)
+    early_file = staging / "a-first-file"
+    early_file.write_text("preserve")
+    nested = staging / "z-nested-bind-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/z-nested-bind-mount") else 1
+
+    monkeypatch.setattr(durability_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+
+    with pytest.raises(StorageOperationError, match="mount preflight"):
+        safe_remove_tree(root, staging)
+
+    assert early_file.read_text() == "preserve"
+    assert (nested / "outside-data").read_text() == "preserve"
+
+
+def test_ensure_directory_repeats_parent_fsync_for_existing_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    existing = root / "Backup-A"
+    existing.mkdir(parents=True)
+    real_fsync = os.fsync
+    synced_paths = []
+
+    def recording_fsync(fd: int) -> None:
+        synced_paths.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", recording_fsync)
+    ensure_directory(root, existing)
+
+    assert root in synced_paths
+
+
+def test_ensure_directory_rejects_same_device_nested_mount_before_descending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    nested = root / "nested-bind"
+    nested.mkdir(parents=True)
+    real_mount_id = storage_module.mount_id_for_fd
+
+    def fake_mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        if target.endswith("/nested-bind"):
+            return 999
+        return real_mount_id(fd)
+
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", fake_mount_id)
+    with pytest.raises(StorageOperationError, match="mount boundary"):
+        ensure_directory(root, nested / "new-child")
+
+    assert not (nested / "new-child").exists()
+
+
+def test_storage_guard_validates_btrfs_using_mountinfo_source_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import io
+    import stat
+    from types import SimpleNamespace
+
+    mountpoint = tmp_path / "btrfs-mount"
+    mountpoint.mkdir()
+    filesystem_uuid = "11111111-2222-4333-8444-555555555555"
+    expected_rdev = os.makedev(259, 1)
+    device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
+    source_path = Path("/dev/fake-btrfs")
+    real_stat = Path.stat
+    real_open = builtins.open
+
+    def fake_stat(path: Path, *args, **kwargs):
+        if path == device_path or path == source_path:
+            return SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=expected_rdev)
+        if path == mountpoint:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_dev=os.makedev(0, 42))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(storage_module.os.path, "ismount", lambda path: True)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", lambda fd: 36)
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            return io.StringIO(
+                f"36 25 0:42 / {mountpoint} rw,relatime - btrfs {source_path} rw\n"
+            )
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    guard = storage_module.StorageGuard(mountpoint, filesystem_uuid)
+
+    assert guard.validate() == "btrfs"
+
+
+def test_safe_remove_tree_retries_parent_barrier_when_target_is_already_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    target = root / ".staging" / "tx"
+    target.mkdir(parents=True)
+    (target / "partial").write_text("data")
+    real_fsync = os.fsync
+    failed = False
+
+    def fail_parent_barrier_once(fd: int) -> None:
+        nonlocal failed
+        current = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if current == target.parent and not failed:
+            failed = True
+            raise OSError("simulated parent fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", fail_parent_barrier_once)
+    with pytest.raises(StorageOperationError, match="cannot safely remove"):
+        safe_remove_tree(root, target)
+
+    assert not target.exists()
+    assert failed
+
+    synced = []
+    def record_retry(fd: int) -> None:
+        if Path(os.readlink(f"/proc/self/fd/{fd}")) == target.parent:
+            synced.append(True)
+        real_fsync(fd)
+
+    monkeypatch.setattr(storage_module.os, "fsync", record_retry)
+    safe_remove_tree(root, target)
+    assert synced
+
+
+def test_storage_guard_uses_mountinfo_record_for_visible_overmount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+    import stat
+    from types import SimpleNamespace
+    import iphone_backup.storage as storage_module
+
+    mountpoint = tmp_path / "backup"
+    mountpoint.mkdir()
+    guard = storage_module.StorageGuard(mountpoint, "test-uuid")
+    block_info = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(8, 1))
+    real_stat = Path.stat
+
+    def fake_path_stat(path: Path, *args, **kwargs):
+        if path == guard.device_path or str(path) == "/dev/disk/by-uuid/test-uuid":
+            return block_info
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_path_stat)
+    monkeypatch.setattr(storage_module.os.path, "ismount", lambda path: True)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", lambda fd: 22)
+    visible_path = str(mountpoint.resolve())
+    mountinfo = (
+        f"21 1 0:41 / {visible_path} rw - ext4 /dev/other rw\n"
+        f"22 1 0:42 / {visible_path} rw - btrfs /dev/disk/by-uuid/test-uuid rw\n"
+    )
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            from io import StringIO
+            return StringIO(mountinfo)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    assert guard.validate() == "btrfs"
+
+
+def test_storage_guard_rejects_backup_root_on_nested_same_device_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mountpoint = tmp_path / "external"
+    backup_root = mountpoint / "iPhone-Backups"
+    backup_root.mkdir(parents=True)
+    guard = storage_module.StorageGuard(mountpoint, "test-uuid")
+    guard._validated_mount_id = 10
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 11 if target.endswith("/iPhone-Backups") else 10
+
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+    with pytest.raises(storage_module.StorageIdentityError, match="mount boundary"):
+        guard.validate_path_on_mount(backup_root)
+
+
+def test_resolve_device_backup_path_preserves_legacy_udid_directory_spelling(tmp_path: Path) -> None:
+    backup_root = tmp_path / "ssd"
+    slot_root = backup_root / "Backup-A"
+    legacy_name = "abcdef0123456789"
+    legacy_path = slot_root / legacy_name
+    legacy_path.mkdir(parents=True)
+
+    resolved = storage_module.resolve_device_backup_path(
+        backup_root, slot_root, legacy_name.upper()
+    )
+
+    assert resolved == legacy_path
+    assert resolved.name == legacy_name
+
+
+def test_resolve_device_backup_path_rejects_multiple_or_unrelated_children(tmp_path: Path) -> None:
+    backup_root = tmp_path / "ssd"
+    slot_root = backup_root / "Backup-A"
+    (slot_root / "abcdef0123456789").mkdir(parents=True)
+    (slot_root / "unexpected").mkdir()
+
+    with pytest.raises(StorageOperationError, match="exactly one directory"):
+        storage_module.resolve_device_backup_path(
+            backup_root, slot_root, "ABCDEF0123456789"
+        )
+
+========================================================================================
+FILE: tests/test_transaction.py
+BLOB SHA: 8998bbdf37e98ab8c19006e3079148be6447798c
+========================================================================================
+from dataclasses import replace
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.durability import fsync_directory
+from iphone_backup.generation import GenerationMarker, read_marker, update_marker, write_marker
+from iphone_backup.models import (
+    DurabilityEvidence,
+    PersistentState,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationEvidence,
+    VerificationLevel,
+    WriterState,
+)
+from iphone_backup.state_store import StateStore
+from iphone_backup.storage import durable_rename
+from iphone_backup.transaction import NeedsOperatorError, TransactionError, TransactionManager
+
+
+class FakeStorageGuard:
+    def __init__(self, root: Path):
+        self.root = root
+        self.mountpoint = root
+
+    def validate(self):
+        return "ext4"
+
+
+def evidence() -> VerificationEvidence:
+    now = datetime.now(timezone.utc)
+    return VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=now,
+        file_count=2,
+        manifest_ok=True,
+    )
+
+
+def make_generation(
+    path: Path,
+    *,
+    generation_uuid: str,
+    transaction_id: str,
+    slot: Slot = Slot.A,
+    full_backup: bool = True,
+    payload: bool = True,
+    parent_uuid: str | None = None,
+) -> None:
+    path.mkdir(parents=True)
+    if payload:
+        (path / "Manifest.db").write_bytes(b"manifest")
+        (path / "payload").write_bytes(b"payload")
+    write_marker(
+        path,
+        GenerationMarker(
+            generation_uuid=generation_uuid,
+            transaction_id=transaction_id,
+            slot=slot,
+            device_udid="test-device",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=full_backup,
+            parent_uuid=parent_uuid,
+            verification=evidence(),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=2,
+                completed_at=datetime.now(timezone.utc),
+            ),
+        ),
+    )
+
+
+def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True):
+    root = tmp_path / "ssd"
+    root.mkdir()
+    slot = Slot.A
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    previous_uuid = str(uuid4()) if with_previous else None
+    candidate_path = root / ".staging" / txid
+    active_path = root / "Backup-A"
+    rollback_path = root / ".rollback" / txid
+    rejected_path = root / ".rejected" / txid
+    quarantine_path = root / ".quarantine" / txid
+    if previous_uuid:
+        make_generation(
+            active_path,
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            full_backup=True,
+        )
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=slot,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(rollback_path),
+        rejected_path=str(rejected_path),
+        quarantine_path=str(quarantine_path),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=full_backup,
+        previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(tx.transaction_id)
+    manager.mark_writer_running(tx.transaction_id, 12345)
+    manager.mark_writer_stopped(tx.transaction_id)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=full_backup,
+        parent_uuid=previous_uuid if not full_backup else None,
+    )
+    manager.register_candidate(tx)
+    return manager, store, root, tx
+
+
+def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    registered = store.load().transaction
+    assert registered is not None
+    assert registered.durability is not None
+    assert registered.durability.filesystem_type == "ext4"
+    assert registered.verification.manifest_ok
+    assert manager.promote() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+    pending_audit = store.load().pending_settings_audit
+    assert pending_audit is not None
+    assert pending_audit.generation_uuid == tx.candidate_uuid
+    assert pending_audit.active_path == tx.active_path
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_a_at is not None
+    assert scheduler.last_slot is Slot.A
+    assert scheduler.pending_slot is None
+
+
+def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
+    assert manager.promote() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_full_a_at is not None
+
+
+def test_rollback_preserves_previous_and_quarantines_candidate(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    assert manager.rollback() == "rolled_back"
+    assert (root / "Backup-A").is_dir()
+    assert Path(tx.rejected_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_after_old_generation_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    assert manager.recover() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+
+
+def test_recovery_after_candidate_install_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    assert manager.recover() == "committed"
+    assert store.load().transaction is None
+
+
+def test_recovery_resumes_partial_quarantine_deletion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    (Path(tx.quarantine_path) / "payload").unlink()
+    assert manager.recover() == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_recovery_handles_crash_after_quarantine_marker_unlink(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    q = Path(tx.quarantine_path)
+    for child in q.iterdir():
+        if child.name != ".iphone-backup-generation.json":
+            child.unlink()
+    (q / ".iphone-backup-generation.json").unlink()
+    fsync_directory(q)
+    assert manager.recover() == "committed"
+    assert not q.exists()
+    assert store.load().transaction is None
+
+
+def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=state.scheduler,
+        transaction=replace(state.transaction, phase=TransactionPhase.COMMITTED),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    marker_path = Path(tx.active_path) / ".iphone-backup-generation.json"
+    marker_path.unlink()
+    write_marker(
+        Path(tx.active_path),
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid="test-device",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=evidence(),
+        ),
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    assert Path(tx.rollback_path).is_dir()
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_recovery_after_quarantine_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    committed_at = datetime.now(timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
+        transaction=replace(state.transaction, phase=TransactionPhase.RETIRE_INTENT),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+    ))
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    assert manager.recover() == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_recovery_after_candidate_rejection_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_after_previous_restore_rename_before_phase_write(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    Path(tx.rejected_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.rejected_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.PREVIOUS_RESTORE_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    durable_rename(root, Path(tx.rollback_path), Path(tx.active_path))
+    assert manager.recover() == "rolled_back"
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.rejected_path).is_dir()
+    assert store.load().transaction is None
+
+
+def test_incremental_candidate_requires_matching_parent_and_does_not_advance_full_clock(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, full_backup=False)
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_a_at is None
+
+
+def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    txid = str(uuid4())
+    previous_uuid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate_path = root / ".staging" / txid
+    active_path = root / "Backup-A"
+    make_generation(
+        active_path,
+        generation_uuid=previous_uuid,
+        transaction_id=str(uuid4()),
+    )
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=False,
+        previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=False,
+        parent_uuid=str(uuid4()),
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.register_candidate(tx)
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert active_path.is_dir()
+    assert candidate_path.is_dir()
+
+
+def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, device_udid: VerificationEvidence()
+    with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
+        manager.promote()
+    # Candidate verification occurs before parking, so the active generation
+    # never leaves its slot when the staged candidate fails verification.
+    assert Path(tx.active_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
+    assert Path(tx.candidate_path).is_dir()
+    assert store.load().transaction is not None
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidate(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(root / ".staging" / txid / "device-1"),
+        active_path=str(root / "Backup-A" / "device-1"),
+        rollback_path=str(root / ".rollback" / txid / "device-1"),
+        rejected_path=str(root / ".rejected" / txid / "device-1"),
+        quarantine_path=str(root / ".quarantine" / txid / "device-1"),
+        candidate_uuid=str(uuid4()),
+        device_udid="device-1",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate = Path(tx.candidate_path)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    with pytest.raises(TransactionError, match="confirmed writer exit"):
+        manager.abort_preparing(writer_stopped=False)
+    assert candidate.is_dir()
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not candidate.exists()
+    assert not candidate.parent.exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
+
+
+def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(txid)
+    manager.mark_writer_running(txid, 12345)
+    manager.mark_writer_stopped(txid)
+    make_generation(
+        candidate,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=True,
+    )
+    assert manager.recover() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().transaction is None
+
+
+def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, _, tx = setup_transaction(tmp_path)
+
+    def fail_update(*args, **kwargs):
+        raise StateStoreError("simulated state disk failure")
+
+    store.update = fail_update  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR state"):
+        manager._operator(tx, "candidate identity is ambiguous")
+
+
+def test_recovery_aborts_unmarked_candidate_when_writer_never_started(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    store = StateStore(tmp_path / "internal" / "state.json")
+    manager = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    txid = str(uuid4())
+    candidate = root / ".staging" / txid
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(root / "Backup-A"),
+        rollback_path=str(root / ".rollback" / txid),
+        rejected_path=str(root / ".rejected" / txid),
+        quarantine_path=str(root / ".quarantine" / txid),
+        candidate_uuid=str(uuid4()),
+        device_udid="test-device",
+        full_backup=True,
+    )
+    manager.begin_preparing(tx)
+    candidate.mkdir(parents=True)
+    (candidate / "partial").write_bytes(b"unfinished")
+    assert manager.recover() == "aborted"
+    assert not candidate.exists()
+    assert store.load().transaction is None
+
+
+def test_retirement_refuses_symlink_inside_quarantine_and_preserves_outside_data(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = root / ".quarantine" / "manual-test"
+    generation_uuid = str(uuid4())
+    transaction_id = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=generation_uuid,
+        transaction_id=transaction_id,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("preserve")
+    (quarantine / "escape").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(NeedsOperatorError, match="symlink in protected tree"):
+        manager._delete_generation_tree(quarantine, generation_uuid, Slot.A)
+
+    assert (outside / "keep").read_text() == "preserve"
+    assert quarantine.is_dir()
+    assert store.load().transaction is not None
+
+
+def test_recovery_rechecks_ambiguous_paths_after_operator_state_write_failure(
+    tmp_path: Path,
+) -> None:
+    from iphone_backup.state_store import StateStoreError
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+
+    # Three simultaneous generation locations are ambiguous and must never
+    # be promoted or retired. Simulate a transient failure to persist the halt.
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    make_generation(
+        Path(tx.rollback_path),
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+    )
+    original_update = store.update
+    calls = 0
+
+    def fail_once(transform):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise StateStoreError("simulated transient state-store failure")
+        return original_update(transform)
+
+    store.update = fail_once  # type: ignore[method-assign]
+    with pytest.raises(NeedsOperatorError, match="could not persist NEEDS_OPERATOR"):
+        manager.recover()
+
+    # The durable phase remains SWAP_INTENT, but all conflicting paths remain.
+    assert store.load().transaction.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+
+    # On restart/retry the same filesystem ambiguity is re-detected and
+    # durably latched before any rename or promotion can occur.
+    with pytest.raises(NeedsOperatorError, match="ambiguous paths at SWAP_INTENT"):
+        manager.recover()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert Path(tx.rollback_path).is_dir()
+
+
+def test_retirement_preflights_bind_mounts_before_deleting_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability_module
+    import iphone_backup.storage as storage_module
+    import iphone_backup.transaction as transaction_module
+
+    manager, store, root, tx = setup_transaction(tmp_path)
+    quarantine = Path(tx.quarantine_path)
+    quarantine.parent.mkdir(parents=True)
+    retired_uuid = str(uuid4())
+    make_generation(
+        quarantine,
+        generation_uuid=retired_uuid,
+        transaction_id=str(uuid4()),
+    )
+    early_file = quarantine / "a-first-file"
+    early_file.write_text("must remain untouched")
+    nested = quarantine / "z-nested-bind-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/z-nested-bind-mount") else 1
+
+    monkeypatch.setattr(durability_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(storage_module, "mount_id_for_fd", mount_id)
+    monkeypatch.setattr(transaction_module, "mount_id_for_fd", mount_id)
+
+    with pytest.raises(NeedsOperatorError, match="mount preflight"):
+        manager._delete_generation_tree(quarantine, retired_uuid, Slot.A)
+
+    assert early_file.read_text() == "must remain untouched"
+    assert (nested / "outside-data").read_text() == "preserve"
+
+
+def test_commit_survives_backward_wall_clock_adjustment(tmp_path: Path) -> None:
+    manager, store, _root, _tx = setup_transaction(tmp_path)
+    future = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    observed = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=replace(
+            state.scheduler,
+            last_success_at=future,
+            last_full_b_at=future,
+        ),
+        transaction=state.transaction,
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    manager.clock = lambda: observed
+
+    assert manager.promote() == "committed"
+    scheduler = store.load().scheduler
+    assert scheduler.last_success_at == future
+    assert scheduler.last_full_b_at == future
+    assert scheduler.last_full_a_at == observed
+
+
+def test_recovery_does_not_advance_after_visible_rename_until_parent_barriers_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+
+    def fail_recovery_barrier(*paths: str) -> None:
+        raise TransactionError("simulated recovered-rename fsync failure")
+
+    monkeypatch.setattr(manager, "_sync_visible_rename", fail_recovery_barrier)
+    with pytest.raises(TransactionError, match="recovered-rename fsync failure"):
+        manager.recover()
+
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.SWAP_INTENT
+    assert Path(tx.rollback_path).is_dir()
+    assert not Path(tx.active_path).exists()
+
+
+def test_abort_preparing_removes_only_its_transaction_private_staging_tree(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    sibling = root / ".staging" / "another-transaction"
+    sibling.mkdir(parents=True)
+    (sibling / "keep").write_text("preserve")
+    store.update(lambda state: PersistentState(
+        revision=state.revision,
+        scheduler=state.scheduler,
+        transaction=replace(state.transaction, phase=TransactionPhase.PREPARING),
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    (Path(tx.candidate_path) / ".iphone-backup-generation.json").unlink()
+
+    assert manager.abort_preparing(writer_stopped=True) == "aborted"
+    assert not Path(tx.candidate_path).exists()
+    assert (sibling / "keep").read_text() == "preserve"
+
+
+def test_begin_preparing_rejects_candidate_outside_private_staging_layout(
+    tmp_path: Path,
+) -> None:
+    manager, _store, root, tx = setup_transaction(tmp_path)
+    malicious = replace(tx, candidate_path=str(root / "Backup-A" / "other-device"))
+
+    with pytest.raises(TransactionError, match="transaction-private"):
+        manager._staging_root(malicious)
+
+
+def test_unverifiable_installed_candidate_rolls_back_only_after_previous_reverifies(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+
+    def verifier(path: Path, device_udid: str):
+        if Path(path) == Path(tx.active_path):
+            raise RuntimeError("candidate manifest is unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+
+    assert manager.promote() == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_success_at is None
+
+
+def test_postcommit_verification_failure_persists_needs_operator_and_preserves_previous(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    active_checks = 0
+
+    def verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("committed manifest became unreadable")
+        return read_marker(path).verification
+
+    manager.verification_runner = verifier
+    with pytest.raises(NeedsOperatorError, match="committed active generation"):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    assert state.scheduler.last_success_at is not None
+    assert read_marker(Path(tx.rollback_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_invalid_staged_candidate_is_rejected_before_previous_generation_is_parked(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    marker_path = Path(tx.candidate_path) / ".iphone-backup-generation.json"
+    marker_path.write_text("{corrupt")
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.previous_uuid
+    assert not Path(tx.rollback_path).exists()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_rollback_checks_full_candidate_identity_before_displacing_source(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
+    marker = read_marker(Path(tx.candidate_path))
+    update_marker(
+        Path(tx.candidate_path),
+        replace(marker, slot=Slot.B),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    assert read_marker(Path(tx.candidate_path)).slot is Slot.B
+    assert Path(tx.candidate_path).is_dir()
+    assert not Path(tx.rejected_path).exists()
+
+
+def test_operator_can_confirm_precommit_rollback_to_verified_previous_generation(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    previous_uuid = tx.previous_uuid
+    assert previous_uuid is not None
+    current = store.load().transaction
+    assert current is not None
+    with pytest.raises(NeedsOperatorError):
+        manager._operator(current, "simulated pre-commit ambiguity")
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert read_marker(Path(tx.active_path)).generation_uuid == previous_uuid
+    assert read_marker(Path(tx.rejected_path)).generation_uuid == tx.candidate_uuid
+    assert store.load().transaction is None
+
+
+def test_operator_can_only_resume_forward_after_commit(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    active_checks = 0
+
+    def flaky_verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("temporary verification failure")
+        return read_marker(path).verification
+
+    manager.verification_runner = flaky_verifier
+    with pytest.raises(NeedsOperatorError):
+        manager.promote()
+
+    state = store.load()
+    assert state.transaction is not None
+    assert state.transaction.operator_resume_phase is TransactionPhase.COMMITTED
+    with pytest.raises(TransactionError, match="cannot be rolled back"):
+        manager.resolve_operator_state(tx.transaction_id, "rollback")
+
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert store.load().transaction is None
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
+
+
+def test_operator_can_confirm_writer_stop_after_startup_identity_was_not_persisted(
+    tmp_path: Path,
+) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    # Return to a PREPARING transaction with an ambiguous start handshake.
+    current = replace(
+        current,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.STARTING,
+        writer_pgid=None,
+    )
+    store.update(lambda state: replace(state, transaction=current))
+    manager.confirm_writer_stopped(tx.transaction_id)
+    assert store.load().transaction.writer_state is WriterState.STOPPED
+
+
+def test_resume_preserves_retirement_phase_after_operator_intervention(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRE_INTENT)
+    Path(tx.quarantine_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.RETIRING)
+
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.RETIRING,
+            recovery_note="temporary verification failure",
+        ),
+    ))
+    assert manager.resolve_operator_state(tx.transaction_id, "resume") == "committed"
+    assert not Path(tx.quarantine_path).exists()
+    assert store.load().transaction is None
+
+
+def test_missing_committed_active_generation_latches_needs_operator(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.SWAP_INTENT)
+    Path(tx.rollback_path).parent.mkdir(parents=True)
+    durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.OLD_PARKED)
+    durable_rename(root, Path(tx.candidate_path), Path(tx.active_path))
+    current = store.load().transaction
+    assert current is not None
+    manager._phase(current, TransactionPhase.COMMITTED)
+    lost_active = tmp_path / "lost-active-generation"
+    Path(tx.active_path).rename(lost_active)
+
+    with pytest.raises(NeedsOperatorError, match="active generation path is missing or unsafe"):
+        manager._continue_retirement(store.load().transaction)
+    persisted = store.load().transaction
+    assert persisted is not None
+    assert persisted.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.rollback_path).is_dir()
+    assert lost_active.is_dir()
+
+
+def test_rollback_can_reject_marked_candidate_without_promotion_durability(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    candidate = Path(tx.candidate_path)
+    marker = read_marker(candidate)
+    update_marker(
+        candidate,
+        replace(marker, durability=None),
+        expected_generation_uuid=marker.generation_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    store.update(lambda state: replace(
+        state,
+        transaction=replace(
+            state.transaction,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            operator_resume_phase=TransactionPhase.PREPARING,
+            durability=None,
+            recovery_note="registration interrupted before durability evidence",
+        ),
+    ))
+
+    assert manager.resolve_operator_state(tx.transaction_id, "rollback") == "rolled_back"
+    assert Path(tx.rejected_path).is_dir()
+    assert Path(tx.active_path).is_dir()
+    assert store.load().transaction is None
+
+========================================================================================
+FILE: tests/test_verification.py
+BLOB SHA: 820e3c516b1863f95885c843905ddecd80f820d9
+========================================================================================
+import plistlib
+import sqlite3
+import sys
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from packaging.version import Version
+
+from iphone_backup.models import VerificationLevel
+from iphone_backup.verification import (
+    EncryptedBackupVerifier,
+    VerificationConfig,
+    VerificationError,
+)
+
+
+def make_backup(path: Path, *, encrypted: bool = True) -> Path:
+    path.mkdir()
+    (path / "Status.plist").write_bytes(plistlib.dumps({"State": "Complete"}))
+    (path / "Info.plist").write_bytes(plistlib.dumps({
+        "Unique Identifier": "device-1",
+        "Target Identifier": "device-1",
+    }))
+    (path / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": encrypted}))
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE Files (fileID TEXT)")
+    (path / "Manifest.db").write_bytes(connection.serialize())
+    connection.close()
+    return path
+
+
+def install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3):
+    package = types.ModuleType("pyiosbackup")
+    package.__path__ = []
+    backup_module = types.ModuleType("pyiosbackup.backup")
+    keybag_module = types.ModuleType("pyiosbackup.keybag")
+    manifest_plist_module = types.ModuleType("pyiosbackup.manifest_plist")
+    manifest_dbs_package = types.ModuleType("pyiosbackup.manifest_dbs")
+    manifest_dbs_package.__path__ = []
+    sqlite_module = types.ModuleType("pyiosbackup.manifest_dbs.sqlite3")
+    mbdb_module = types.ModuleType("pyiosbackup.manifest_dbs.mbdb")
+    connections = []
+
+    class FakeManifestPlist:
+        def __init__(self, data):
+            self.data = data
+            self.is_encrypted = data["IsEncrypted"]
+            self.product_version = Version("17.0")
+            self.manifest_key = b"manifest-key"
+
+        @classmethod
+        def from_path(cls, path):
+            return cls(plistlib.loads(Path(path).read_bytes()))
+
+    class FakeKeybag:
+        @staticmethod
+        def from_manifest(manifest, password):
+            assert password == "test-secret"
+            return FakeKeybag()
+
+        def decrypt(self, data, key):
+            assert key == b"manifest-key"
+            return data
+
+    class FakeManifestDbSqlite3:
+        pass
+
+    class FakeManifestDbMbdb:
+        @classmethod
+        def from_path(cls, path, manifest, keybag):
+            raise AssertionError("modern test backup should use SQLite")
+
+    class FakeBackup:
+        def __init__(self, path, manifest_db, manifest, status, info, keybag):
+            self.path = path
+            self._manifest_db = manifest_db
+            self.target_identifier = info["Target Identifier"]
+
+        def iter_files(self):
+            return iter([object() for _ in range(file_count)])
+
+    backup_module.Backup = FakeBackup
+    keybag_module.Keybag = FakeKeybag
+    manifest_plist_module.ManifestPlist = FakeManifestPlist
+    sqlite_module.ManifestDbSqlite3 = FakeManifestDbSqlite3
+    mbdb_module.ManifestDbMbdb = FakeManifestDbMbdb
+    package.backup = backup_module
+    package.keybag = keybag_module
+    package.manifest_plist = manifest_plist_module
+    package.manifest_dbs = manifest_dbs_package
+    manifest_dbs_package.sqlite3 = sqlite_module
+    manifest_dbs_package.mbdb = mbdb_module
+
+    for name, module in (
+        ("pyiosbackup", package),
+        ("pyiosbackup.backup", backup_module),
+        ("pyiosbackup.keybag", keybag_module),
+        ("pyiosbackup.manifest_plist", manifest_plist_module),
+        ("pyiosbackup.manifest_dbs", manifest_dbs_package),
+        ("pyiosbackup.manifest_dbs.sqlite3", sqlite_module),
+        ("pyiosbackup.manifest_dbs.mbdb", mbdb_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+    real_connect = sqlite3.connect
+
+    def capture_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr("iphone_backup.verification.sqlite3.connect", capture_connect)
+    return connections
+
+
+def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    connections = install_pyiosbackup(monkeypatch)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(stdout="test-secret\n")
+
+    monkeypatch.setattr("iphone_backup.verification.subprocess.run", fake_run)
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1",
+        secret_tool="/usr/bin/secret-tool",
+    ))
+
+    evidence = verifier.verify(backup_path)
+    assert evidence.level is VerificationLevel.ENCRYPTED_MANIFEST
+    assert evidence.manifest_ok is True
+    assert evidence.file_count == 3
+    assert "payload contents not fully audited" in evidence.details
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+    command, kwargs = calls[0]
+    assert command == [
+        "/usr/bin/secret-tool", "lookup", "service", "iphone-backup", "device", "device-1"
+    ]
+    assert kwargs["capture_output"] is True
+    assert "test-secret" not in command
+
+
+def test_verifier_closes_in_memory_manifest_when_iteration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    connections = install_pyiosbackup(monkeypatch)
+
+    class BrokenBackup:
+        def __init__(self, path, manifest_db, manifest, status, info, keybag):
+            self.target_identifier = info["Target Identifier"]
+        def iter_files(self):
+            raise RuntimeError("iteration failed")
+
+    monkeypatch.setattr(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+
+    with pytest.raises(VerificationError, match="could not be iterated"):
+        verifier.verify(backup_path)
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+
+
+def test_verifier_rejects_unencrypted_backup_before_keyring_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup", encrypted=False)
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("keyring should not be queried"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="does not declare encryption"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_empty_keyring_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
+    with pytest.raises(VerificationError, match="empty backup password"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_missing_metadata(tmp_path: Path) -> None:
+    backup_path = tmp_path / "backup"
+    backup_path.mkdir()
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="missing required files"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_wrong_device_identity(tmp_path: Path) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="differs from verifier configuration"):
+        verifier.verify(backup_path, device_udid="device-2")
+
+
+def test_verifier_rejects_symlinked_manifest_metadata(tmp_path: Path) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    target = tmp_path / "outside.plist"
+    target.write_bytes(plistlib.dumps({"IsEncrypted": True}))
+    (backup_path / "Manifest.plist").unlink()
+    (backup_path / "Manifest.plist").symlink_to(target)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="not a regular file"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_backup_from_different_iphone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    (backup_path / "Info.plist").write_bytes(plistlib.dumps({
+        "Unique Identifier": "other-device",
+        "Target Identifier": "other-device",
+    }))
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("wrong-device backup must fail before keyring lookup"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1",
+        secret_tool="/usr/bin/secret-tool",
+    ))
+    with pytest.raises(VerificationError, match="does not identify the expected iPhone"):
+        verifier.verify(backup_path)
+
+
+def test_manifest_sqlite_temp_store_is_memory_only() -> None:
+    connection = EncryptedBackupVerifier._new_manifest_connection()
+    try:
+        assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
+    finally:
+        connection.close()
+
+========================================================================================
+FILE: tests/test_working_copy.py
+BLOB SHA: a31e45a3b825c2c75d3131505aa7231af2b668f5
+========================================================================================
+from datetime import datetime, timezone
+import errno
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.generation import GenerationMarker, MARKER_NAME, write_marker
+from iphone_backup.models import Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.working_copy import (
+    WorkingCopyBuilder,
+    WorkingCopyError,
+    WorkingCopyLowSpaceError,
+)
+
+
+def create_source(root: Path) -> Path:
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    (source / "Manifest.plist").write_bytes(b"manifest")
+    nested = source / "nested"
+    nested.mkdir()
+    (nested / "payload").write_bytes(b"payload-data")
+    write_marker(
+        source,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid="device-1",
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+        ),
+    )
+    return source
+
+
+def test_working_copy_is_independent_and_omits_old_generation_marker(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx-1" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    result = builder.build(source, destination)
+
+    assert result.method == "ordinary-independent-copy"
+    assert result.regular_files == 2
+    assert result.bytes_copied == len(b"manifest") + len(b"payload-data")
+    assert not (destination / MARKER_NAME).exists()
+    assert (destination / "Manifest.plist").read_bytes() == b"manifest"
+    assert (destination / "nested" / "payload").read_bytes() == b"payload-data"
+
+    (destination / "nested" / "payload").write_bytes(b"changed")
+    assert (source / "nested" / "payload").read_bytes() == b"payload-data"
+
+
+def test_working_copy_rejects_symlink_source(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("secret")
+    (source / "link").symlink_to(outside)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="unsafe entry"):
+        builder.build(source, destination)
+    assert not destination.exists()
+
+
+def test_working_copy_rejects_hardlinked_source_file(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = root / "Backup-A" / "device-1"
+    source.mkdir(parents=True)
+    file_path = source / "payload"
+    file_path.write_text("data")
+    (source / "second-link").hardlink_to(file_path)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="hard-linked"):
+        builder.build(source, destination)
+    assert not destination.exists()
+
+
+def test_working_copy_preflight_preserves_50_gib_reserve(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(
+        root, root, min_free_bytes=100,
+        free_space_probe=lambda path: 100 + 1,
+    )
+
+    with pytest.raises(WorkingCopyLowSpaceError, match="insufficient reserve"):
+        builder.build(source, destination)
+    assert source.is_dir()
+    assert not destination.exists()
+
+
+def test_working_copy_cleans_partial_destination_when_space_drops(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    checks = iter([1000, 1000, 1000, 0, 0, 0])
+    builder = WorkingCopyBuilder(
+        root, root, min_free_bytes=100,
+        free_space_probe=lambda path: next(checks, 0),
+    )
+
+    with pytest.raises(WorkingCopyLowSpaceError):
+        builder.build(source, destination)
+    assert source.is_dir()
+    assert not destination.exists()
+
+
+def test_working_copy_rejects_source_directory_mutation_during_copy(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+
+    class MutatingBuilder(WorkingCopyBuilder):
+        def _copy_directory(self, source_fd, destination_fd, root_device, root_mount_id):
+            result = super()._copy_directory(source_fd, destination_fd, root_device, root_mount_id)
+            (source / "late-added-zero-byte-file").write_bytes(b"")
+            return result
+
+    builder = MutatingBuilder(root, root, min_free_bytes=1)
+    with pytest.raises(WorkingCopyError, match="source directory changed"):
+        builder.build(source, destination)
+    assert (source / "late-added-zero-byte-file").exists()
+    assert not destination.exists()
+
+
+def test_working_copy_closes_source_fd_when_destination_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    real_open = os.open
+    opened_source_fds = []
+    failed_destination_open = False
+
+    def failing_open(path, flags, *args, **kwargs):
+        nonlocal failed_destination_open
+        if (
+            path == destination.name
+            and kwargs.get("dir_fd") is not None
+            and not failed_destination_open
+        ):
+            failed_destination_open = True
+            raise OSError(errno.EACCES, "simulated destination open failure")
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == source:
+            opened_source_fds.append(fd)
+        return fd
+
+    monkeypatch.setattr("iphone_backup.working_copy.os.open", failing_open)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+    with pytest.raises(OSError, match="simulated destination open failure"):
+        builder.build(source, destination)
+
+    assert len(opened_source_fds) == 2  # source inventory and copy descriptors
+    for fd in opened_source_fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert not destination.exists()
+
+
+def test_working_copy_space_check_accounts_for_pending_write_block(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    builder = WorkingCopyBuilder(
+        root, root, min_free_bytes=100, free_space_probe=lambda path: 105
+    )
+
+    with pytest.raises(WorkingCopyLowSpaceError, match="required"):
+        builder._check_space(required_bytes=8)
+
+
+def test_working_copy_rejects_same_device_nested_bind_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    nested = source / "nested-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/nested-mount") else 1
+
+    monkeypatch.setattr(working_copy_module, "mount_id_for_fd", mount_id)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(WorkingCopyError, match="nested mountpoint"):
+        builder.estimate_bytes(source)
+
+
+def test_working_copy_rejects_nested_mount_destination_parent_before_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+    from iphone_backup.storage import StorageOperationError
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    destination_parent = root / ".staging" / "tx"
+    destination_parent.mkdir(parents=True)
+    destination = destination_parent / "device-1"
+    real_open_beneath = working_copy_module._open_directory_beneath
+
+    def reject_destination_mount(backup_root: Path, directory: Path) -> int:
+        if Path(directory) == destination_parent:
+            raise StorageOperationError("directory component crosses a mount boundary")
+        return real_open_beneath(backup_root, directory)
+
+    monkeypatch.setattr(working_copy_module, "_open_directory_beneath", reject_destination_mount)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    with pytest.raises(StorageOperationError, match="mount boundary"):
+        builder.build(source, destination)
+
+    assert not destination.exists()
+    assert (source / "Manifest.plist").read_bytes() == b"manifest"
+
+
+def test_working_copy_keeps_readonly_source_directories_writable_for_writer(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    source = create_source(root)
+    nested = source / "nested"
+    nested.chmod(0o555)
+    source.chmod(0o555)
+    destination = root / ".staging" / "tx" / "device-1"
+    destination.parent.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, root, min_free_bytes=1)
+
+    builder.build(source, destination)
+
+    assert destination.stat().st_mode & 0o300 == 0o300
+    assert (destination / "nested").stat().st_mode & 0o300 == 0o300
+    (destination / "nested" / "writer-can-update").write_text("ok")
+    assert (destination / "nested" / "writer-can-update").read_text() == "ok"
+
+
+def test_measure_source_closes_source_fd_when_backup_root_open_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.working_copy as working_copy_module
+
+    root = tmp_path / "ssd"
+    source = root / "Backup-A" / "device"
+    source.mkdir(parents=True)
+    builder = WorkingCopyBuilder(root, tmp_path, min_free_bytes=1)
+    real_open = working_copy_module.os.open
+    opened = []
+
+    def fail_backup_root_open(path, flags, *args, **kwargs):
+        if Path(path) == root:
+            raise OSError("simulated backup-root open failure")
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(working_copy_module.os, "open", fail_backup_root_open)
+    with pytest.raises(WorkingCopyError, match="estimate incremental source"):
+        builder.estimate_bytes(source)
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
