@@ -651,7 +651,7 @@ class InPlaceBackupUpdater:
 
         tool_config = BackupToolConfig(
             executable=self.config.pymobiledevice3,
-            device_udid=device.udid,
+            device_udid=target_path.name,
             mobdev2_host=device.host,
             timeout_seconds=self.config.backup_timeout_seconds,
             space_check_interval_seconds=self.config.space_check_interval_seconds,
