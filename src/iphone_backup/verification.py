@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from bpylist2 import archiver
 from pyiosbackup.backup import Backup
@@ -352,12 +352,40 @@ class EncryptedBackupVerifier:
         finally:
             os.close(current_fd)
 
+    def verify_with_inventory(
+        self,
+        backup_directory: Path,
+        device_udid: str | None = None,
+        *,
+        allow_in_progress: bool = False,
+        inventory_callback: Callable[[object], object],
+    ):
+        """Verify and collect supplemental settings hashes using one manifest decryption."""
+        result: dict[str, object] = {}
+
+        def capture(backup) -> None:
+            try:
+                result["inventory"] = inventory_callback(backup)
+            except Exception as exc:
+                # The settings audit is supplemental; its failure cannot turn a
+                # valid encrypted backup into a failed backup verification.
+                result["error"] = exc
+
+        evidence = self.verify(
+            backup_directory,
+            device_udid,
+            allow_in_progress=allow_in_progress,
+            _inventory_callback=capture,
+        )
+        return evidence, result.get("inventory"), result.get("error")
+
     def verify(
         self,
         backup_directory: Path,
         device_udid: str | None = None,
         *,
         allow_in_progress: bool = False,
+        _inventory_callback: Callable[[object], None] | None = None,
     ) -> VerificationEvidence:
         """Decrypt the manifest, validate Status.plist, and audit every payload's path and size."""
         root = Path(backup_directory)
@@ -389,6 +417,8 @@ class EncryptedBackupVerifier:
                             f"expected {expected_disk_size} bytes, found {actual_size}"
                         )
                     file_count += 1
+                if _inventory_callback is not None:
+                    _inventory_callback(backup)
         except VerificationError:
             raise
         except Exception as exc:
