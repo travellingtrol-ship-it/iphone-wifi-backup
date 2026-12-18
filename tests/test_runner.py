@@ -550,7 +550,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
             full_backup=True,
             parent_uuid=None,
             verification=VerificationEvidence(
-                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                level=VerificationLevel.PAYLOAD_AUDIT,
                 verified_at=now - timedelta(days=20),
                 file_count=2,
                 manifest_ok=True,
