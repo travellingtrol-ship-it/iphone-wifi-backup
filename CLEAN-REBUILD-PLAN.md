@@ -38,7 +38,7 @@ A full refresh writes directly into an empty target slot after headroom prefligh
 
 The production incremental path must never recursively copy, clone or hash the entire backup generation. It must not invoke the retired `WorkingCopyBuilder`. Ordinary incremental writes consist of the data and metadata that MobileBackup2 actually changes, plus bounded journal and marker records. Payload audit may stat files and check sizes; the durability barrier may fsync files/directories and syncfs, but neither may read/hash the full payload.
 
-The acceptance test must instrument copy/clone operations, count test-writer bytes, capture the protected slot's inode/size/content inventory before and after, and prove that the target directory is updated in place. The old design's recurring full-generation copy—approximately 22 TB/year for a 300 GiB generation at the five-day cadence—is removed. Actual full-refresh writes and actual changed backup data remain necessary.
+The acceptance test must instrument copy/clone operations, count test-writer bytes, capture the protected slot's inode/size/content inventory before and after, and prove that the target directory is updated in place. The old design's recurring full-generation copy—approximately 21.4 TiB/year (about 23.5 TB decimal) for a 300 GiB generation at the five-day cadence—is removed. The intended eight staggered A/B quarterly full refreshes account for about 2.4 TiB/year at that generation size, before actual incremental changes or exceptional recovery rebuilds. Actual full-refresh writes and actual changed backup data remain necessary.
 
 ## Implementation boundaries
 
