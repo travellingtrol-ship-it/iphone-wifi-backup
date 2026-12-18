@@ -10,7 +10,7 @@ from pathlib import Path
 from random import SystemRandom
 from typing import Callable
 
-from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
+from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow
 
 
 MAX_RETRY_STATE_BYTES = 16 * 1024
@@ -98,7 +98,7 @@ class RetryStateStore:
 
     def load(self) -> RetryState:
         try:
-            parent_fd = open_directory_nofollow(self.path.parent)
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
         except (OSError, DurabilityError) as exc:
             raise RetryStateError("cannot safely open retry-state directory") from exc
         try:
