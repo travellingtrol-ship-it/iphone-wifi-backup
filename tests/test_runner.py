@@ -866,7 +866,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         config.device_udid.upper(), config.discovery_timeout_seconds
     )
 
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime.now(timezone.utc) + timedelta(days=6))
 
     assert result.startswith("backup-complete:A:full")
     assert FakeBackupTool.calls[0][0] == legacy_name
