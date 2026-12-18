@@ -2,7 +2,7 @@ name: Python tests
 
 on:
   push:
-    branches: [main, implementation/clean-rebuild-v1]
+    branches: [main, implementation/clean-rebuild-v1, implementation/claude-review-remediation]
   pull_request:
   workflow_dispatch:
 
