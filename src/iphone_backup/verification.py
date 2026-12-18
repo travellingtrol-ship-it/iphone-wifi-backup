@@ -1,6 +1,7 @@
 """Offline encrypted-backup verification using the GNOME Secret Service keyring."""
 from __future__ import annotations
 
+import os
 import plistlib
 import shutil
 import sqlite3
