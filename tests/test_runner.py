@@ -219,6 +219,9 @@ def test_runner_marks_interrupted_in_place_target_unavailable_on_tool_failure(
     assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
     assert (config.backup_root / "Backup-A" / ".iphone-backup-in-progress.json").is_file()
     assert state.scheduler.last_success_at is None
+    assert runner.retry_state.load().attempts == 1
+    assert runner.run_once(now + timedelta(minutes=1)) == "retry-backoff"
+    assert len(FakeBackupTool.calls) == 1
 
 
 def test_runner_continues_backup_when_alert_channels_are_unconfigured(
