@@ -304,7 +304,7 @@ def test_verifier_rejects_missing_manifest_payload(tmp_path: Path, monkeypatch: 
 def test_verifier_rejects_manifest_payload_size_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backup_path = make_backup(tmp_path / "backup")
     install_pyiosbackup(monkeypatch)
-    (backup_path / "01" / f"{1:040x}").write_bytes(b"too-small")
+    (backup_path / "00" / f"{1:040x}").write_bytes(b"too-small")
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
