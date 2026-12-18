@@ -52,12 +52,10 @@ class StorageGuard:
             device_info = self.device_path.stat()
             if not stat.S_ISBLK(device_info.st_mode):
                 raise StorageIdentityError("configured UUID does not resolve to a block device")
-            mounted = self.mountpoint.stat()
         except StorageIdentityError:
             raise
         except OSError as exc:
             raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
-        mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
         expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
         mountpoint = str(self.mountpoint.resolve())
         filesystem_type = None
