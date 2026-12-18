@@ -144,6 +144,8 @@ class EncryptedBackupVerifier:
         if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
             raise VerificationError("backup Info.plist does not identify the expected iPhone")
         status = self._load_plist(backup_directory / "Status.plist")
+        if status.get("SnapshotState") != "finished":
+            raise VerificationError("backup snapshot is not marked finished")
 
         password = self._password()
         manifest_db = None
