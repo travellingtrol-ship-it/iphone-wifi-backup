@@ -11,7 +11,7 @@ from typing import Any
 
 from .models import Slot
 from .backup_tool import BackupToolConfig, PymobiledeviceBackupTool, BackupToolError, ShutdownIncompleteError
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
 
