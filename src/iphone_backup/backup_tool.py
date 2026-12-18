@@ -341,14 +341,15 @@ class PymobiledeviceBackupTool:
 
             if use_pipe:
                 output_pipe = process.stdout
-                reader_thread = threading.Thread(
+                new_reader_thread = threading.Thread(
                     target=self._drain_output,
                     args=(output_pipe, log_fd),
                     name="pymobiledevice3-output-reader",
                     daemon=True,
                 )
                 try:
-                    reader_thread.start()
+                    new_reader_thread.start()
+                    reader_thread = new_reader_thread
                     log_fd = None  # The reader thread owns and closes it.
                 except Exception as exc:
                     try:
