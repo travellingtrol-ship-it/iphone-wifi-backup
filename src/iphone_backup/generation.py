@@ -290,10 +290,10 @@ def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_u
         if (
             existing.generation_uuid != expected_generation_uuid
             or existing.transaction_id != expected_transaction_id
-            or marker.generation_uuid != existing.generation_uuid
-            or marker.transaction_id != existing.transaction_id
+            or marker.slot is not existing.slot
+            or marker.device_udid.casefold() != existing.device_udid.casefold()
         ):
-            raise GenerationError("generation identity changed before marker update")
+            raise GenerationError("generation identity or device changed before marker replacement")
         payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
         temp_fd = os.open(
             temporary,
