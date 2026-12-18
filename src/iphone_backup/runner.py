@@ -145,6 +145,30 @@ class BackupRunner:
         except importlib.metadata.PackageNotFoundError as exc:
             raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
 
+    def _write_completion_marker(self, backup_dir: Path, device_udid: str, now: datetime) -> None:
+        """Write the receipt proving this backup was produced by a writer that exited cleanly."""
+        import json
+        marker_path = backup_dir / ".backup-complete.json"
+        payload = {
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": device_udid,
+            "finished_at": now.astimezone(timezone.utc).isoformat(),
+        }
+        tmp_path = backup_dir / ".backup-complete.json.tmp"
+        try:
+            with tmp_path.open("w", encoding="utf-8") as stream:
+                json.dump(payload, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, marker_path)
+        except OSError as exc:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise BackupToolError(f"could not write completion receipt: {exc}") from exc
+
     def _path_exists(self, path: Path) -> bool:
         try:
             path.lstat()
@@ -619,6 +643,7 @@ class BackupRunner:
                     raise BackupToolError(
                         "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
                     )
+                self._write_completion_marker(candidate_path, device_udid, datetime.now(timezone.utc))
             except ShutdownIncompleteError:
                 writer_stopped = False
                 raise
