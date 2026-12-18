@@ -14,7 +14,7 @@ class SchedulerPolicy:
     backup_interval: timedelta = timedelta(days=5)
     full_interval_months: int = 3
     full_stagger: timedelta = timedelta(days=5)
-    full_backup_alert_after: timedelta = timedelta(days=10)
+    full_backup_alert_after: timedelta = timedelta(days=101)
 
     def __post_init__(self) -> None:
         if self.backup_interval.total_seconds() <= 0:
@@ -98,14 +98,20 @@ def full_backup_overdue(
     state: SchedulerState,
     now: datetime,
     policy: SchedulerPolicy = SchedulerPolicy(),
+    baselines: dict[str, datetime] | None = None,
 ) -> bool:
+    """Return true only when an individual slot's quarterly full is materially late."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("current time must be timezone-aware")
-    full_times = [value for value in (state.last_full_a_at, state.last_full_b_at) if value is not None]
-    if not full_times:
-        return True
-    latest_full = max(full_times)
-    return now.astimezone(timezone.utc) - latest_full > policy.full_backup_alert_after
+    baselines = baselines or {}
+    for slot, last_full in (
+        ("A", state.last_full_a_at),
+        ("B", state.last_full_b_at),
+    ):
+        reference = last_full or baselines.get(slot)
+        if reference is not None and now.astimezone(timezone.utc) - reference.astimezone(timezone.utc) > policy.full_backup_alert_after:
+            return True
+    return False
 
 
 def daily_alert_allowed(last_alert_at: datetime | None, now: datetime, timezone_name: str) -> bool:
