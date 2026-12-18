@@ -400,9 +400,32 @@ class BackupRunner:
                 type(exc).__name__,
             )
             return True
-        except (GenerationError, SettingsAuditError, StateStoreError):
+        except (GenerationError, SettingsAuditError) as exc:
+            try:
+                slot_name = Path(pending.active_path).parent.name
+                slot = slot_name.removeprefix("Backup-")
+                self.settings_audit.capture_failure(
+                    generation_uuid=pending.generation_uuid,
+                    slot=slot if slot in {"A", "B"} else "unknown",
+                    captured_at=pending.captured_at,
+                    error_type=type(exc).__name__,
+                )
+                self.state_store.update(clear)
+            except (SettingsAuditError, StateStoreError):
+                self.logger.exception(
+                    "could not durably record incomplete settings audit for generation %s",
+                    pending.generation_uuid,
+                )
+                return False
+            self.logger.error(
+                "settings audit for committed generation %s is incomplete (%s); backup scheduling continues",
+                pending.generation_uuid,
+                type(exc).__name__,
+            )
+            return True
+        except StateStoreError:
             self.logger.exception(
-                "settings audit remains pending for committed generation %s",
+                "settings audit state could not be updated for committed generation %s",
                 pending.generation_uuid,
             )
             return False
