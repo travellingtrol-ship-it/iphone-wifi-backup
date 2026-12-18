@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import fcntl
 import hashlib
 import logging
@@ -192,6 +193,8 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     target_inode_before = target.stat().st_ino
     anchor_inode_before = anchor.stat().st_ino
     real_read_bytes = Path.read_bytes
+    real_path_open = Path.open
+    real_builtin_open = builtins.open
 
     # Count bytes written by the writer and the runner, attributed to the
     # actual file descriptor target. Metadata/journal writes are measured too.
@@ -233,7 +236,23 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
             raise AssertionError("incremental path read the entire existing payload")
         return real_read_bytes(path)
 
+    def no_large_payload_open(self, mode="r", *args, **kwargs):
+        if self.name == "large-existing-payload.bin" and ("r" in mode or "+" in mode):
+            raise AssertionError("incremental path opened the entire existing payload for reading")
+        return real_path_open(self, mode, *args, **kwargs)
+
+    def no_large_builtin_open(file, mode="r", *args, **kwargs):
+        try:
+            candidate = Path(file)
+        except TypeError:
+            candidate = None
+        if candidate is not None and candidate.name == "large-existing-payload.bin" and ("r" in mode or "+" in mode):
+            raise AssertionError("incremental path opened the entire existing payload for reading")
+        return real_builtin_open(file, mode, *args, **kwargs)
+
     monkeypatch.setattr(Path, "read_bytes", no_large_payload_read)
+    monkeypatch.setattr(Path, "open", no_large_payload_open)
+    monkeypatch.setattr(builtins, "open", no_large_builtin_open)
 
     result = updater.run(
         slot="A",
@@ -244,6 +263,8 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
 
     # Restore the normal reader for the after-run content inventory.
     monkeypatch.setattr(Path, "read_bytes", real_read_bytes)
+    monkeypatch.setattr(Path, "open", real_path_open)
+    monkeypatch.setattr(builtins, "open", real_builtin_open)
     assert result == "backup-complete:A:incremental"
     assert target.stat().st_ino == target_inode_before
     assert anchor.stat().st_ino == anchor_inode_before
