@@ -430,7 +430,7 @@ def test_runner_passes_device_reported_udid_spelling_to_backup_tool(
         discover=lambda: DiscoveredDevice("DEVICE-1", "192.0.2.21", "27.2.1")
     )
 
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime.now(timezone.utc) + timedelta(days=6))
 
     assert result.startswith("backup-complete:A:full")
     assert FakeBackupTool.calls[0][0] == "DEVICE-1"
