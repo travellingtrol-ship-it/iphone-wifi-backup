@@ -263,11 +263,12 @@ def test_full_refresh_baseline_does_not_reset_after_incremental_success(tmp_path
     first = alerts._full_refresh_baselines(initial, now)
     assert first == {"A": original_full_baseline, "B": original_full_baseline}
 
+    current = store.load()
     incremental_state = replace(
-        initial,
-        scheduler=replace(initial.scheduler, last_success_at=now - timedelta(days=1)),
+        current,
+        scheduler=replace(current.scheduler, last_success_at=now - timedelta(days=1)),
     )
-    store.save(incremental_state, expected_revision=initial.revision)
+    store.save(incremental_state, expected_revision=current.revision)
     persisted = alerts._full_refresh_baselines(incremental_state, now + timedelta(days=1))
 
     assert persisted == first
