@@ -3386,3 +3386,2161 @@ def assess_full_backup_age(
         alert_due=due,
         reason="more than ten days since the last successful full backup" if overdue else "full backup age is within policy",
     )
+
+
+================================================================================
+FILE: src/iphone_backup/notifications.py
+================================================================================
+"""Email and iPhone push delivery with independent channel outcomes."""
+from __future__ import annotations
+
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from email.message import EmailMessage
+from typing import Callable
+
+
+class NotificationError(RuntimeError):
+    """A notification channel failed to deliver."""
+
+
+@dataclass(frozen=True)
+class Notification:
+    title: str
+    body: str
+    priority: int = 3
+
+    def __post_init__(self) -> None:
+        if not self.title.strip() or not self.body.strip():
+            raise ValueError("notification title and body are required")
+        if self.priority < 1 or self.priority > 5:
+            raise ValueError("notification priority must be between 1 and 5")
+
+
+@dataclass(frozen=True)
+class ChannelResult:
+    channel: str
+    delivered: bool
+    error: str | None = None
+
+
+class EmailNotifier:
+    """Deliver through a local sendmail-compatible command such as msmtp."""
+
+    def __init__(self, executable: str, sender: str, recipient: str, timeout_seconds: int = 30):
+        self.executable = executable
+        self.sender = sender
+        self.recipient = recipient
+        self.timeout_seconds = timeout_seconds
+
+    def send(self, notification: Notification) -> None:
+        message = EmailMessage()
+        message["From"] = self.sender
+        message["To"] = self.recipient
+        message["Subject"] = notification.title
+        message.set_content(notification.body)
+        try:
+            subprocess.run(
+                [self.executable, "-t", "-oi"],
+                input=message.as_string(),
+                text=True,
+                check=True,
+                capture_output=True,
+                timeout=self.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise NotificationError("email delivery timed out") from exc
+        except subprocess.CalledProcessError as exc:
+            raise NotificationError(f"email delivery failed with exit status {exc.returncode}") from exc
+        except OSError as exc:
+            raise NotificationError(f"cannot start email delivery command: {exc}") from exc
+
+
+class SecretToolTokenProvider:
+    """Fetch a notification token from GNOME Secret Service on demand."""
+
+    def __init__(self, service: str, key: str, secret_tool: str = "secret-tool"):
+        self.service = service
+        self.key = key
+        self.secret_tool = secret_tool
+
+    def __call__(self) -> str:
+        try:
+            result = subprocess.run(
+                [self.secret_tool, "lookup", "service", self.service, "key", self.key],
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise NotificationError("notification token lookup failed") from exc
+        token = result.stdout.rstrip("\r\n")
+        if not token or "\r" in token or "\n" in token:
+            raise NotificationError("notification token is empty or contains invalid line breaks")
+        return token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward an authenticated notification request to a redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class NtfyNotifier:
+    """Deliver an iPhone push notification through an authenticated ntfy topic."""
+
+    def __init__(
+        self,
+        server_url: str,
+        topic: str,
+        token_provider: Callable[[], str],
+        timeout_seconds: int = 15,
+    ):
+        parsed = urllib.parse.urlparse(server_url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("ntfy server URL must use HTTPS")
+        if not topic or "/" in topic:
+            raise ValueError("ntfy topic must be a single path component")
+        self.url = server_url.rstrip("/") + "/" + urllib.parse.quote(topic, safe="")
+        self.token_provider = token_provider
+        self.timeout_seconds = timeout_seconds
+
+    def send(self, notification: Notification) -> None:
+        token = self.token_provider()
+        request = urllib.request.Request(
+            self.url,
+            data=notification.body.encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Title": notification.title,
+                "Priority": str(notification.priority),
+                "Content-Type": "text/plain; charset=utf-8",
+            },
+            method="POST",
+        )
+        try:
+            opener = urllib.request.build_opener(_NoRedirect())
+            with opener.open(request, timeout=self.timeout_seconds) as response:
+                if response.status < 200 or response.status >= 300:
+                    raise NotificationError(f"ntfy returned HTTP {response.status}")
+        except urllib.error.HTTPError as exc:
+            raise NotificationError(f"ntfy returned HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise NotificationError("ntfy delivery failed") from exc
+
+
+class NotificationDispatcher:
+    """Attempt each configured channel once and report outcomes independently."""
+
+    def __init__(self, *, email: EmailNotifier | None, iphone: NtfyNotifier | None):
+        self.email = email
+        self.iphone = iphone
+
+    def send(self, notification: Notification, *, channels: set[str] | None = None) -> list[ChannelResult]:
+        results: list[ChannelResult] = []
+        for name, channel in (("email", self.email), ("iphone", self.iphone)):
+            if channels is not None and name not in channels:
+                continue
+            if channel is None:
+                results.append(ChannelResult(name, False, "channel is not configured"))
+                continue
+            try:
+                channel.send(notification)
+                results.append(ChannelResult(name, True))
+            except Exception as exc:
+                results.append(ChannelResult(name, False, str(exc)))
+        return results
+
+
+================================================================================
+FILE: src/iphone_backup/restore.py
+================================================================================
+"""Explicit, keyring-backed encrypted backup restore over paired Wi-Fi."""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+from typing import Callable
+
+from .config import BackupConfig
+from .durability import ensure_directory_path_nofollow
+from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
+from .generation import GenerationError, read_marker
+from .locking import ExclusiveRunLock, LockBusyError, LockError
+from .models import Slot
+from .storage import StorageGuard, StorageOperationError, path_under_root, resolve_device_backup_path
+from .verification import EncryptedBackupVerifier, VerificationError
+
+
+class RestoreError(RuntimeError):
+    """A restore could not be safely started or completed."""
+
+
+def _tree_inventory(root: Path) -> tuple[tuple[object, ...], ...]:
+    """Inventory a tree without following links; detect source mutation during copying."""
+    records: list[tuple[object, ...]] = []
+    root = Path(root)
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+        raise RestoreError("restore snapshot source is not a real directory")
+    root_device = root_info.st_dev
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        directory = Path(current)
+        for name in sorted(dirs + files):
+            item = directory / name
+            info = item.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_dev != root_device:
+                raise RestoreError("restore source contains a symlink or crosses a filesystem boundary")
+            if stat.S_ISDIR(info.st_mode):
+                kind = "directory"
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                kind = "file"
+            else:
+                raise RestoreError("restore source contains a special file or hard link")
+            records.append((
+                item.relative_to(root).as_posix(), kind, info.st_dev, info.st_ino,
+                info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ))
+    return tuple(records)
+
+
+def _make_readonly_snapshot(source: Path, destination: Path) -> None:
+    """Copy a verified restore source into a private tree and make it read-only."""
+    before = _tree_inventory(source)
+    shutil.copytree(source, destination, symlinks=True, copy_function=shutil.copy2)
+    after = _tree_inventory(source)
+    if before != after:
+        raise RestoreError("restore source changed while its private snapshot was being created")
+    _tree_inventory(destination)
+    for current, dirs, files in os.walk(destination, topdown=False, followlinks=False):
+        directory = Path(current)
+        for name in files:
+            (directory / name).chmod(0o400)
+        for name in dirs:
+            (directory / name).chmod(0o500)
+        directory.chmod(0o500)
+
+
+def _make_tree_removable(root: Path) -> None:
+    """Restore owner write permissions so TemporaryDirectory can clean the snapshot."""
+    if not root.exists() or root.is_symlink():
+        return
+    for current, dirs, files in os.walk(root, topdown=False, followlinks=False):
+        directory = Path(current)
+        for name in files:
+            item = directory / name
+            if not item.is_symlink():
+                item.chmod(0o600)
+        for name in dirs:
+            item = directory / name
+            if not item.is_symlink():
+                item.chmod(0o700)
+        directory.chmod(0o700)
+
+
+class BackupRestorer:
+    def __init__(
+        self,
+        config: BackupConfig,
+        verifier: EncryptedBackupVerifier,
+        *,
+        storage_guard=None,
+        discovery_factory=None,
+    ):
+        self.config = config
+        self.verifier = verifier
+        self.storage_guard = storage_guard or StorageGuard(
+            config.storage_mountpoint,
+            config.filesystem_uuid,
+        )
+        self.discovery_factory = discovery_factory or (
+            lambda udid: BonjourDeviceDiscovery(
+                udid, timeout_seconds=config.discovery_timeout_seconds
+            )
+        )
+        self.lock = ExclusiveRunLock(config.lock_path)
+
+    def restore(
+        self,
+        slot: Slot,
+        *,
+        target_udid: str,
+        confirmed_target_udid: str,
+    ) -> None:
+        if not target_udid or confirmed_target_udid != target_udid:
+            raise RestoreError("restore confirmation must exactly match the target device UDID")
+        try:
+            self.lock.acquire()
+        except LockBusyError as exc:
+            raise RestoreError("another backup or restore operation currently holds the lock") from exc
+        except LockError as exc:
+            raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
+        try:
+            self._restore_locked(slot, target_udid)
+        finally:
+            self.lock.release()
+
+    def _restore_locked(self, slot: Slot, target_udid: str) -> None:
+        try:
+            filesystem_type = self.storage_guard.validate()
+            validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+            if callable(validate_backup_path):
+                validate_backup_path(self.config.backup_root)
+        except Exception as exc:
+            raise RestoreError("external backup SSD identity check failed") from exc
+
+        source_udid = self.config.device_udid
+        slot_root = self.config.backup_root / f"Backup-{slot.value}"
+        try:
+            backup_path = resolve_device_backup_path(
+                self.config.backup_root, slot_root, source_udid
+            )
+            backup_root_info = self.config.backup_root.lstat()
+            if stat.S_ISLNK(backup_root_info.st_mode) or not stat.S_ISDIR(backup_root_info.st_mode):
+                raise RestoreError("backup root is not a real directory")
+            slot_root = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+            backup_path = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+            slot_info = slot_root.lstat()
+            backup_info = backup_path.lstat()
+            if (
+                not stat.S_ISDIR(slot_info.st_mode)
+                or not stat.S_ISDIR(backup_info.st_mode)
+                or slot_info.st_dev != backup_root_info.st_dev
+                or backup_info.st_dev != backup_root_info.st_dev
+                or os.path.ismount(slot_root)
+                or os.path.ismount(backup_path)
+            ):
+                raise RestoreError("selected backup path crosses a filesystem boundary or is not a directory")
+            slot_identity = (slot_info.st_dev, slot_info.st_ino)
+            backup_identity = (backup_info.st_dev, backup_info.st_ino)
+        except RestoreError:
+            raise
+        except (StorageOperationError, OSError) as exc:
+            raise RestoreError("selected backup path is missing or unsafe") from exc
+        try:
+            marker = read_marker(backup_path)
+        except GenerationError as exc:
+            raise RestoreError("selected backup has no valid generation marker") from exc
+        if marker.slot is not slot or marker.device_udid.casefold() != source_udid.casefold():
+            raise RestoreError("selected generation marker does not match the requested backup")
+        if marker.durability is None:
+            raise RestoreError("selected backup has no recorded filesystem durability evidence")
+        if marker.durability.filesystem_type != filesystem_type:
+            raise RestoreError("selected backup durability evidence is for a different filesystem type")
+        state_directory_fd = -1
+        try:
+            state_directory_fd = ensure_directory_path_nofollow(self.config.state_directory)
+            with tempfile.TemporaryDirectory(
+                prefix="iphone-restore-", dir=f"/proc/self/fd/{state_directory_fd}"
+            ) as private_directory:
+                snapshot_parent = Path(private_directory)
+                snapshot_backup = snapshot_parent / source_udid
+                try:
+                    try:
+                        current_slot = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+                        current_backup = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+                        slot_before = current_slot.lstat()
+                        backup_before = current_backup.lstat()
+                        if (slot_before.st_dev, slot_before.st_ino) != slot_identity:
+                            raise RestoreError("selected backup slot identity changed before snapshot creation")
+                        if (backup_before.st_dev, backup_before.st_ino) != backup_identity:
+                            raise RestoreError("selected backup identity changed before snapshot creation")
+                        _make_readonly_snapshot(current_backup, snapshot_backup)
+                        slot_after = current_slot.lstat()
+                        backup_after = current_backup.lstat()
+                        if (slot_after.st_dev, slot_after.st_ino) != slot_identity:
+                            raise RestoreError("selected backup slot identity changed during snapshot creation")
+                        if (backup_after.st_dev, backup_after.st_ino) != backup_identity:
+                            raise RestoreError("selected backup identity changed during snapshot creation")
+                        snapshot_marker = read_marker(snapshot_backup)
+                        if snapshot_marker.generation_uuid != marker.generation_uuid or snapshot_marker.device_udid.casefold() != source_udid.casefold():
+                            raise RestoreError("private restore snapshot has a different generation identity")
+                        evidence = self.verifier.verify(snapshot_backup, source_udid)
+                        if (
+                            evidence.file_count != marker.verification.file_count
+                            or evidence.level != marker.verification.level
+                        ):
+                            raise RestoreError("private restore snapshot verification differs from its generation marker")
+                    except RestoreError:
+                        raise
+                    except (OSError, GenerationError, VerificationError, shutil.Error) as exc:
+                        raise RestoreError("could not create and verify a private restore snapshot") from exc
+    
+                    discovery = self.discovery_factory(target_udid)
+                    try:
+                        device = discovery.discover()
+                    except DeviceDiscoveryError as exc:
+                        raise RestoreError("target iPhone could not be discovered over paired Wi-Fi") from exc
+                    if device is None or device.udid.casefold() != target_udid.casefold():
+                        raise RestoreError("target iPhone is not currently discoverable over paired Wi-Fi")
+    
+                    try:
+                        password = self.verifier.backup_password()
+                    except VerificationError as exc:
+                        raise RestoreError("backup encryption password is unavailable from Secret Service") from exc
+    
+                    try:
+                        asyncio.run(self._restore_async(
+                            host=device.host,
+                            target_udid=target_udid,
+                            source_udid=source_udid,
+                            slot_root=snapshot_parent,
+                            password=password,
+                        ))
+                    except Exception as exc:
+                        raise RestoreError(f"encrypted restore failed ({type(exc).__name__})") from exc
+    
+                finally:
+                    _make_tree_removable(snapshot_backup)
+        except RestoreError:
+            raise
+        except OSError as exc:
+            raise RestoreError("private restore snapshot could not be created on the internal disk") from exc
+        finally:
+            if state_directory_fd >= 0:
+                os.close(state_directory_fd)
+
+    async def _restore_async(
+        self,
+        *,
+        host: str,
+        target_udid: str,
+        source_udid: str,
+        slot_root: Path,
+        password: str,
+    ) -> None:
+        try:
+            from pymobiledevice3.lockdown import create_using_mobdev2
+            from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
+        except ImportError as exc:
+            raise RestoreError("pymobiledevice3 restore API is unavailable") from exc
+
+        async with await create_using_mobdev2(host) as lockdown:
+            if lockdown.udid.casefold() != target_udid.casefold():
+                raise RestoreError("Wi-Fi lockdown connection reached an unexpected target device")
+            async with Mobilebackup2Service(lockdown) as service:
+                await service.restore(
+                    backup_directory=slot_root,
+                    source=source_udid,
+                    password=password,
+                    copy=True,
+                    settings=True,
+                    reboot=True,
+                    remove=False,
+                    skip_apps=False,
+                )
+
+
+================================================================================
+FILE: src/iphone_backup/runner.py
+================================================================================
+"""Single-run orchestration for discovery, staging, verification and A/B commit."""
+from __future__ import annotations
+
+import importlib.metadata
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from .adoption import AdoptionError, LegacyGenerationAdopter
+from .alerts import AlertService
+from .backup_tool import (
+    BackupToolConfig,
+    BackupToolError,
+    LowSpaceError,
+    PymobiledeviceBackupTool,
+    ShutdownIncompleteError,
+)
+from .config import BackupConfig
+from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
+from .generation import GenerationError, GenerationMarker, read_marker, write_marker
+from .locking import ExclusiveRunLock, LockBusyError, LockError
+from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
+from .monitor import assess_storage
+from .notifications import (
+    EmailNotifier,
+    NotificationDispatcher,
+    NtfyNotifier,
+    SecretToolTokenProvider,
+)
+from .scheduler import plan_next_backup, set_pending_slot
+from .settings_audit import SettingsAudit, SettingsAuditError
+from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
+from .state_store import StateStore, StateStoreError
+from .storage import (
+    StorageGuard, StorageIdentityError, StorageOperationError, available_bytes,
+    durable_rename, ensure_directory, resolve_device_backup_path,
+)
+from .transaction import NeedsOperatorError, TransactionError, TransactionManager, current_boot_id
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+from .working_copy import WorkingCopyBuilder, WorkingCopyError
+
+
+class BackupRunner:
+    def __init__(self, config: BackupConfig, *, logger: logging.Logger | None = None):
+        self.config = config
+        self.logger = logger or logging.getLogger("iphone_backup")
+        self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+        self.state_store = StateStore(config.state_directory / "state.json")
+        self.lock = ExclusiveRunLock(config.lock_path)
+        self.verifier = EncryptedBackupVerifier(VerificationConfig(
+            device_udid=config.device_udid,
+            keyring_service=config.keyring_service,
+            secret_tool=config.secret_tool,
+        ))
+        self.settings_inventory = PyiosbackupSettingsInventory(self.verifier)
+        self.settings_audit = SettingsAudit(config.state_directory / "settings-audit")
+        self.discovery = BonjourDeviceDiscovery(
+            config.device_udid,
+            timeout_seconds=config.discovery_timeout_seconds,
+        )
+        self.adopter = LegacyGenerationAdopter(
+            config.backup_root,
+            self.storage_guard,
+            self.verifier.verify,
+        )
+        self.working_copy = WorkingCopyBuilder(
+            config.backup_root,
+            config.storage_mountpoint,
+            min_free_bytes=config.min_free_bytes,
+            free_space_probe=self._validated_free_space,
+        )
+        email = None
+        if config.notifications.email_sender and config.notifications.email_recipient:
+            email = EmailNotifier(
+                config.notifications.sendmail or "/usr/bin/msmtp",
+                config.notifications.email_sender,
+                config.notifications.email_recipient,
+            )
+        iphone = None
+        if config.notifications.ntfy_server and config.notifications.ntfy_topic:
+            token_provider = SecretToolTokenProvider(
+                config.notifications.ntfy_token_service,
+                config.notifications.ntfy_token_key,
+                config.secret_tool,
+            )
+            iphone = NtfyNotifier(
+                config.notifications.ntfy_server,
+                config.notifications.ntfy_topic,
+                token_provider,
+            )
+        self.dispatcher = NotificationDispatcher(email=email, iphone=iphone)
+        self.notifications_configured = email is not None and iphone is not None
+        self.alerts = AlertService(
+            self.state_store,
+            self.dispatcher,
+            timezone_name=config.timezone_name,
+            min_free_bytes=config.min_free_bytes,
+            alert_free_bytes=config.alert_free_bytes,
+        )
+        self.transaction_manager = TransactionManager(
+            config.backup_root,
+            self.state_store,
+            self.storage_guard,
+            verification_runner=self.verifier.verify,
+        )
+
+    def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
+        """Revalidate SSD identity and send a throttled warning if transfer space is low."""
+        self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.config.backup_root)
+        free = available_bytes(path)
+        if free < self.config.alert_free_bytes:
+            try:
+                self.alerts.storage_alert(free, now or datetime.now(timezone.utc))
+            except Exception:
+                # A notification failure must not mask the reserve check that
+                # will stop the writer before it consumes the protected space.
+                self.logger.exception("could not send low-space warning during backup transfer")
+        return free
+
+    def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
+        info_path = candidate_path / "Info.plist"
+        try:
+            info = info_path.lstat()
+        except FileNotFoundError:
+            return None
+        import stat
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupToolError("backup Info.plist must be a single-link regular file")
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def _tool_version(self) -> str:
+        try:
+            return importlib.metadata.version("pymobiledevice3")
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
+
+    def _path_exists(self, path: Path) -> bool:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def _refuse_missing_journal_with_existing_data(self) -> bool:
+        """Detect lost host state before an empty journal can start a new transaction."""
+        if self.state_store.has_persisted_state():
+            return False
+        root = self.config.backup_root
+        try:
+            info = root.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect backup root before journal initialization: {exc}") from exc
+        import stat
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise StorageOperationError("backup root must be a real directory")
+        try:
+            with os.scandir(root) as entries:
+                return next(entries, None) is not None
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect backup root contents before journal initialization: {exc}") from exc
+
+    def _update_pending_slot(self, slot: Slot) -> None:
+        self.state_store.update(
+            lambda state: PersistentState(
+                revision=state.revision,
+                scheduler=set_pending_slot(state.scheduler, slot),
+                transaction=state.transaction,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            )
+        )
+
+    @staticmethod
+    def _marker_entry_present(marker_path: Path) -> bool:
+        try:
+            marker_path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # An unreadable marker path is ambiguous; preserving staging is safer.
+            return True
+
+    def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
+        current = self.state_store.load().transaction
+        if current is None or current.phase is not TransactionPhase.PREPARING:
+            return
+        if not self._writer_exit_confirmed(current):
+            self.logger.critical("preserving PREPARING staging because writer exit is not proven")
+            return
+        if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
+            if self._marker_entry_present(marker):
+                # Marker publication may have succeeded even if registration or
+                # its final state write failed. Preserve the candidate so restart
+                # can revalidate and complete registration idempotently.
+                self.logger.critical(
+                    "preserving marked PREPARING candidate for restartable registration recovery"
+                )
+                return
+            self.transaction_manager.abort_preparing(writer_stopped=True)
+
+    def _writer_exit_confirmed(self, transaction: TransactionRecord) -> bool:
+        if transaction.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            return True
+        if transaction.writer_state is WriterState.STARTING or transaction.writer_pgid is None:
+            return False
+        observed_boot_id = current_boot_id()
+        if (
+            transaction.writer_boot_id is not None
+            and observed_boot_id is not None
+            and observed_boot_id != transaction.writer_boot_id
+        ):
+            # A process group ID is not meaningful across host reboots; the
+            # old writer cannot survive a confirmed boot transition.
+            self.transaction_manager.mark_writer_stopped(transaction.transaction_id)
+            return True
+        try:
+            os.killpg(transaction.writer_pgid, 0)
+            return False
+        except ProcessLookupError:
+            self.transaction_manager.mark_writer_stopped(transaction.transaction_id)
+            return True
+        except OSError:
+            # Permission errors and other ambiguous outcomes mean the group may
+            # still exist; preserving staging is the only safe decision.
+            return False
+
+    def _recover_interrupted_preparing(self) -> str | None:
+        transaction = self.state_store.load().transaction
+        if transaction is None or transaction.phase is not TransactionPhase.PREPARING:
+            return None
+        if not self._writer_exit_confirmed(transaction):
+            self.logger.warning(
+                "backup writer process group is active or its exit cannot be proven; preserving PREPARING transaction"
+            )
+            return "writer-still-running"
+        current = self.state_store.load().transaction
+        if current is None:
+            return None
+        candidate = Path(current.candidate_path)
+        marker = candidate / ".iphone-backup-generation.json"
+        if self._marker_entry_present(marker):
+            if current.writer_state is not WriterState.STOPPED:
+                self.logger.critical("candidate marker exists without persisted writer-stop confirmation")
+                return "writer-state-unknown"
+            return None
+        result = self.transaction_manager.abort_preparing(writer_stopped=True)
+        self.logger.warning("removed incomplete PREPARING candidate after persisted writer-stop confirmation")
+        return result
+
+
+    def _committed_transaction_needs_recovery(self) -> bool:
+        """Distinguish a post-commit retirement failure from a failed backup attempt."""
+        try:
+            transaction = self.state_store.load().transaction
+        except Exception:
+            return False
+        return transaction is not None and transaction.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }
+
+    def _complete_pending_settings_audit(self) -> bool:
+        """Complete a settings audit or durably record why its supplemental scan was incomplete."""
+        pending = self.state_store.load().pending_settings_audit
+        if pending is None:
+            return True
+
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.pending_settings_audit
+            if current is None:
+                return state
+            if current.generation_uuid != pending.generation_uuid:
+                raise SettingsAuditError("pending settings audit identity changed during completion")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=state.scheduler,
+                transaction=state.transaction,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=None,
+            )
+
+        try:
+            existing = self.settings_audit.record_for_generation(pending.generation_uuid)
+            if existing is not None:
+                if existing.get("status", "complete") == "incomplete":
+                    self.state_store.update(clear)
+                    self.logger.error(
+                        "settings audit for committed generation %s was previously recorded as incomplete (%s); backup scheduling may continue",
+                        pending.generation_uuid,
+                        existing.get("error_type", "unknown"),
+                    )
+                    return True
+                existing_entries = existing.get("current_entries")
+                if not isinstance(existing_entries, dict):
+                    raise SettingsAuditError("existing settings audit record has no inventory")
+                captured_at = datetime.fromisoformat(
+                    str(existing.get("captured_at", "")).replace("Z", "+00:00")
+                )
+                self.settings_audit.capture(
+                    existing_entries,
+                    generation_uuid=pending.generation_uuid,
+                    captured_at=captured_at,
+                )
+                self.state_store.update(clear)
+                return True
+
+            active_path = Path(pending.active_path)
+            marker = read_marker(active_path)
+            if marker.generation_uuid != pending.generation_uuid:
+                raise SettingsAuditError("pending audit generation no longer matches the active backup")
+            if marker.device_udid.casefold() != pending.device_udid.casefold():
+                raise SettingsAuditError("pending audit device identity does not match the active backup")
+            inventory = self.settings_inventory.inventory(active_path, pending.device_udid)
+        except SettingsInventoryError as exc:
+            try:
+                self.settings_audit.capture_failure(
+                    generation_uuid=pending.generation_uuid,
+                    slot=marker.slot.value,
+                    captured_at=pending.captured_at,
+                    error_type=type(exc).__name__,
+                )
+                self.state_store.update(clear)
+            except (SettingsAuditError, StateStoreError):
+                self.logger.exception(
+                    "could not record incomplete settings audit for generation %s",
+                    pending.generation_uuid,
+                )
+                return False
+            self.logger.error(
+                "settings audit for committed generation %s is incomplete (%s); the encrypted backup remains committed and later backups may proceed",
+                pending.generation_uuid,
+                type(exc).__name__,
+            )
+            return True
+        except (GenerationError, SettingsAuditError, StateStoreError):
+            self.logger.exception(
+                "settings audit remains pending for committed generation %s",
+                pending.generation_uuid,
+            )
+            return False
+
+        try:
+            changes = self.settings_audit.capture(
+                inventory,
+                generation_uuid=pending.generation_uuid,
+                captured_at=pending.captured_at,
+            )
+            self.state_store.update(clear)
+            self.logger.info(
+                "settings audit completed for generation %s: %s identifiable artifacts, %s changes",
+                pending.generation_uuid, len(inventory), len(changes),
+            )
+            return True
+        except (SettingsAuditError, StateStoreError):
+            self.logger.exception(
+                "settings audit remains pending for committed generation %s",
+                pending.generation_uuid,
+            )
+            return False
+
+    def initialize_state(
+        self, *, confirm_device_udid: str, confirm_backup_root: str,
+        confirm_writer_stopped: bool, archive_legacy_state: bool = False,
+    ) -> str:
+        """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
+        self.lock.acquire()
+        try:
+            self.storage_guard.validate()
+            if not confirm_writer_stopped:
+                raise TransactionError(
+                    "initialization requires explicit confirmation that all legacy backup writers have stopped"
+                )
+            if confirm_device_udid.casefold() != self.config.device_udid.casefold():
+                raise TransactionError("device UDID confirmation does not match configuration")
+            if confirm_backup_root != str(self.config.backup_root):
+                raise TransactionError("backup-root confirmation does not match the canonical configured path")
+            has_legacy_state = self.state_store.has_persisted_state()
+            if has_legacy_state and not archive_legacy_state:
+                raise TransactionError(
+                    "state journal already exists; use --archive-legacy-state only for the stopped legacy schema-1 runner"
+                )
+
+            ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            allowed_names = {"Backup-A", "Backup-B"}
+            with os.scandir(self.config.backup_root) as iterator:
+                names = {entry.name for entry in iterator}
+            unexpected = names - allowed_names
+            if unexpected:
+                raise TransactionError(
+                    "backup root contains transaction or unknown entries; manual reconciliation is required"
+                )
+
+            for slot in (Slot.A, Slot.B):
+                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                try:
+                    slot_info = slot_root.lstat()
+                except FileNotFoundError:
+                    continue
+                import stat
+                if stat.S_ISLNK(slot_info.st_mode) or not stat.S_ISDIR(slot_info.st_mode):
+                    raise TransactionError(f"{slot_root.name} must be a real directory")
+                device_path = resolve_device_backup_path(
+                    self.config.backup_root, slot_root, self.config.device_udid
+                )
+                if not device_path.exists():
+                    continue
+                self.adopter.adopt(
+                    device_path,
+                    slot=slot,
+                    device_udid=self.config.device_udid,
+                )
+
+            legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
+            if legacy_state is None:
+                scheduler = SchedulerState(pending_slot=Slot.A)
+            else:
+                def legacy_time(value: str | None) -> datetime | None:
+                    return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
+
+                last_slot = Slot(legacy_state["last_slot"])
+                scheduler = SchedulerState(
+                    last_success_at=legacy_time(legacy_state["last_success"]),
+                    last_full_a_at=legacy_time(legacy_state["last_full_A"]),
+                    last_full_b_at=legacy_time(legacy_state["last_full_B"]),
+                    last_slot=last_slot,
+                    pending_slot=Slot.B if last_slot is Slot.A else Slot.A,
+                )
+            initial = PersistentState(scheduler=scheduler)
+            self.state_store.save(initial, expected_revision=None)
+            self.logger.info(
+                "initialized journal after verifying existing generations; next scheduled backup is a full A"
+            )
+            return "initialized:legacy-state-imported" if legacy_state is not None else "initialized:full-A-pending"
+        finally:
+            self.lock.release()
+
+    def resolve_transaction(self, transaction_id: str, action: str) -> str:
+        """Run an explicitly confirmed operator resolution under the normal lock."""
+        self.lock.acquire()
+        try:
+            self.storage_guard.validate()
+            current = self.state_store.load().transaction
+            if current is None or current.transaction_id != transaction_id:
+                raise TransactionError("transaction ID does not match persisted state")
+            if action == "confirm-writer-stopped":
+                self.transaction_manager.confirm_writer_stopped(transaction_id)
+                return "writer-stopped-confirmed"
+            if not self._writer_exit_confirmed(current):
+                raise TransactionError("backup writer process group is still active or its exit is unknown")
+            return self.transaction_manager.resolve_operator_state(transaction_id, action)
+        finally:
+            self.lock.release()
+
+    def run_once(self, now: datetime | None = None) -> str:
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("run time must be timezone-aware")
+        try:
+            self.lock.acquire()
+        except LockBusyError:
+            return "busy"
+        except LockError as exc:
+            self.logger.error("cannot acquire runner lock: %s", exc)
+            return "error"
+
+        transaction_started = False
+        writer_stopped = True
+        try:
+            # Check journal/data consistency before alert bookkeeping: alert
+            # delivery must never create a fresh journal over existing backups.
+            if self._refuse_missing_journal_with_existing_data():
+                self.logger.critical(
+                    "host transaction journal is missing while backup data exists; refusing automatic initialization"
+                )
+                return "needs-operator:state-missing"
+            # Full-backup age is independent of SSD availability. Deliver this
+            # warning before storage validation so a missing/disconnected disk
+            # cannot suppress the overdue-refresh alert.
+            if self.state_store.has_persisted_state():
+                try:
+                    self.alerts.full_backup_age_alert(now)
+                except Exception:
+                    self.logger.exception("could not evaluate or deliver the overdue full-backup alert")
+            self.storage_guard.validate()
+            ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            interrupted = self._recover_interrupted_preparing()
+            if interrupted == "writer-still-running":
+                return "writer-still-running"
+            recovery = self.transaction_manager.recover()
+            if recovery != "idle":
+                self.logger.info("recovery completed: %s", recovery)
+                if recovery == "committed" and not self._complete_pending_settings_audit():
+                    return "recovered:settings-audit-pending"
+                return f"recovered:{recovery}"
+
+            if not self._complete_pending_settings_audit():
+                return "settings-audit-pending"
+
+            if not self.notifications_configured:
+                self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
+                return "notifications-not-configured"
+
+            state = self.state_store.load()
+            free = available_bytes(self.config.storage_mountpoint)
+            storage = assess_storage(free, state, now, self.config.timezone_name, min_free_bytes=self.config.min_free_bytes, alert_free_bytes=self.config.alert_free_bytes)
+            alert_results = self.alerts.daily_alert(free, now)
+            for channel_result in alert_results:
+                if not channel_result.delivered:
+                    self.logger.error("alert delivery failed for channel %s", channel_result.channel)
+            if not storage.proceed:
+                self.logger.warning("backup postponed: %s", storage.reason)
+                return "postponed-low-space"
+
+            plan = plan_next_backup(state.scheduler, now)
+            if not plan.due:
+                return "not-due"
+            self._update_pending_slot(plan.slot)
+
+            device = self.discovery.discover()
+            if device is None:
+                self.logger.info("paired iPhone is not currently discoverable; slot remains pending")
+                return "device-unavailable"
+            if device.udid.casefold() != self.config.device_udid.casefold():
+                raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
+            device_udid = self.config.device_udid
+
+            slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
+            ensure_directory(self.config.backup_root, slot_root)
+            active_path = resolve_device_backup_path(
+                self.config.backup_root, slot_root, device.udid
+            )
+            device_directory_name = active_path.name
+            previous_uuid = None
+            if self._path_exists(active_path):
+                previous_marker = self.adopter.adopt(
+                    active_path,
+                    slot=plan.slot,
+                    device_udid=device_udid,
+                )
+                previous_uuid = previous_marker.generation_uuid
+
+            full = plan.full or previous_uuid is None
+            transaction_id = str(uuid4())
+            candidate_uuid = str(uuid4())
+            candidate_parent = self.config.backup_root / ".staging" / transaction_id
+            candidate_path = candidate_parent / device_directory_name
+            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
+            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
+            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
+
+            tx = TransactionRecord(
+                transaction_id=transaction_id,
+                slot=plan.slot,
+                phase=TransactionPhase.PREPARING,
+                candidate_path=str(candidate_path),
+                active_path=str(active_path),
+                rollback_path=str(rollback_path),
+                rejected_path=str(rejected_path),
+                quarantine_path=str(quarantine_path),
+                candidate_uuid=candidate_uuid,
+                device_udid=device_udid,
+                full_backup=full,
+                previous_uuid=previous_uuid,
+            )
+            self.transaction_manager.begin_preparing(tx)
+            transaction_started = True
+            ensure_directory(self.config.backup_root, candidate_parent)
+
+            if not full:
+                self.working_copy.build(active_path, candidate_path)
+
+            tool_config = BackupToolConfig(
+                executable=self.config.pymobiledevice3,
+                device_udid=device_directory_name,
+                mobdev2_host=device.host,
+                timeout_seconds=self.config.backup_timeout_seconds,
+                space_check_interval_seconds=self.config.space_check_interval_seconds,
+                graceful_stop_seconds=self.config.graceful_stop_seconds,
+                terminate_seconds=self.config.terminate_seconds,
+                kill_reap_seconds=self.config.kill_reap_seconds,
+                min_free_bytes=self.config.min_free_bytes,
+            )
+            backup_tool = PymobiledeviceBackupTool(
+                tool_config,
+                free_space_probe=lambda path: self._validated_free_space(path, now),
+                on_started=lambda pgid: self.transaction_manager.mark_writer_running(
+                    transaction_id, pgid
+                ),
+                on_stopped=lambda: self.transaction_manager.mark_writer_stopped(transaction_id),
+            )
+            info_signature_before = self._info_plist_signature(candidate_path)
+            self.transaction_manager.mark_writer_starting(transaction_id)
+            writer_stopped = False
+            try:
+                backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
+                writer_stopped = True
+                self.storage_guard.validate()
+                info_signature_after = self._info_plist_signature(candidate_path)
+                if info_signature_after is None or info_signature_after == info_signature_before:
+                    raise BackupToolError(
+                        "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
+                    )
+            except ShutdownIncompleteError:
+                writer_stopped = False
+                raise
+            except BackupToolError:
+                writer_stopped = True
+                raise
+
+            if candidate_path.is_symlink() or not candidate_path.is_dir():
+                raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+
+            evidence = self.verifier.verify(candidate_path, device_udid)
+            marker = GenerationMarker(
+                generation_uuid=candidate_uuid,
+                transaction_id=transaction_id,
+                slot=plan.slot,
+                device_udid=device_udid,
+                backup_format="mobilebackup2",
+                tool_version=self._tool_version(),
+                created_at=now.astimezone(timezone.utc),
+                full_backup=full,
+                parent_uuid=previous_uuid if not full else None,
+                verification=evidence,
+            )
+            write_marker(candidate_path, marker)
+            self.transaction_manager.register_candidate(tx)
+            result = self.transaction_manager.promote()
+            if result == "rolled_back":
+                self.logger.error(
+                    "backup attempt failed; the previous generation was restored: slot=%s device=%s",
+                    plan.slot.value,
+                    device_udid,
+                )
+                return "backup-failed:rolled-back"
+            self.logger.info(
+                "backup committed: slot=%s mode=%s device=%s host=%s",
+                plan.slot.value,
+                "full" if full else "incremental",
+                device_udid,
+                device.host,
+            )
+            if not self._complete_pending_settings_audit():
+                return "backup-complete:settings-audit-pending"
+            return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
+
+        except ShutdownIncompleteError as exc:
+            self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
+            return "needs-operator:writer-shutdown"
+        except NeedsOperatorError as exc:
+            self.logger.critical("transaction requires operator resolution: %s", exc)
+            return "needs-operator"
+        except DeviceDiscoveryError as exc:
+            self.logger.warning("paired iPhone discovery failed: %s", exc)
+            return "device-unavailable"
+        except AdoptionError as exc:
+            self.logger.error("existing generation could not be adopted: %s", exc)
+            return "legacy-adoption-failed"
+        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            if self._committed_transaction_needs_recovery():
+                self.logger.exception("backup committed; transaction retirement/recovery remains pending")
+                return "backup-committed-retirement-pending"
+            if transaction_started and writer_stopped:
+                try:
+                    self._abort_preparing_if_safe(writer_stopped)
+                except Exception as cleanup_error:
+                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
+            self.logger.error("backup attempt failed: %s", exc)
+            return "failed"
+        except Exception:
+            if self._committed_transaction_needs_recovery():
+                self.logger.exception("backup committed; transaction retirement/recovery remains pending")
+                return "backup-committed-retirement-pending"
+            if transaction_started and writer_stopped:
+                try:
+                    self._abort_preparing_if_safe(writer_stopped)
+                except Exception as cleanup_error:
+                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
+            self.logger.exception("unexpected backup runner failure")
+            return "error"
+        finally:
+            self.lock.release()
+
+
+================================================================================
+FILE: src/iphone_backup/scheduler.py
+================================================================================
+"""Five-day A/B cadence and staggered quarterly full-refresh policy."""
+from __future__ import annotations
+
+import calendar
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone, date
+from zoneinfo import ZoneInfo
+
+from .models import PersistentState, SchedulerState, Slot
+
+
+@dataclass(frozen=True)
+class SchedulerPolicy:
+    backup_interval: timedelta = timedelta(days=5)
+    full_interval_months: int = 3
+    full_stagger: timedelta = timedelta(days=5)
+    full_backup_alert_after: timedelta = timedelta(days=10)
+
+    def __post_init__(self) -> None:
+        if self.backup_interval.total_seconds() <= 0:
+            raise ValueError("backup interval must be positive")
+        if self.full_interval_months <= 0:
+            raise ValueError("full interval must be positive")
+        if self.full_stagger.total_seconds() <= 0:
+            raise ValueError("full stagger must be positive")
+        if self.full_backup_alert_after.total_seconds() <= 0:
+            raise ValueError("full-backup alert interval must be positive")
+
+
+@dataclass(frozen=True)
+class BackupPlan:
+    slot: Slot
+    due: bool
+    full: bool
+    due_at: datetime | None
+    reason: str
+
+
+def add_calendar_months(value: datetime, months: int) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware")
+    month_index = value.year * 12 + value.month - 1 + months
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def next_slot(state: SchedulerState) -> Slot:
+    if state.last_full_a_at is None:
+        return Slot.A
+    if state.pending_slot is not None:
+        return state.pending_slot
+    return Slot.B if state.last_slot is Slot.A else Slot.A
+
+
+def full_refresh_due(state: SchedulerState, slot: Slot, now: datetime, policy: SchedulerPolicy) -> bool:
+    if slot is Slot.A:
+        return state.last_full_a_at is None or now >= add_calendar_months(
+            state.last_full_a_at, policy.full_interval_months
+        )
+    if state.last_full_a_at is None:
+        return False
+    b_due_at = state.last_full_a_at + policy.full_stagger
+    return now >= b_due_at and (
+        state.last_full_b_at is None or state.last_full_b_at < b_due_at
+    )
+
+
+def plan_next_backup(
+    state: SchedulerState,
+    now: datetime,
+    policy: SchedulerPolicy = SchedulerPolicy(),
+) -> BackupPlan:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    now = now.astimezone(timezone.utc)
+    slot = next_slot(state)
+    due_at = state.last_success_at + policy.backup_interval if state.last_success_at else None
+    if due_at is not None and now < due_at:
+        return BackupPlan(slot, False, False, due_at, "five-day interval has not elapsed")
+    full = full_refresh_due(state, slot, now, policy)
+    return BackupPlan(
+        slot=slot,
+        due=True,
+        full=full,
+        due_at=due_at,
+        reason="quarterly full refresh due" if full else "regular incremental backup due",
+    )
+
+
+def set_pending_slot(state: SchedulerState, slot: Slot) -> SchedulerState:
+    """Persist the chosen slot before attempting discovery or transfer."""
+    return replace(state, pending_slot=slot)
+
+
+def full_backup_overdue(
+    state: SchedulerState,
+    now: datetime,
+    policy: SchedulerPolicy = SchedulerPolicy(),
+) -> bool:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    full_times = [value for value in (state.last_full_a_at, state.last_full_b_at) if value is not None]
+    if not full_times:
+        return True
+    latest_full = max(full_times)
+    return now.astimezone(timezone.utc) - latest_full > policy.full_backup_alert_after
+
+
+def daily_alert_allowed(last_alert_at: datetime | None, now: datetime, timezone_name: str) -> bool:
+    """One alert per local calendar day, shared by all delivery channels."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    if last_alert_at is None:
+        return True
+    if last_alert_at.tzinfo is None or last_alert_at.utcoffset() is None:
+        raise ValueError("last alert timestamp must be timezone-aware")
+    zone = ZoneInfo(timezone_name)
+    return last_alert_at.astimezone(zone).date() != now.astimezone(zone).date()
+
+
+================================================================================
+FILE: src/iphone_backup/settings_audit.py
+================================================================================
+"""Hash-only audit of identifiable settings artifacts across verified backups.
+
+The inventory adapter is intentionally separate: this module does not claim
+that iOS exposes a universal settings-change history or record preference values.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Mapping
+from uuid import UUID
+
+from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow, open_directory_nofollow
+
+
+class SettingsAuditError(RuntimeError):
+    """Settings audit data is malformed or cannot be persisted safely."""
+
+
+_ALLOWED_PREFIXES = (
+    "HomeDomain/Library/Preferences/",
+    "RootDomain/Library/Preferences/",
+    "HomeDomain/Library/ConfigurationProfiles/",
+    "RootDomain/Library/ConfigurationProfiles/",
+)
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def filter_settings_inventory(entries: Mapping[str, str]) -> dict[str, str]:
+    """Keep only identifiable preference/configuration artifacts and SHA-256 hashes."""
+    filtered: dict[str, str] = {}
+    for raw_path, digest in entries.items():
+        if not isinstance(raw_path, str) or not isinstance(digest, str):
+            raise SettingsAuditError("settings inventory keys and hashes must be text")
+        path = raw_path.replace("\\", "/").lstrip("/")
+        if ".." in Path(path).parts:
+            raise SettingsAuditError("settings inventory path traversal rejected")
+        app_preferences = (
+            (path.startswith("AppDomain-") or path.startswith("AppDomainGroup-"))
+            and "/Library/Preferences/" in path
+        )
+        if not path.startswith(_ALLOWED_PREFIXES) and not app_preferences:
+            continue
+        if not _SHA256.fullmatch(digest):
+            raise SettingsAuditError(f"invalid SHA-256 digest for {path}")
+        filtered[path] = digest
+    return dict(sorted(filtered.items()))
+
+
+def compare_settings(
+    previous: Mapping[str, str],
+    current: Mapping[str, str],
+) -> list[dict[str, str]]:
+    changes: list[dict[str, str]] = []
+    for path in sorted(set(previous) | set(current)):
+        old = previous.get(path)
+        new = current.get(path)
+        if old == new:
+            continue
+        kind = "added" if old is None else "removed" if new is None else "modified"
+        changes.append({
+            "path": path,
+            "change": kind,
+            "previous_sha256": old or "",
+            "current_sha256": new or "",
+        })
+    return changes
+
+
+class SettingsAudit:
+    def __init__(self, state_directory: Path):
+        self.state_directory = Path(state_directory)
+        self.snapshot_path = self.state_directory / "settings-snapshot.json"
+        self.log_path = self.state_directory / "settings-changes.jsonl"
+
+    def _ensure_state_directory(self) -> None:
+        """Create the audit directory with a durable parent entry and no symlink traversal."""
+        parent_fd = -1
+        child_fd = -1
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parent_fd = open_directory_nofollow(self.state_directory.parent)
+            created = False
+            try:
+                os.mkdir(self.state_directory.name, mode=0o700, dir_fd=parent_fd)
+                created = True
+            except FileExistsError:
+                pass
+            child_fd = os.open(self.state_directory.name, flags, dir_fd=parent_fd)
+            child_info = os.fstat(child_fd)
+            if not stat.S_ISDIR(child_info.st_mode) or child_info.st_mode & 0o077:
+                raise SettingsAuditError("settings audit directory must be a private mode-0700 directory")
+            # Always repeat the parent barrier: a prior attempt may have
+            # created or rotated the log but failed before syncing the entry.
+            os.fsync(parent_fd)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot create or durably open settings audit directory: {exc}") from exc
+        finally:
+            if child_fd >= 0:
+                os.close(child_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def _read_snapshot_document(self) -> dict | None:
+        try:
+            parent_fd = open_directory_nofollow(self.snapshot_path.parent)
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot safely open settings state directory: {exc}") from exc
+        try:
+            try:
+                info = os.stat(self.snapshot_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot inspect previous settings snapshot: {exc}") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8 * 1024 * 1024:
+                raise SettingsAuditError("previous settings snapshot is not a safe regular file")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                fd = os.open(self.snapshot_path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError("settings snapshot changed while opening")
+                    raw = stream.read(8 * 1024 * 1024 + 1)
+            except SettingsAuditError:
+                raise
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot read previous settings snapshot: {exc}") from exc
+        finally:
+            os.close(parent_fd)
+        if len(raw) > 8 * 1024 * 1024:
+            raise SettingsAuditError("previous settings snapshot exceeds its size limit")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("entries"), dict):
+                raise SettingsAuditError("previous settings snapshot has an unsupported schema")
+            return data
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SettingsAuditError(f"previous settings snapshot is unreadable: {exc}") from exc
+
+    def _read_previous(self) -> dict[str, str]:
+        data = self._read_snapshot_document()
+        if data is None:
+            return {}
+        return filter_settings_inventory(data["entries"])
+
+    MAX_LOG_SEGMENT_BYTES = 32 * 1024 * 1024
+
+    def _append_log(self, record: dict) -> None:
+        parent_fd = -1
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        payload = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+            raise SettingsAuditError("one settings audit record exceeds the maximum segment size")
+        try:
+            parent_fd = ensure_directory_path_nofollow(self.state_directory)
+            current_size = 0
+            try:
+                current_info = os.stat(self.log_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                current_info = None
+            if current_info is not None:
+                if not stat.S_ISREG(current_info.st_mode) or current_info.st_nlink != 1:
+                    raise SettingsAuditError("settings audit log must be a single-link regular file")
+                current_size = current_info.st_size
+                if current_size > self.MAX_LOG_SEGMENT_BYTES:
+                    raise SettingsAuditError("current settings audit segment exceeds its size limit")
+
+            if current_size + len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+                archive_numbers = []
+                for name in os.listdir(parent_fd):
+                    match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
+                    if match:
+                        archive_numbers.append(int(match.group(1)))
+                archive_name = f"settings-changes-{max(archive_numbers, default=0) + 1:08d}.jsonl"
+                if current_info is not None:
+                    try:
+                        os.stat(archive_name, dir_fd=parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise SettingsAuditError("settings audit archive name already exists")
+                    os.rename(
+                        self.log_path.name,
+                        archive_name,
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                    )
+                    os.fsync(parent_fd)
+                current_info = None
+                current_size = 0
+
+            created = current_info is None
+            fd = os.open(self.log_path.name, flags, 0o600, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise SettingsAuditError("settings audit log must be a single-link regular file")
+                if info.st_size + len(payload) > self.MAX_LOG_SEGMENT_BYTES:
+                    raise SettingsAuditError("settings audit segment admission check failed")
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while appending settings audit record")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            # The log entry or an earlier append may have been visible even
+            # when a previous parent barrier failed. Repeat the barrier always.
+            os.fsync(parent_fd)
+        except SettingsAuditError:
+            raise
+        except (OSError, ValueError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot append settings audit log: {exc}") from exc
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def _read_log_file(self, parent_fd: int, name: str, *, repair_tail: bool) -> list[dict]:
+        try:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot inspect settings audit segment {name}: {exc}") from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size > self.MAX_LOG_SEGMENT_BYTES
+        ):
+            raise SettingsAuditError(f"settings audit segment is not a safe bounded regular file: {name}")
+        # Open read/write so a retry can re-establish file durability before
+        # trusting a record whose earlier append may have failed at fsync().
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise SettingsAuditError(f"settings audit segment changed while opening: {name}")
+                raw = stream.read(self.MAX_LOG_SEGMENT_BYTES + 1)
+                os.fsync(stream.fileno())
+        except SettingsAuditError:
+            raise
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot read settings audit segment {name}: {exc}") from exc
+        if len(raw) > self.MAX_LOG_SEGMENT_BYTES:
+            raise SettingsAuditError(f"settings audit segment exceeds its size limit: {name}")
+        if raw and not raw.endswith(b"\n"):
+            if not repair_tail:
+                raise SettingsAuditError(f"archived settings audit segment has an incomplete record: {name}")
+            last_complete = raw.rfind(b"\n") + 1
+            write_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                write_fd = os.open(name, write_flags, dir_fd=parent_fd)
+                try:
+                    current = os.fstat(write_fd)
+                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                        raise SettingsAuditError(f"settings audit segment changed before tail repair: {name}")
+                    os.ftruncate(write_fd, last_complete)
+                    os.fsync(write_fd)
+                finally:
+                    os.close(write_fd)
+            except SettingsAuditError:
+                raise
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot repair incomplete audit log tail: {exc}") from exc
+            raw = raw[:last_complete]
+        records: list[dict] = []
+        try:
+            for line in raw.splitlines():
+                if not line:
+                    continue
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise ValueError("record is not an object")
+                records.append(record)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise SettingsAuditError(f"settings audit segment contains a malformed complete record: {name}") from exc
+        return records
+
+    def _read_log_records(self) -> list[dict]:
+        try:
+            parent_fd = open_directory_nofollow(self.log_path.parent)
+        except OSError as exc:
+            raise SettingsAuditError(f"cannot safely open settings log directory: {exc}") from exc
+        try:
+            try:
+                names = os.listdir(parent_fd)
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot list settings audit segments: {exc}") from exc
+            archives = []
+            for name in names:
+                match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
+                if match:
+                    archives.append((int(match.group(1)), name))
+            records: list[dict] = []
+            for _, name in sorted(archives):
+                records.extend(self._read_log_file(parent_fd, name, repair_tail=False))
+            records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
+            # Re-establish directory-entry durability as well: an earlier
+            # append may have created or rotated a segment before fsync failed.
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                raise SettingsAuditError(f"cannot sync settings audit directory: {exc}") from exc
+            return records
+        finally:
+            os.close(parent_fd)
+
+    def _record_for_generation(self, generation_uuid: str) -> dict | None:
+        matches = [
+            record for record in self._read_log_records()
+            if record.get("generation_uuid") == generation_uuid
+        ]
+        if len(matches) > 1:
+            raise SettingsAuditError("generation UUID appears more than once in settings audit log")
+        if not matches:
+            return None
+        record = matches[0]
+        if record.get("status") == "incomplete":
+            failure_reason = record.get("failure_reason", record.get("error_type"))
+            if (
+                record.get("schema_version") != 1
+                or not isinstance(failure_reason, str)
+                or not failure_reason.strip()
+                or not isinstance(record.get("captured_at"), str)
+            ):
+                raise SettingsAuditError("incomplete settings audit record has an invalid schema or failure reason")
+        return record
+
+    def _reconcile_snapshot_from_log(self) -> None:
+        records = self._read_log_records()
+        complete_records = [
+            record for record in records if record.get("status", "complete") == "complete"
+        ]
+        if not complete_records:
+            return
+        latest = complete_records[-1]
+        entries = latest.get("current_entries")
+        generation_uuid = latest.get("generation_uuid")
+        captured_at = latest.get("captured_at")
+        changes = latest.get("changes")
+        if (
+            latest.get("schema_version") != 1
+            or not isinstance(entries, dict)
+            or not isinstance(generation_uuid, str)
+            or not isinstance(captured_at, str)
+            or not isinstance(changes, list)
+            or not all(isinstance(item, dict) for item in changes)
+        ):
+            raise SettingsAuditError("latest settings audit record has an invalid schema")
+        try:
+            parsed_capture = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise SettingsAuditError("latest settings audit timestamp is invalid") from exc
+        if parsed_capture.tzinfo is None or parsed_capture.utcoffset() is None:
+            raise SettingsAuditError("latest settings audit timestamp must include a timezone")
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+            entries = filter_settings_inventory(entries)
+        except (ValueError, SettingsAuditError):
+            raise SettingsAuditError("latest settings audit record cannot repair its snapshot")
+        try:
+            snapshot = self._read_snapshot_document()
+        except SettingsAuditError as exc:
+            raise SettingsAuditError(f"cannot inspect settings snapshot during reconciliation: {exc}") from exc
+        if (isinstance(snapshot, dict)
+                and snapshot.get("generation_uuid") == generation_uuid
+                and snapshot.get("entries") == entries):
+            return
+        snapshot_document = {
+            "schema_version": 1,
+            "captured_at": latest.get("captured_at"),
+            "generation_uuid": generation_uuid,
+            "entries": entries,
+        }
+        snapshot_payload = json.dumps(snapshot_document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        # A legacy oversized complete record must not make every later backup
+        # unrecoverable. Keep the last known-good snapshot; the next capture
+        # can compare against it and publish a bounded replacement.
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024:
+            return
+        try:
+            atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot reconcile settings snapshot from audit log: {exc}") from exc
+
+    def record_for_generation(self, generation_uuid: str) -> dict | None:
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+        except ValueError as exc:
+            raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        self._ensure_state_directory()
+        return self._record_for_generation(generation_uuid)
+
+    def capture_failure(
+        self,
+        *,
+        generation_uuid: str,
+        slot: str,
+        captured_at: datetime,
+        error_type: str,
+    ) -> None:
+        """Record an incomplete supplemental audit without blocking later backups."""
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+        except ValueError as exc:
+            raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        if captured_at.tzinfo is None or captured_at.utcoffset() is None:
+            raise SettingsAuditError("captured_at must be timezone-aware")
+        self._ensure_state_directory()
+        existing = self._record_for_generation(generation_uuid)
+        if existing is not None:
+            return
+        self._append_log({
+            "schema_version": 1,
+            "status": "incomplete",
+            "captured_at": captured_at.astimezone(timezone.utc).isoformat(),
+            "generation_uuid": generation_uuid,
+            "slot": slot,
+            "baseline": False,
+            "change_count": 0,
+            "changes": [],
+            "current_entries": {},
+            "error_type": error_type[:80],
+            "failure_reason": error_type[:160],
+        })
+
+    def capture(
+        self,
+        entries: Mapping[str, str],
+        *,
+        generation_uuid: str,
+        captured_at: datetime | None = None,
+    ) -> list[dict[str, str]]:
+        try:
+            generation_uuid = str(UUID(generation_uuid))
+        except ValueError as exc:
+            raise SettingsAuditError("generation_uuid must be a UUID") from exc
+        captured_at = captured_at or datetime.now(timezone.utc)
+        if captured_at.tzinfo is None or captured_at.utcoffset() is None:
+            raise SettingsAuditError("captured_at must be timezone-aware")
+        current = filter_settings_inventory(entries)
+        self._ensure_state_directory()
+        self._reconcile_snapshot_from_log()
+        has_previous = self.snapshot_path.exists()
+        previous = self._read_previous()
+        changes = compare_settings(previous, current) if has_previous else []
+        existing = self._record_for_generation(generation_uuid)
+        if existing is not None:
+            if existing.get("status", "complete") == "incomplete":
+                return []
+            logged_entries = existing.get("current_entries")
+            if not isinstance(logged_entries, dict):
+                raise SettingsAuditError("existing generation audit record has no valid inventory")
+            try:
+                logged_entries = filter_settings_inventory(logged_entries)
+            except SettingsAuditError as exc:
+                raise SettingsAuditError("existing generation audit inventory is invalid") from exc
+            if logged_entries != current:
+                raise SettingsAuditError("generation UUID was already audited with a different inventory")
+            self._reconcile_snapshot_from_log()
+            logged_changes = existing.get("changes")
+            if (existing.get("schema_version") != 1
+                    or not isinstance(existing.get("captured_at"), str)
+                    or not isinstance(logged_changes, list)
+                    or not all(isinstance(item, dict) for item in logged_changes)):
+                raise SettingsAuditError("existing generation audit record has invalid schema or changes")
+            return logged_changes
+
+        record = {
+            "schema_version": 1,
+            "captured_at": captured_at.astimezone(timezone.utc).isoformat(),
+            "generation_uuid": generation_uuid,
+            "baseline": not has_previous,
+            "change_count": len(changes),
+            "changes": changes,
+            "current_entries": current,
+        }
+        snapshot_document = {
+            "schema_version": 1,
+            "captured_at": record["captured_at"],
+            "generation_uuid": generation_uuid,
+            "entries": current,
+        }
+        snapshot_payload = json.dumps(snapshot_document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        record_payload = (
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
+            reason = (
+                "settings snapshot exceeds the 8 MiB limit"
+                if len(snapshot_payload) + 1 > 8 * 1024 * 1024
+                else "settings audit record exceeds the 32 MiB segment limit"
+            )
+            # Supplemental audit is explicitly incomplete, not a blocker for
+            # the already-committed encrypted backup or future scheduled runs.
+            self._append_log({
+                "schema_version": 1,
+                "status": "incomplete",
+                "captured_at": record["captured_at"],
+                "generation_uuid": generation_uuid,
+                "slot": "",
+                "baseline": False,
+                "change_count": 0,
+                "changes": [],
+                "current_entries": {},
+                "error_type": "SettingsAuditSizeLimit",
+                "failure_reason": reason,
+            })
+            return []
+        self._append_log(record)
+        try:
+            atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
+        except (OSError, DurabilityError) as exc:
+            raise SettingsAuditError(f"cannot persist settings snapshot: {exc}") from exc
+        return changes
+
+
+================================================================================
+FILE: src/iphone_backup/settings_inventory.py
+================================================================================
+"""Extract hash-only settings inventory from decrypted iPhone backup entries."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from .settings_audit import SettingsAuditError, filter_settings_inventory
+from .verification import EncryptedBackupVerifier, VerificationError
+
+
+class SettingsInventoryError(RuntimeError):
+    """A settings artifact could not be safely read from the encrypted backup."""
+
+
+class PyiosbackupSettingsInventory:
+    """Hash Home/Root/App preferences and configuration-profile artifacts only."""
+
+    def __init__(self, verifier: EncryptedBackupVerifier):
+        self.verifier = verifier
+
+    def inventory(self, backup_directory: Path, device_udid: str) -> dict[str, str]:
+        entries: dict[str, str] = {}
+        try:
+            with self.verifier.open_backup(backup_directory, device_udid) as backup:
+                for entry in backup.iter_files():
+                    domain = str(entry.domain).strip("/")
+                    relative_path = str(entry.relative_path).replace("\\", "/").lstrip("/")
+                    key = f"{domain}/{relative_path}"
+                    # The shared filter is the authoritative allowlist and path validator.
+                    if not filter_settings_inventory({key: "0" * 64}):
+                        continue
+                    try:
+                        content = entry.read_bytes()
+                    except Exception as exc:
+                        raise SettingsInventoryError(
+                            f"cannot decrypt settings artifact {key} ({type(exc).__name__})"
+                        ) from exc
+                    entries[key] = hashlib.sha256(content).hexdigest()
+        except VerificationError as exc:
+            raise SettingsInventoryError(
+                f"cannot open verified backup for settings audit: {exc}"
+            ) from exc
+        except SettingsAuditError as exc:
+            raise SettingsInventoryError(f"settings inventory is invalid: {exc}") from exc
+        except SettingsInventoryError:
+            raise
+        except Exception as exc:
+            raise SettingsInventoryError(
+                f"cannot enumerate settings artifacts ({type(exc).__name__})"
+            ) from exc
+        return filter_settings_inventory(entries)
+
+
+================================================================================
+FILE: src/iphone_backup/state_store.py
+================================================================================
+"""Crash-conscious, process-serialized persistence for backup state.
+
+All state mutations go through an advisory lock and atomic durable replacement.
+Callers must still treat a failed save as an unknown outcome and reconcile on
+restart; filesystem and device operations are not made transactional by JSON.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import stat
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Iterator
+from uuid import uuid4
+
+from .durability import DurabilityError, atomic_write_json, ensure_directory_path_nofollow, open_directory_nofollow
+from .models import PersistentState
+
+
+MAX_STATE_BYTES = 1024 * 1024
+
+
+class StateStoreError(RuntimeError):
+    """State cannot safely be read or written."""
+
+
+class StateConflictError(StateStoreError):
+    """Another process changed the state since the caller read it."""
+
+
+class StateCorruptError(StateStoreError):
+    """Persisted state is malformed or unsafe to read."""
+
+
+class StateStore:
+    """Versioned JSON state store protected by flock and durable replacement."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
+
+    @contextmanager
+    def _lock(self, exclusive: bool) -> Iterator[None]:
+        parent_fd = -1
+        fd = -1
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
+            fd = os.open(self.lock_path.name, flags, 0o600, dir_fd=parent_fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StateStoreError("state lock must be a single-link regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+        except StateStoreError:
+            raise
+        except (OSError, DurabilityError) as exc:
+            raise StateStoreError(f"state lock operation failed: {exc}") from exc
+        finally:
+            if fd >= 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def _read_unlocked(self) -> PersistentState | None:
+        try:
+            parent_fd = open_directory_nofollow(self.path.parent)
+        except (OSError, DurabilityError) as exc:
+            raise StateStoreError(f"cannot safely open state directory: {exc}") from exc
+        try:
+            try:
+                info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise StateStoreError(f"cannot inspect state file: {exc}") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StateCorruptError("state path must be a single-link regular file")
+            if info.st_size > MAX_STATE_BYTES:
+                raise StateCorruptError("state file exceeds the maximum permitted size")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(self.path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise StateCorruptError("state file changed while opening")
+                    raw = stream.read(MAX_STATE_BYTES + 1)
+            except StateCorruptError:
+                raise
+            except OSError as exc:
+                raise StateStoreError(f"cannot read state file: {exc}") from exc
+        finally:
+            os.close(parent_fd)
+        if len(raw) > MAX_STATE_BYTES:
+            raise StateCorruptError("state file exceeds the maximum permitted size")
+        try:
+            data = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StateCorruptError(f"state file is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise StateCorruptError("state document must be a JSON object")
+        try:
+            return PersistentState.from_dict(data)
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
+            raise StateCorruptError(f"state document violates its schema: {exc}") from exc
+
+    def has_persisted_state(self) -> bool:
+        """Return whether a validly located state file exists, without inventing defaults."""
+        with self._lock(exclusive=False):
+            try:
+                parent_fd = open_directory_nofollow(self.path.parent)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"cannot safely inspect state directory: {exc}") from exc
+            try:
+                try:
+                    info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                except OSError as exc:
+                    raise StateStoreError(f"cannot inspect state file: {exc}") from exc
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StateCorruptError("state path must be a single-link regular file")
+                return True
+            finally:
+                os.close(parent_fd)
+
+    def archive_legacy_state(self) -> dict:
+        """Validate and durably archive the legacy schema-1 scheduler journal.
+
+        The old runner used a separate process lock, so the caller must first
+        obtain explicit confirmation that the legacy service has stopped.
+        This method never overwrites the legacy file: it renames it alongside
+        the new journal and syncs the containing directory.
+        """
+        with self._lock(exclusive=True):
+            try:
+                parent_fd = open_directory_nofollow(self.path.parent)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"cannot safely open legacy state directory: {exc}") from exc
+            try:
+                try:
+                    info = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    raise StateStoreError("legacy state file does not exist") from exc
+                except OSError as exc:
+                    raise StateStoreError(f"cannot inspect legacy state file: {exc}") from exc
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StateCorruptError("legacy state path must be a single-link regular file")
+                if info.st_size > MAX_STATE_BYTES:
+                    raise StateCorruptError("legacy state file exceeds the maximum permitted size")
+                flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(self.path.name, flags, dir_fd=parent_fd)
+                    with os.fdopen(fd, "rb") as stream:
+                        opened = os.fstat(stream.fileno())
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise StateCorruptError("legacy state file changed while opening")
+                        raw = stream.read(MAX_STATE_BYTES + 1)
+                except StateCorruptError:
+                    raise
+                except OSError as exc:
+                    raise StateStoreError(f"cannot read legacy state file: {exc}") from exc
+                if len(raw) > MAX_STATE_BYTES:
+                    raise StateCorruptError("legacy state file exceeds the maximum permitted size")
+                try:
+                    data = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise StateCorruptError(f"legacy state file is not valid JSON: {exc}") from exc
+                expected = {"schema", "last_success", "last_slot", "last_full_A", "last_full_B"}
+                if (
+                    not isinstance(data, dict)
+                    or set(data) != expected
+                    or type(data.get("schema")) is not int
+                    or data["schema"] != 1
+                    or data.get("last_slot") not in {"A", "B"}
+                ):
+                    raise StateCorruptError("state file is not the recognized legacy schema-1 journal")
+
+                def parse_timestamp(value: object, field: str, *, optional: bool = False) -> datetime | None:
+                    if value is None and optional:
+                        return None
+                    if not isinstance(value, str):
+                        raise StateCorruptError(f"legacy state field {field} must be a timestamp string")
+                    try:
+                        parsed = datetime.fromisoformat(value)
+                    except ValueError as exc:
+                        raise StateCorruptError(f"legacy state field {field} is not a valid timestamp") from exc
+                    if parsed.tzinfo is None or parsed.utcoffset() is None:
+                        raise StateCorruptError(f"legacy state field {field} must include a timezone")
+                    return parsed
+
+                last_success = parse_timestamp(data["last_success"], "last_success")
+                last_full_a = parse_timestamp(data["last_full_A"], "last_full_A", optional=True)
+                last_full_b = parse_timestamp(data["last_full_B"], "last_full_B", optional=True)
+                assert last_success is not None
+                if (last_full_a is not None and last_full_a > last_success) or (
+                    last_full_b is not None and last_full_b > last_success
+                ):
+                    raise StateCorruptError("legacy full-backup timestamp is later than last_success")
+
+                archive_name = f"{self.path.name}.legacy.{uuid4().hex}"
+                try:
+                    os.rename(
+                        self.path.name, archive_name,
+                        src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
+                    )
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    raise StateStoreError(f"cannot durably archive legacy state file: {exc}") from exc
+                return data
+            finally:
+                os.close(parent_fd)
+
+    def _check_encoded_size(self, state: PersistentState) -> None:
+        payload = (json.dumps(state.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(payload) > MAX_STATE_BYTES:
+            raise StateStoreError(
+                f"encoded state would exceed the maximum permitted size ({MAX_STATE_BYTES} bytes)"
+            )
+
+    def load(self) -> PersistentState:
+        """Load state, returning an in-memory initial state when no file exists."""
+        with self._lock(exclusive=False):
+            return self._read_unlocked() or PersistentState()
+
+    def save(self, state: PersistentState, *, expected_revision: int | None) -> PersistentState:
+        """Compare-and-swap state revision and durably persist the next revision.
+
+        expected_revision=None is valid only when the state file does not exist.
+        """
+        if not isinstance(state, PersistentState):
+            raise TypeError("state must be a PersistentState")
+        with self._lock(exclusive=True):
+            current = self._read_unlocked()
+            actual = current.revision if current is not None else None
+            if actual != expected_revision:
+                raise StateConflictError(
+                    f"state revision changed: expected {expected_revision!r}, found {actual!r}"
+                )
+            next_revision = 1 if current is None else current.revision + 1
+            updated = PersistentState(
+                revision=next_revision,
+                scheduler=state.scheduler,
+                transaction=state.transaction,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            )
+            self._check_encoded_size(updated)
+            try:
+                atomic_write_json(self.path, updated.to_dict(), mode=0o600)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"durable state write failed: {exc}") from exc
+            return updated
+
+    def update(self, transform: Callable[[PersistentState], PersistentState]) -> PersistentState:
+        """Apply one read/modify/write operation while holding the exclusive lock."""
+        with self._lock(exclusive=True):
+            current = self._read_unlocked() or PersistentState()
+            proposed = transform(current)
+            if not isinstance(proposed, PersistentState):
+                raise TypeError("state transform must return PersistentState")
+            updated = PersistentState(
+                revision=current.revision + 1,
+                scheduler=proposed.scheduler,
+                transaction=proposed.transaction,
+                last_storage_alert_at=proposed.last_storage_alert_at,
+                last_full_backup_alert_at=proposed.last_full_backup_alert_at,
+                pending_settings_audit=proposed.pending_settings_audit,
+            )
+            self._check_encoded_size(updated)
+            try:
+                atomic_write_json(self.path, updated.to_dict(), mode=0o600)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(f"durable state write failed: {exc}") from exc
+            return updated
