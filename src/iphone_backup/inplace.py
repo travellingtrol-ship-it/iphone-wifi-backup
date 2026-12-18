@@ -359,19 +359,14 @@ class InPlaceBackupUpdater:
         record = self.journal.load()
         if record is None:
             for slot in ("A", "B"):
-                marker = self._slot_root(slot) / IN_PROGRESS_MARKER_NAME
-                if self._path_exists(marker):
+                marker_path = self._slot_root(slot) / IN_PROGRESS_MARKER_NAME
+                if self._path_exists(marker_path):
                     return "dirty"
             return None
         if record.phase == "NEEDS_OPERATOR":
             return "needs-operator"
         if self._writer_group_exists(record):
             return "writer-still-running"
-
-        try:
-            self._validate_anchor(record)
-        except InPlaceError as exc:
-            return self._mark_needs_operator(record, str(exc))
 
         target = Path(record.target_path)
         try:
@@ -385,10 +380,15 @@ class InPlaceBackupUpdater:
             and record.phase in {"MARKER_COMMITTED", "STATE_COMMITTED", "VERIFYING", "WRITING"}
         ):
             try:
-                self._finalize(record, marker)
+                self._finalize(record, marker, revalidate=True)
                 return "committed"
             except InPlaceError as exc:
                 return self._mark_needs_operator(record, str(exc))
+
+        try:
+            self._validate_anchor(record)
+        except InPlaceError as exc:
+            return self._mark_needs_operator(record, str(exc))
 
         failed = replace(
             record,
@@ -441,36 +441,41 @@ class InPlaceBackupUpdater:
         except Exception as exc:
             raise InPlaceError("cannot durably commit in-place scheduler state") from exc
 
-    def _finalize(self, record: InPlaceRecord, marker) -> None:
+    def _finalize(self, record: InPlaceRecord, marker, *, revalidate: bool) -> None:
         from .durability import durable_candidate
         from .generation import update_marker
         from .models import DurabilityEvidence
-        from datetime import datetime, timezone
 
-        self._validate_anchor(record)
         target = Path(record.target_path)
-        evidence = self.verifier.verify(target, allow_in_progress=True)
-        if evidence.file_count is None or evidence.file_count <= 0:
-            raise InPlaceError("committed target has no payload audit evidence")
-        filesystem_type = self.storage_guard.validate()
-        self.storage_guard.validate_path_on_mount(target)
-        barrier = durable_candidate(target, filesystem_type=filesystem_type)
-        durability = DurabilityEvidence(
-            method=str(barrier["method"]),
-            filesystem_type=str(barrier["filesystem_type"]),
-            regular_files=int(barrier["regular_files"]),
-            completed_at=datetime.fromtimestamp(
-                int(barrier["completed_unix_ns"]) / 1_000_000_000,
-                timezone.utc,
-            ),
-        )
-        updated_marker = replace(marker, verification=evidence, durability=durability)
-        update_marker(
-            target,
-            updated_marker,
-            expected_generation_uuid=marker.generation_uuid,
-            expected_transaction_id=marker.transaction_id,
-        )
+        if revalidate:
+            self._validate_anchor(record)
+            evidence = self.verifier.verify(target, allow_in_progress=True)
+            if evidence.file_count is None or evidence.file_count <= 0:
+                raise InPlaceError("committed target has no payload audit evidence")
+            filesystem_type = self.storage_guard.validate()
+            self.storage_guard.validate_path_on_mount(target)
+            barrier = durable_candidate(target, filesystem_type=filesystem_type)
+            durability = DurabilityEvidence(
+                method=str(barrier["method"]),
+                filesystem_type=str(barrier["filesystem_type"]),
+                regular_files=int(barrier["regular_files"]),
+                completed_at=datetime.fromtimestamp(
+                    int(barrier["completed_unix_ns"]) / 1_000_000_000,
+                    timezone.utc,
+                ),
+            )
+            updated_marker = replace(marker, verification=evidence, durability=durability)
+            update_marker(
+                target,
+                updated_marker,
+                expected_generation_uuid=marker.generation_uuid,
+                expected_transaction_id=marker.transaction_id,
+            )
+        else:
+            if marker.durability is None or marker.verification.level.value not in {"payload-audit", "physical-restore"}:
+                raise InPlaceError("new generation marker lacks payload-audit or durability evidence")
+            updated_marker = marker
+
         self.journal.save(replace(record, phase="MARKER_COMMITTED", writer_pgid=None, writer_boot_id=None))
         self._commit_scheduler(record, updated_marker)
         self.journal.save(replace(record, phase="STATE_COMMITTED", writer_pgid=None, writer_boot_id=None))
@@ -714,5 +719,5 @@ class InPlaceBackupUpdater:
         else:
             write_marker(target_path, new_marker)
         self.journal.save(replace(record, phase="MARKER_COMMITTED"))
-        self._finalize(record, new_marker)
+        self._finalize(record, new_marker, revalidate=False)
         return f"backup-complete:{slot}:{'full' if full else 'incremental'}:in-place"
