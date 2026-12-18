@@ -182,8 +182,6 @@ class BackupRunner:
                 revision=state.revision,
                 scheduler=set_pending_slot(state.scheduler, slot),
                 transaction=state.transaction,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
         )
@@ -335,8 +333,6 @@ class BackupRunner:
                 revision=state.revision,
                 scheduler=state.scheduler,
                 transaction=state.transaction,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=None,
             )
 
