@@ -35,7 +35,7 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
     assert store.load().last_storage_alert_at == now
 
 
-def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
+def test_backup_age_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.json")
     now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -48,13 +48,13 @@ def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
     dispatcher = FakeDispatcher()
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
 
-    assert len(alerts.full_backup_age_alert(now)) == 2
-    assert alerts.full_backup_age_alert(now) == []
+    assert len(alerts.backup_age_alert(now)) == 2
+    assert alerts.backup_age_alert(now) == []
     assert len(dispatcher.sent) == 1
-    assert store.load().last_full_backup_alert_at == now
+    assert store.load().last_full_backup_alert_at is None
 
 
-def test_storage_and_full_backup_conditions_share_one_daily_notification(
+def test_storage_and_backup_age_conditions_share_one_daily_notification(
     tmp_path: Path,
 ) -> None:
     store = StateStore(tmp_path / "state.json")
@@ -74,11 +74,11 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
     assert len(sent) == 2
     assert len(dispatcher.sent) == 1
     assert "Storage:" in dispatcher.sent[0][0].body
-    assert "Full backup:" in dispatcher.sent[0][0].body
+    assert "Backup age:" in dispatcher.sent[0][0].body
     assert store.load().last_storage_alert_at == now
-    assert store.load().last_full_backup_alert_at == now
+    assert store.load().last_full_backup_alert_at is None
     assert alerts.storage_alert(70 * 1024**3, now) == []
-    assert alerts.full_backup_age_alert(now) == []
+    assert alerts.backup_age_alert(now) == []
 
 
 def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Path) -> None:
@@ -143,3 +143,21 @@ def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="single-link regular file"):
         alerts._channels_due_today(datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc))
+
+
+
+def test_recent_incremental_success_prevents_stale_full_backup_from_triggering_alert(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+            last_full_a_at=datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc),
+            last_full_b_at=datetime(2026, 9, 6, 12, 0, tzinfo=timezone.utc),
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    assert alerts.backup_age_alert(now) == []
+    assert dispatcher.sent == []
