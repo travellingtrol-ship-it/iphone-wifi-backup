@@ -40,7 +40,7 @@ def make_backup(path: Path, *, encrypted: bool = True) -> Path:
         file_id = f"{index:040x}"
         payload = path / file_id[:2] / file_id
         payload.parent.mkdir(exist_ok=True)
-        payload.write_bytes(b"\\x00" * 16)
+        payload.write_bytes(bytes(16))
     return path
 
 
