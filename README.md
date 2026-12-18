@@ -15,10 +15,10 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - Ordinary incremental backups update the older A/B slot in place. The most recently successful slot is verified and remains untouched as the protected recovery generation.
 - Each target slot is durably marked as updating and is unavailable for restore until verification and commit finish. An interrupted or uncertain target is rebuilt with a full backup; the protected slot remains unchanged.
 - The incremental path does not copy, clone, or hash the full generation. It writes the changed backup data and metadata produced by MobileBackup2, plus bounded journal and marker records.
-- A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery.
+- A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery. Repeated writer or verification failures use jittered exponential backoff from 15 minutes up to 6 hours; device absence and low-space preflight postponements do not consume failure attempts.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer. Before a full refresh, require estimated backup size plus a safety margin and the 50 GiB reserve.
 - Warn once daily when more than ten days have elapsed since the last successful backup, whether incremental or full. Any successful verified backup resets this timer. Storage, backup-age and operational warnings have independent daily delivery slots per channel.
-- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
+- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. The audit is supplemental: if an allowlisted artifact cannot be read or an earlier audit remains pending, an explicit incomplete-audit event is recorded and later backups continue. Audit history rotates into bounded, durable segments.
 - No iCloud dependency.
 
 ## Implementation components
@@ -27,7 +27,7 @@ The package is split by responsibility:
 
 - `config.py` — strict TOML configuration and path validation.
 - `device_discovery.py` — paired-UDID Bonjour discovery.
-- `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks.
+- `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks. Storage notifications are deferred until the writer exits, so SMTP/HTTP delays cannot block the 30-second storage monitor.
 - `inplace.py` — durable in-place transaction journal, protected A/B anchor, recovery and update markers.
 - `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
 - `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
