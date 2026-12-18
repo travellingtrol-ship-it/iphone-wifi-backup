@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import fcntl
 import logging
 import os
@@ -156,6 +157,9 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     large_payload_size = 300 * GIB
     _generation(target, Slot.A, now=now, payload_size=large_payload_size)
     _generation(anchor, Slot.B, now=now, payload_size=large_payload_size)
+    protected_sentinel = anchor / "protected-sentinel.bin"
+    protected_sentinel.write_bytes(b"protected-generation-content" * 4096)
+    protected_sentinel_hash = hashlib.sha256(protected_sentinel.read_bytes()).hexdigest()
 
     store = StateStore(state_directory / "state.json")
     store.save(
@@ -284,18 +288,29 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
             candidate = Path(file)
         except TypeError:
             candidate = None
-        if candidate is not None and candidate.name == "large-existing-payload.bin":
+        if candidate is not None:
+            is_protected = candidate == anchor or anchor in candidate.parents
+            is_large_target = candidate.name == "large-existing-payload.bin"
             if flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_CREAT):
-                raise AssertionError("incremental path opened the existing payload for writing")
+                if is_protected:
+                    raise AssertionError("incremental path opened the protected generation for writing")
+                if is_large_target:
+                    raise AssertionError("incremental path opened the existing payload for writing")
         return real_os_open(file, flags, *args, **kwargs)
 
     def no_large_ftruncate(fd: int, length: int):
-        if descriptor_path(fd).endswith("large-existing-payload.bin"):
+        opened_path = descriptor_path(fd)
+        if opened_path.startswith(str(anchor) + os.sep):
+            raise AssertionError("incremental path truncated the protected generation")
+        if opened_path.endswith("large-existing-payload.bin"):
             raise AssertionError("incremental path truncated the existing payload")
         return real_os_ftruncate(fd, length)
 
     def no_large_truncate(path, length: int, *args, **kwargs):
-        if Path(path).name == "large-existing-payload.bin":
+        candidate = Path(path)
+        if candidate == anchor or anchor in candidate.parents:
+            raise AssertionError("incremental path truncated the protected generation")
+        if candidate.name == "large-existing-payload.bin":
             raise AssertionError("incremental path truncated the existing payload")
         return real_os_truncate(path, length, *args, **kwargs)
 
@@ -324,13 +339,19 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
         monkeypatch.setattr(os, "pwrite", no_large_os_pwrite)
     if real_os_writev is not None:
         def no_large_os_writev(fd: int, buffers):
-            if descriptor_path(fd).endswith("large-existing-payload.bin"):
+            path = descriptor_path(fd)
+            if path.startswith(str(anchor) + os.sep):
+                raise AssertionError("incremental path wrote into the protected generation through os.writev")
+            if path.endswith("large-existing-payload.bin"):
                 raise AssertionError("incremental path wrote into the existing payload through os.writev")
             return real_os_writev(fd, buffers)
         monkeypatch.setattr(os, "writev", no_large_os_writev)
     if real_os_pwritev is not None:
         def no_large_os_pwritev(fd: int, buffers, offset: int):
-            if descriptor_path(fd).endswith("large-existing-payload.bin"):
+            path = descriptor_path(fd)
+            if path.startswith(str(anchor) + os.sep):
+                raise AssertionError("incremental path wrote into the protected generation through os.pwritev")
+            if path.endswith("large-existing-payload.bin"):
                 raise AssertionError("incremental path wrote into the existing payload through os.pwritev")
             return real_os_pwritev(fd, buffers, offset)
         monkeypatch.setattr(os, "pwritev", no_large_os_pwritev)
@@ -351,12 +372,14 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     assert target.stat().st_ino == target_inode_before
     assert anchor.stat().st_ino == anchor_inode_before
     assert _inventory(anchor) == protected_before
+    assert hashlib.sha256(protected_sentinel.read_bytes()).hexdigest() == protected_sentinel_hash
+    assert not any(path.startswith(str(anchor) + os.sep) for path in writes)
     assert (target / "large-existing-payload.bin").stat().st_size == large_payload_size
     assert writes.get(str(target / "delta.bin"), 0) == DELTA_BYTES
     assert writes.get(str(target / "large-existing-payload.bin"), 0) == 0
 
     # Payload writes are exactly the known delta; all other writes are bounded
-    # plist/marker/journal records, not another copy of the 4 MiB generation.
+    # plist/marker/journal records, not another copy of the 300 GiB generation.
     payload_write_total = sum(
         size for path, size in writes.items()
         if path.startswith(str(target) + os.sep)
