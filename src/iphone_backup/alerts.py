@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .durability import atomic_write_json, open_directory_nofollow
-from .monitor import GIB, assess_backup_age, assess_storage
+from .monitor import GIB, assess_backup_age, assess_full_refresh, assess_storage
 from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
 
@@ -324,8 +324,42 @@ class AlertService:
             messages["backup_age"] = (
                 f"Backup age: {backup_age.reason}. A successful incremental or full backup resets this warning."
             )
+        full_refresh = assess_full_refresh(
+            state, now, self._full_refresh_baselines(state, now)
+        )
+        if full_refresh.alert_due:
+            messages["full_refresh"] = (
+                f"Quarterly full refresh: {full_refresh.reason}. "
+                "This is separate from the ten-day warning, which counts every successful backup."
+            )
         priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
-        return self._send_classes(messages, now, priority=priority)
+        return self._send_classes(
+            messages,
+            now,
+            priority=priority,
+            cooldowns={"full_refresh": timedelta(days=30)},
+        )
+
+    def full_refresh_alert(self, now: datetime):
+        """Send a monthly, non-daily warning if a slot's quarterly full materially slipped."""
+        state = self.state_store.load()
+        assessment = assess_full_refresh(
+            state, now, self._full_refresh_baselines(state, now)
+        )
+        if not assessment.alert_due:
+            return []
+        return self._send_classes(
+            {
+                "full_refresh": (
+                    f"Quarterly full refresh: {assessment.reason}. "
+                    "This does not replace the ten-day warning based on any successful backup."
+                )
+            },
+            now,
+            priority=2,
+            title="iPhone backup quarterly full refresh overdue",
+            cooldowns={"full_refresh": timedelta(days=30)},
+        )
 
     def storage_alert(self, free_bytes: int, now: datetime):
         state = self.state_store.load()
