@@ -288,6 +288,12 @@ class EncryptedBackupVerifier:
         """Validate the Apple backup completion record, not just its plist syntax."""
         if not isinstance(status, dict):
             raise VerificationError("Status.plist must contain a dictionary")
+        status_udid = status.get("UUID")
+        if status_udid is not None and (
+            not isinstance(status_udid, str)
+            or status_udid.casefold() != expected_udid.casefold()
+        ):
+            raise VerificationError("Status.plist UUID does not identify the expected iPhone")
         if status.get("SnapshotState") != "finished":
             raise VerificationError("Status.plist does not report a finished backup snapshot")
         if not isinstance(status.get("Date"), datetime):
