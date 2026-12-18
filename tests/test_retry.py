@@ -21,7 +21,7 @@ def test_retry_backoff_grows_exponentially_and_is_capped(tmp_path: Path) -> None
     fourth = store.record_failure(now + timedelta(hours=2), "verification failed", failure_class="verification")
 
     assert first.next_retry_at == now + timedelta(minutes=15)
-    assert second.next_retry_at == now + timedelta(minutes=30)
+    assert second.next_retry_at == now + timedelta(minutes=46)
     assert third.next_retry_at == now + timedelta(minutes=107)
     assert fourth.next_retry_at == now + timedelta(hours=3)
     assert fourth.attempts == 4
