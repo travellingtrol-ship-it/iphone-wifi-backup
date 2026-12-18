@@ -16,6 +16,8 @@ from uuid import uuid4
 from .durability import DurabilityError, ensure_directory_path_nofollow
 from .storage import available_bytes
 
+_POPEN_TYPE = subprocess.Popen
+
 
 class BackupToolError(RuntimeError):
     """The backup tool failed or could not be started."""
@@ -116,7 +118,7 @@ def _pin_process_identity(
     fallback_reap_seconds: float = 10.0,
 ) -> int | None:
     """Hold a pidfd so a reaped leader's numeric PID cannot be reused as a PGID."""
-    if not isinstance(process, subprocess.Popen):
+    if not isinstance(process, _POPEN_TYPE):
         # Lightweight process doubles are used by unit tests.
         return None
     opener = getattr(os, "pidfd_open", None)
