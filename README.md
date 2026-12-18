@@ -27,7 +27,7 @@ The package is split by responsibility:
 
 - `config.py` — strict TOML configuration and path validation.
 - `device_discovery.py` — paired-UDID Bonjour discovery.
-- `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks. Storage notifications are deferred until the writer exits, so SMTP/HTTP delays cannot block the 30-second storage monitor.
+- `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation, free-space checks and private diagnostic output logs. Logs are capped at 5 MiB each with ten-run retention under the internal state directory. Storage notifications are deferred until the writer exits, so SMTP/HTTP delays cannot block the 30-second storage monitor.
 - `inplace.py` — durable in-place transaction journal, protected A/B anchor, recovery and update markers.
 - `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
 - `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
