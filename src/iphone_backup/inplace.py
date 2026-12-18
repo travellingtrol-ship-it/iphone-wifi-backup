@@ -712,9 +712,10 @@ class InPlaceBackupUpdater:
 
         tool_config = BackupToolConfig(
             executable=self.config.pymobiledevice3,
-            # Use the UDID reported by the already-paired discovery result;
-            # the directory name is a storage-layout detail, not device identity.
-            device_udid=device.udid,
+            # Preserve the existing on-disk UDID spelling: pymobiledevice3
+            # uses this value both to select the paired device and name its
+            # destination directory. Discovery identity was checked casefold().
+            device_udid=target_path.name,
             mobdev2_host=device.host,
             timeout_seconds=self.config.backup_timeout_seconds,
             space_check_interval_seconds=self.config.space_check_interval_seconds,
