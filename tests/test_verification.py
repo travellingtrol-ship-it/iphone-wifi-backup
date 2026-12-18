@@ -18,7 +18,7 @@ from iphone_backup.verification import (
 
 def make_backup(path: Path, *, encrypted: bool = True) -> Path:
     path.mkdir()
-    (path / "Status.plist").write_bytes(plistlib.dumps({"State": "Complete"}))
+    (path / "Status.plist").write_bytes(plistlib.dumps({"State": "Complete", "SnapshotState": "finished"}))
     (path / "Info.plist").write_bytes(plistlib.dumps({
         "Unique Identifier": "device-1",
         "Target Identifier": "device-1",
@@ -249,3 +249,17 @@ def test_manifest_sqlite_temp_store_is_memory_only() -> None:
         assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("status", [{"State": "Complete"}, {"SnapshotState": "in_progress"}])
+def test_verifier_rejects_missing_or_unfinished_snapshot_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: dict
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    (backup_path / "Status.plist").write_bytes(plistlib.dumps(status))
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+
+    with pytest.raises(VerificationError, match="not marked finished"):
+        verifier.verify(backup_path)
