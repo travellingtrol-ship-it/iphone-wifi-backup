@@ -360,9 +360,10 @@ class InPlaceBackupUpdater:
         return marker
 
     def _verify_candidate(self, path: Path, *, allow_in_progress: bool):
-        if self.settings_inventory_callback is None:
+        verify_with_inventory = getattr(self.verifier, "verify_with_inventory", None)
+        if self.settings_inventory_callback is None or not callable(verify_with_inventory):
             return self.verifier.verify(path, allow_in_progress=allow_in_progress), None, None
-        return self.verifier.verify_with_inventory(
+        return verify_with_inventory(
             path,
             allow_in_progress=allow_in_progress,
             inventory_callback=self.settings_inventory_callback,
