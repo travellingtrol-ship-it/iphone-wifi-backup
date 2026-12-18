@@ -260,7 +260,7 @@ class AlertService:
 
     def backup_age_alert(self, now: datetime):
         state = self.state_store.load()
-        assessment = assess_backup_age(state, now)
+        assessment = assess_backup_age(state, now, baseline_at=self._backup_age_baseline(state, now))
         if not assessment.alert_due:
             return []
         return self._send_classes(
