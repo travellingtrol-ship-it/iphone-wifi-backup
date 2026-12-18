@@ -73,10 +73,17 @@ def test_success_interval_is_measured_from_last_success() -> None:
     assert plan_next_backup(state, dt(15)).due
 
 
-def test_full_backup_alert_is_strictly_after_ten_days() -> None:
+def test_full_refresh_warning_is_separate_and_strictly_after_101_days() -> None:
     state = SchedulerState(last_full_a_at=dt(1))
-    assert not full_backup_overdue(state, dt(11))
-    assert full_backup_overdue(state, dt(12))
+    assert not full_backup_overdue(state, dt(1) + timedelta(days=101))
+    assert full_backup_overdue(state, dt(1) + timedelta(days=102))
+
+
+def test_unknown_full_refresh_uses_a_persisted_slot_baseline() -> None:
+    state = SchedulerState()
+    baselines = {"A": dt(1), "B": dt(6)}
+    assert not full_backup_overdue(state, dt(1) + timedelta(days=101), baselines=baselines)
+    assert full_backup_overdue(state, dt(1) + timedelta(days=102), baselines=baselines)
 
 
 def test_daily_alert_throttle_uses_local_calendar_day() -> None:
