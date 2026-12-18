@@ -7,6 +7,7 @@ import pytest
 
 from iphone_backup.backup_tool import (
     BackupToolConfig,
+    BackupToolError,
     BackupInterruptedError,
     BackupTimeoutError,
     LowSpaceError,
