@@ -371,6 +371,9 @@ class PendingSettingsAudit:
     active_path: str
     device_udid: str
     captured_at: datetime
+    attempts: int = 0
+    next_retry_at: datetime | None = None
+    last_error: str | None = None
 
     def __post_init__(self) -> None:
         _uuid(self.generation_uuid, "pending_settings_audit.generation_uuid")
@@ -380,6 +383,16 @@ class PendingSettingsAudit:
             raise ModelError("pending settings audit device_udid is required")
         if not isinstance(self.captured_at, datetime) or self.captured_at.tzinfo is None or self.captured_at.utcoffset() is None:
             raise ModelError("pending settings audit timestamp must be timezone-aware")
+        if not isinstance(self.attempts, int) or isinstance(self.attempts, bool) or self.attempts < 0:
+            raise ModelError("pending settings audit attempts must be a non-negative integer")
+        if self.next_retry_at is not None and (
+            not isinstance(self.next_retry_at, datetime)
+            or self.next_retry_at.tzinfo is None
+            or self.next_retry_at.utcoffset() is None
+        ):
+            raise ModelError("pending settings audit retry timestamp must be timezone-aware")
+        if self.last_error is not None and not isinstance(self.last_error, str):
+            raise ModelError("pending settings audit last_error must be text or null")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -387,16 +400,26 @@ class PendingSettingsAudit:
             "active_path": self.active_path,
             "device_udid": self.device_udid,
             "captured_at": self.captured_at.astimezone(timezone.utc).isoformat(),
+            "attempts": self.attempts,
+            "next_retry_at": self.next_retry_at.astimezone(timezone.utc).isoformat() if self.next_retry_at else None,
+            "last_error": self.last_error,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PendingSettingsAudit":
-        _keys(data, {"generation_uuid", "active_path", "device_udid", "captured_at"}, "pending_settings_audit")
+        _keys(
+            data,
+            {"generation_uuid", "active_path", "device_udid", "captured_at", "attempts", "next_retry_at", "last_error"},
+            "pending_settings_audit",
+        )
         return cls(
             generation_uuid=data["generation_uuid"],
             active_path=data["active_path"],
             device_udid=data["device_udid"],
             captured_at=_aware_datetime(data["captured_at"], "pending_settings_audit.captured_at"),
+            attempts=data.get("attempts", 0),
+            next_retry_at=_aware_datetime(data.get("next_retry_at"), "pending_settings_audit.next_retry_at"),
+            last_error=data.get("last_error"),
         )
 
 @dataclass(frozen=True)
