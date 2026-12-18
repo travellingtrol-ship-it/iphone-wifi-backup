@@ -5,7 +5,6 @@ import pytest
 from iphone_backup.models import SchedulerState, Slot
 from iphone_backup.scheduler import (
     add_calendar_months,
-    daily_alert_allowed,
     full_backup_overdue,
     plan_next_backup,
     set_pending_slot,
