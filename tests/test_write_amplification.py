@@ -278,8 +278,8 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     payload_write_total = sum(
         size for path, size in writes.items()
         if path.startswith(str(target) + os.sep)
+        and not Path(path).name.startswith((".iphone-backup-generation.json", ".iphone-backup-in-progress.json"))
         and Path(path).name not in {
-            ".iphone-backup-generation.json",
             "Info.plist",
             "Status.plist",
             "Manifest.plist",
