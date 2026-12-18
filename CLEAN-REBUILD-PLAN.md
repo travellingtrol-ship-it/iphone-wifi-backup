@@ -16,7 +16,7 @@ This document supersedes the earlier copy-based incremental working-copy design 
 - Warn daily if more than ten days pass without any successful verified backup, whether incremental or full. A successful incremental resets the warning.
 - Separately warn at most once every 30 days when either slot's quarterly full refresh is more than 101 days past its last full or its persisted initial full-refresh baseline. This reminder never replaces or suppresses the ten-day any-backup warning or a critical storage warning.
 - Below 100 GiB free, storage warning. Below 50 GiB, postpone or stop safely. Full rebuilds require estimated data size plus a safety margin and the 50 GiB reserve.
-- Storage, backup-age and operational warnings have independent daily delivery slots per channel.
+- Storage warnings retain their own once-per-local-day slot per channel, so a stale-backup or operational notice cannot suppress a low-space warning. When multiple conditions are due together, they are combined. Backup-age and operational warnings are separately throttled daily; the quarterly full-refresh reminder is limited to once every 30 days and is deferred if another daily maintenance notice was already sent.
 - Device absence leaves the slot pending. Failed or interrupted work never advances schedule credit.
 - Maintain dated records of backup outcomes and identifiable settings-artifact changes, with coverage limitations clearly stated.
 - Provide encrypted-backup restore workflow. Claim restore-tested only after a physical compatible-device restore and post-restore checks.
