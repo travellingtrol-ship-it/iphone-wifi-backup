@@ -9914,3 +9914,2407 @@ def test_lock_rejects_path_replacement_during_acquisition(tmp_path: Path, monkey
     monkeypatch.setattr(locking_module.fcntl, "flock", replace_after_lock)
     with pytest.raises(LockError, match="path changed while acquiring"):
         ExclusiveRunLock(path).acquire()
+
+========================================================================================
+FILE: tests/test_models.py
+BLOB SHA: 183dab7659e1a8f31b0c1489b773e54409b3fb28
+========================================================================================
+from dataclasses import replace
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.models import (
+    DurabilityEvidence,
+    ModelError,
+    PersistentState,
+    PendingSettingsAudit,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationEvidence,
+    WriterState,
+    VerificationLevel,
+)
+
+
+def sample_state() -> PersistentState:
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    tx = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        phase=TransactionPhase.CANDIDATE_READY,
+        candidate_path="/mnt/backup/.staging/tx-1",
+        active_path="/mnt/backup/Backup-A",
+        rollback_path="/mnt/backup/.rollback/tx-1",
+        rejected_path="/mnt/backup/.rejected/tx-1",
+        quarantine_path="/mnt/backup/.quarantine/tx-1",
+        candidate_uuid=str(uuid4()),
+        device_udid="test-device",
+        full_backup=True,
+        previous_uuid=str(uuid4()),
+        created_at=now,
+        durability=DurabilityEvidence(
+            method="fsync-files-and-directories+syncfs",
+            filesystem_type="ext4",
+            regular_files=121,
+            completed_at=now,
+        ),
+        verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=now,
+            file_count=120,
+            manifest_ok=True,
+        ),
+    )
+    return PersistentState(
+        revision=7,
+        scheduler=SchedulerState(last_success_at=now, pending_slot=Slot.B),
+        transaction=tx,
+        last_storage_alert_at=now,
+        pending_settings_audit=PendingSettingsAudit(
+            generation_uuid=str(uuid4()),
+            active_path="/mnt/backup/Backup-A/device-1",
+            device_udid="test-device",
+            captured_at=now,
+        ),
+    )
+
+
+def test_state_round_trip_preserves_transaction_and_scheduler() -> None:
+    original = sample_state()
+    restored = PersistentState.from_dict(original.to_dict())
+    assert restored == original
+    assert restored.revision == 7
+    assert restored.transaction is not None
+    assert restored.transaction.phase is TransactionPhase.CANDIDATE_READY
+    assert restored.transaction.durability is not None
+    assert restored.transaction.durability.filesystem_type == "ext4"
+    assert restored.scheduler.pending_slot is Slot.B
+
+
+def test_future_schema_version_fails_closed() -> None:
+    data = sample_state().to_dict()
+    data["schema_version"] = 999
+    with pytest.raises(ModelError, match="unsupported state schema"):
+        PersistentState.from_dict(data)
+
+
+def test_unknown_state_field_fails_closed() -> None:
+    data = sample_state().to_dict()
+    data["mystery_flag"] = True
+    with pytest.raises(ModelError, match="unknown state fields"):
+        PersistentState.from_dict(data)
+
+
+def test_naive_timestamp_is_rejected() -> None:
+    data = sample_state().to_dict()
+    data["scheduler"]["last_success_at"] = "2026-12-16T20:00:00"
+    with pytest.raises(ModelError, match="must include a timezone"):
+        PersistentState.from_dict(data)
+
+
+def test_none_verification_cannot_claim_manifest_success() -> None:
+    with pytest.raises(ModelError, match="NONE verification"):
+        VerificationEvidence(manifest_ok=True)
+
+
+def test_transaction_path_must_be_absolute() -> None:
+    with pytest.raises(ModelError, match="all transaction paths must be absolute"):
+        TransactionRecord(
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            phase=TransactionPhase.PREPARING,
+            candidate_path="relative/candidate",
+            active_path="/mnt/backup/Backup-A",
+            rollback_path="/mnt/backup/.rollback/tx",
+            rejected_path="/mnt/backup/.rejected/tx",
+            quarantine_path="/mnt/backup/.quarantine/tx",
+            candidate_uuid=str(uuid4()),
+            device_udid="test-device",
+            full_backup=True,
+        )
+
+
+def test_missing_transaction_timestamp_is_rejected_as_model_error() -> None:
+    data = sample_state().to_dict()
+    data["transaction"]["created_at"] = None
+    with pytest.raises(ModelError, match="created_at must be a timezone-aware datetime"):
+        PersistentState.from_dict(data)
+
+
+def test_boolean_schema_version_is_not_accepted_as_integer_one() -> None:
+    data = sample_state().to_dict()
+    data["schema_version"] = True
+    with pytest.raises(ModelError, match="unsupported state schema"):
+        PersistentState.from_dict(data)
+
+
+def test_boolean_revision_is_rejected() -> None:
+    data = sample_state().to_dict()
+    data["revision"] = True
+    with pytest.raises(ModelError, match="revision must be an integer"):
+        PersistentState.from_dict(data)
+
+
+def test_transaction_roundtrip_preserves_writer_process_group_identity() -> None:
+    transaction = sample_state().transaction
+    assert transaction is not None
+    transaction = replace(
+        transaction,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=43210,
+    )
+    restored = TransactionRecord.from_dict(transaction.to_dict())
+    assert restored.writer_state is WriterState.RUNNING
+    assert restored.writer_pgid == 43210
+
+
+def test_running_writer_requires_process_group_identity() -> None:
+    transaction = sample_state().transaction
+    assert transaction is not None
+    with pytest.raises(ModelError, match="persisted process-group ID"):
+        replace(transaction, writer_state=WriterState.RUNNING)
+
+
+def test_transaction_round_trips_writer_boot_identity_and_accepts_legacy_missing_field() -> None:
+    transaction = TransactionRecord(
+        transaction_id="11111111-2222-4333-8444-555555555555",
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path="/mnt/backup/.staging/tx/device",
+        active_path="/mnt/backup/Backup-A/device",
+        rollback_path="/mnt/backup/.rollback/tx/device",
+        rejected_path="/mnt/backup/.rejected/tx/device",
+        quarantine_path="/mnt/backup/.quarantine/tx/device",
+        candidate_uuid="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        device_udid="device",
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+        writer_boot_id="99999999-8888-4777-8666-555555555555",
+    )
+    serialized = transaction.to_dict()
+    assert TransactionRecord.from_dict(serialized).writer_boot_id == transaction.writer_boot_id
+    serialized.pop("writer_boot_id")
+    assert TransactionRecord.from_dict(serialized).writer_boot_id is None
+
+========================================================================================
+FILE: tests/test_monitor.py
+BLOB SHA: c4a258b6e2fd6043b090bac86a4913295d4dbe14
+========================================================================================
+from datetime import datetime, timezone
+
+from iphone_backup.models import PersistentState, SchedulerState
+from iphone_backup.monitor import GIB, assess_full_backup_age, assess_storage
+
+
+def now() -> datetime:
+    return datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+
+def test_storage_below_50_gib_postpones_and_alerts() -> None:
+    result = assess_storage(49 * GIB, PersistentState(), now(), "Europe/Brussels")
+    assert not result.proceed
+    assert result.warning
+    assert result.alert_due
+
+
+def test_storage_between_50_and_100_gib_proceeds_with_alert() -> None:
+    result = assess_storage(75 * GIB, PersistentState(), now(), "Europe/Brussels")
+    assert result.proceed
+    assert result.warning
+    assert result.alert_due
+
+
+def test_storage_at_100_gib_has_no_alert() -> None:
+    result = assess_storage(100 * GIB, PersistentState(), now(), "Europe/Brussels")
+    assert result.proceed
+    assert not result.warning
+    assert not result.alert_due
+
+
+def test_storage_assessment_reports_condition_independent_of_delivery_throttle() -> None:
+    previous = datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc)
+    state = PersistentState(last_storage_alert_at=previous)
+    result = assess_storage(75 * GIB, state, now(), "Europe/Brussels")
+    assert result.alert_due
+
+
+def test_full_backup_alert_after_ten_days() -> None:
+    state = PersistentState(scheduler=SchedulerState(
+        last_success_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+        last_full_a_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    ))
+    result = assess_full_backup_age(state, now(), "Europe/Brussels")
+    assert result.overdue
+    assert result.alert_due
+
+
+def test_storage_thresholds_are_configurable() -> None:
+    result = assess_storage(
+        60 * GIB,
+        PersistentState(),
+        now(),
+        "Europe/Brussels",
+        min_free_bytes=40 * GIB,
+        alert_free_bytes=80 * GIB,
+    )
+    assert result.proceed
+    assert result.warning
+    assert result.alert_due
+
+
+def test_custom_minimum_reserve_postpones_backup() -> None:
+    result = assess_storage(
+        60 * GIB,
+        PersistentState(),
+        now(),
+        "Europe/Brussels",
+        min_free_bytes=70 * GIB,
+        alert_free_bytes=100 * GIB,
+    )
+    assert not result.proceed
+    assert result.alert_due
+
+========================================================================================
+FILE: tests/test_notifications.py
+BLOB SHA: 9ad2d7bd9a3e7e0ff13ae8a34da11f713028fd4f
+========================================================================================
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from iphone_backup.notifications import (
+    EmailNotifier,
+    Notification,
+    NotificationDispatcher,
+    NtfyNotifier,
+    SecretToolTokenProvider,
+    NotificationError,
+)
+
+
+def test_email_notifier_uses_sendmail_input_not_password_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["input"] = kwargs["input"]
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("iphone_backup.notifications.subprocess.run", fake_run)
+    notifier = EmailNotifier("/usr/bin/msmtp", "backup@example.test", "owner@example.test")
+    notifier.send(Notification("Storage warning", "SSD space is low", 5))
+    assert captured["command"] == ["/usr/bin/msmtp", "-t", "-oi"]
+    assert "Subject: Storage warning" in captured["input"]
+    assert "SSD space is low" in captured["input"]
+
+
+def test_ntfy_notifier_uses_https_bearer_auth_and_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    class Response:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["authorization"] = request.get_header("Authorization")
+        captured["priority"] = request.get_header("Priority")
+        captured["body"] = request.data
+        captured["timeout"] = timeout
+        return Response()
+
+    class Opener:
+        def open(self, request, timeout):
+            return fake_urlopen(request, timeout)
+
+    monkeypatch.setattr(
+        "iphone_backup.notifications.urllib.request.build_opener",
+        lambda handler: Opener(),
+    )
+    notifier = NtfyNotifier(
+        "https://ntfy.example.test",
+        "iphone-backup-topic",
+        lambda: "private-token",
+    )
+    notifier.send(Notification("Backup alert", "Check the SSD", 5))
+    assert captured["url"] == "https://ntfy.example.test/iphone-backup-topic"
+    assert captured["authorization"] == "Bearer private-token"
+    assert captured["priority"] == "5"
+    assert captured["body"] == b"Check the SSD"
+
+
+def test_ntfy_rejects_non_https_server() -> None:
+    with pytest.raises(ValueError, match="HTTPS"):
+        NtfyNotifier("http://ntfy.example.test", "topic", lambda: "token")
+
+
+def test_dispatcher_attempts_both_channels_independently() -> None:
+    class Channel:
+        def __init__(self, failure=False):
+            self.failure = failure
+            self.called = False
+        def send(self, notification):
+            self.called = True
+            if self.failure:
+                raise RuntimeError("channel failure")
+
+    email = Channel(failure=True)
+    iphone = Channel()
+    results = NotificationDispatcher(email=email, iphone=iphone).send(
+        Notification("Test", "Message")
+    )
+    assert email.called and iphone.called
+    assert [item.delivered for item in results] == [False, True]
+
+
+def test_dispatcher_reports_unconfigured_channels() -> None:
+    results = NotificationDispatcher(email=None, iphone=None).send(
+        Notification("Test", "Message")
+    )
+    assert all(not item.delivered for item in results)
+
+
+
+def test_ntfy_redirect_handler_refuses_cross_origin_redirects() -> None:
+    from iphone_backup.notifications import _NoRedirect
+
+    handler = _NoRedirect()
+    redirected = handler.redirect_request(
+        None, None, 307, "Temporary Redirect", {}, "https://attacker.example.test/collect"
+    )
+    assert redirected is None
+
+
+def test_ntfy_uses_redirect_blocking_opener(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    class Response:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    class Opener:
+        def open(self, request, timeout):
+            captured["url"] = request.full_url
+            return Response()
+
+    def build_opener(handler):
+        captured["handler"] = handler
+        return Opener()
+
+    monkeypatch.setattr("iphone_backup.notifications.urllib.request.build_opener", build_opener)
+    notifier = NtfyNotifier("https://ntfy.example.test", "topic", lambda: "secret")
+    notifier.send(Notification("Test", "Body"))
+    assert captured["url"] == "https://ntfy.example.test/topic"
+    assert captured["handler"].redirect_request(None, None, 302, "Found", {}, "https://evil.test") is None
+
+
+def test_secret_tool_token_provider_rejects_line_breaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "iphone_backup.notifications.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="token\nforged"),
+    )
+    provider = SecretToolTokenProvider("notifications", "token")
+    with pytest.raises(NotificationError, match="line breaks"):
+        provider()
+
+========================================================================================
+FILE: tests/test_restore.py
+BLOB SHA: 4a22848bc07d4e8ed1b3b95146268aed0c8308c5
+========================================================================================
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+import types
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.device_discovery import DiscoveredDevice
+from iphone_backup.generation import GenerationMarker, write_marker
+from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.restore import BackupRestorer, RestoreError
+from iphone_backup.verification import VerificationError
+
+
+class FakeGuard:
+    def validate(self):
+        return "ext4"
+
+
+class FakeVerifier:
+    def __init__(self):
+        self.password_reads = 0
+        self.verified = []
+
+    def verify(self, path, device_udid):
+        self.verified.append((Path(path), device_udid))
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+        )
+
+    def backup_password(self):
+        self.password_reads += 1
+        return "secret-from-keyring"
+
+
+class FakeDiscovery:
+    def __init__(self, udid):
+        self.device = DiscoveredDevice(udid, "192.0.2.22", "27.2.1")
+
+    def discover(self):
+        return self.device
+
+
+def make_config(tmp_path: Path) -> BackupConfig:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    return BackupConfig(
+        device_udid="source-device",
+        filesystem_uuid="11111111-2222-4333-8444-555555555555",
+        storage_mountpoint=mount,
+        backup_root=mount / "iPhone-Backups",
+        state_directory=tmp_path / "internal" / "state",
+        lock_path=tmp_path / "internal" / "state" / "runner.lock",
+        pymobiledevice3=tmp_path / "bin" / "pymobiledevice3",
+        secret_tool="/usr/bin/secret-tool",
+        keyring_service="iphone-backup",
+        timezone_name="Europe/Brussels",
+        discovery_timeout_seconds=1,
+        backup_timeout_seconds=100,
+        space_check_interval_seconds=1,
+        graceful_stop_seconds=1,
+        terminate_seconds=1,
+        kill_reap_seconds=1,
+        min_free_bytes=1,
+        alert_free_bytes=100 * 1024**3,
+        notifications=NotificationConfig(),
+    )
+
+
+def create_backup(config: BackupConfig, *, durable=True) -> Path:
+    path = config.backup_root / "Backup-A" / config.device_udid
+    path.mkdir(parents=True)
+    (path / "Manifest.plist").write_bytes(b"manifest")
+    (path / "Manifest.db").write_bytes(b"manifest-db")
+    marker = GenerationMarker(
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        device_udid=config.device_udid,
+        backup_format="mobilebackup2",
+        tool_version="test",
+        created_at=datetime.now(timezone.utc),
+        full_backup=True,
+        parent_uuid=None,
+        verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+        ),
+        durability=DurabilityEvidence(
+            method="fsync+syncfs",
+            filesystem_type="ext4",
+            regular_files=3,
+            completed_at=datetime.now(timezone.utc),
+        ) if durable else None,
+    )
+    write_marker(path, marker)
+    return path
+
+
+def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
+    package = types.ModuleType("pymobiledevice3")
+    lockdown_module = types.ModuleType("pymobiledevice3.lockdown")
+    services_module = types.ModuleType("pymobiledevice3.services")
+    backup_module = types.ModuleType("pymobiledevice3.services.mobilebackup2")
+
+    class Lockdown:
+        udid = actual_udid
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+
+    async def create_using_mobdev2(host):
+        calls["host"] = host
+        return Lockdown()
+
+    class Service:
+        def __init__(self, lockdown):
+            self.lockdown = lockdown
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def restore(self, **kwargs):
+            calls["restore_args"] = kwargs
+            snapshot = Path(kwargs["backup_directory"]) / kwargs["source"]
+            calls["snapshot_manifest"] = (snapshot / "Manifest.db").read_bytes()
+            calls["snapshot_mode"] = snapshot.stat().st_mode & 0o777
+
+    lockdown_module.create_using_mobdev2 = create_using_mobdev2
+    backup_module.Mobilebackup2Service = Service
+    package.lockdown = lockdown_module
+    package.services = services_module
+    services_module.mobilebackup2 = backup_module
+    monkeypatch.setitem(sys.modules, "pymobiledevice3", package)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", lockdown_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services", services_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services.mobilebackup2", backup_module)
+
+
+def test_restore_uses_keyring_api_and_preserves_backup_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    backup_path = create_backup(config)
+    verifier = FakeVerifier()
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+    class MutatingDiscovery(FakeDiscovery):
+        def discover(self):
+            (backup_path / "Manifest.db").write_bytes(b"changed after snapshot verification")
+            return super().discover()
+
+    restorer = BackupRestorer(
+        config,
+        verifier,
+        storage_guard=FakeGuard(),
+        discovery_factory=MutatingDiscovery,
+    )
+
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+    )
+
+    assert len(verifier.verified) == 1
+    assert verifier.verified[0][0] != backup_path
+    assert verifier.verified[0][1] == "source-device"
+    assert verifier.password_reads == 1
+    assert calls["host"] == "192.0.2.22"
+    snapshot_parent = calls["restore_args"]["backup_directory"]
+    assert snapshot_parent != config.backup_root / "Backup-A"
+    assert calls["snapshot_manifest"] == b"manifest-db"
+    assert calls["snapshot_mode"] & 0o222 == 0
+    assert not Path(snapshot_parent).exists()
+    assert calls["restore_args"]["source"] == "source-device"
+    assert calls["restore_args"]["password"] == "secret-from-keyring"
+    assert calls["restore_args"]["copy"] is True
+    assert calls["restore_args"]["settings"] is True
+    assert calls["restore_args"]["reboot"] is True
+
+
+def test_restore_requires_exact_target_confirmation(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    verifier = FakeVerifier()
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="exactly match"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="different-device",
+        )
+    assert verifier.password_reads == 0
+
+
+def test_restore_refuses_generation_without_durability_evidence(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, durable=False)
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="no recorded filesystem durability"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+
+def test_restore_refuses_unavailable_target_device(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    verifier = FakeVerifier()
+
+    class MissingDiscovery:
+        def __init__(self, udid):
+            pass
+        def discover(self):
+            return None
+
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=MissingDiscovery
+    )
+    with pytest.raises(RestoreError, match="not currently discoverable"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+    assert verifier.password_reads == 0
+
+
+def test_restore_refuses_unexpected_device_on_lockdown_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls, actual_udid="unexpected-device")
+    restorer = BackupRestorer(
+        config,
+        FakeVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+    with pytest.raises(RestoreError, match="encrypted restore failed"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+    assert "restore_args" not in calls
+
+
+def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    decoy = outside / config.device_udid
+    decoy.mkdir()
+    (decoy / "Manifest.db").write_bytes(b"outside")
+    (decoy / "Manifest.plist").write_bytes(b"outside")
+    write_marker(
+        decoy,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="decoy",
+            created_at=datetime.now(timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync+syncfs",
+                filesystem_type="ext4",
+                regular_files=3,
+                completed_at=datetime.now(timezone.utc),
+            ),
+        ),
+    )
+    slot_root = config.backup_root / "Backup-A"
+    parked = config.backup_root / "Backup-A-real"
+    slot_root.rename(parked)
+    slot_root.symlink_to(outside, target_is_directory=True)
+    verifier = FakeVerifier()
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+
+    with pytest.raises(RestoreError, match="selected backup path is missing or unsafe"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+    assert verifier.verified == []
+    assert (parked / config.device_udid).exists()
+
+
+def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+
+    class MissingPasswordVerifier(FakeVerifier):
+        def backup_password(self):
+            raise VerificationError("Secret Service unavailable")
+
+    restorer = BackupRestorer(
+        config,
+        MissingPasswordVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+    with pytest.raises(RestoreError, match="password is unavailable from Secret Service"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+
+def test_restore_accepts_case_variation_in_authenticated_udid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls, actual_udid="TARGET-DEVICE")
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+    )
+
+    assert calls["restore_args"]["source"] == config.device_udid
+
+
+
+def test_restore_default_discovery_uses_configured_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.restore as restore_module
+
+    config = make_config(tmp_path)
+    seen = {}
+
+    class CapturingDiscovery:
+        def __init__(self, udid, *, timeout_seconds):
+            seen["udid"] = udid
+            seen["timeout_seconds"] = timeout_seconds
+
+    monkeypatch.setattr(restore_module, "BonjourDeviceDiscovery", CapturingDiscovery)
+    restorer = BackupRestorer(config, FakeVerifier(), storage_guard=FakeGuard())
+
+    restorer.discovery_factory("target-device")
+
+    assert seen == {
+        "udid": "target-device",
+        "timeout_seconds": config.discovery_timeout_seconds,
+    }
+
+
+def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.lock_path.parent.mkdir(parents=True)
+    config.lock_path.mkdir()
+    restorer = BackupRestorer(
+        config,
+        FakeVerifier(),
+        storage_guard=FakeGuard(),
+        discovery_factory=FakeDiscovery,
+    )
+
+    with pytest.raises(RestoreError, match="lock could not be acquired safely"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+========================================================================================
+FILE: tests/test_runner.py
+BLOB SHA: 6770f74119df7dd6c331136b6c2bf21d8c1587b4
+========================================================================================
+import shutil
+import json
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
+from iphone_backup.device_discovery import DiscoveredDevice
+from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState, WriterState
+from iphone_backup.runner import BackupRunner
+from iphone_backup.transaction import TransactionError
+
+
+class FakeStorageGuard:
+    def __init__(self, mountpoint, filesystem_uuid):
+        self.mountpoint = Path(mountpoint)
+        self.filesystem_uuid = filesystem_uuid
+
+    def validate(self):
+        return "ext4"
+
+
+class FakeDiscovery:
+    def __init__(self, device_udid, timeout_seconds):
+        self.device_udid = device_udid
+        self.device = DiscoveredDevice(device_udid, "192.0.2.21", "27.2.1")
+
+    def discover(self):
+        return self.device
+
+
+class FakeVerifier:
+    def __init__(self, config):
+        self.config = config
+
+    def open_backup(self, path, device_udid=None):
+        assert device_udid == self.config.device_udid
+        return nullcontext(SimpleNamespace(iter_files=lambda: iter(())))
+
+    def verify(self, path, device_udid=None):
+        assert device_udid == self.config.device_udid
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=2,
+            manifest_ok=True,
+            details="test verifier",
+        )
+
+
+class FakeBackupTool:
+    calls = []
+
+    def __init__(self, config, **kwargs):
+        self.config = config
+        self.free_space_probe = kwargs.get("free_space_probe")
+        self.on_started = kwargs.get("on_started")
+        self.on_stopped = kwargs.get("on_stopped")
+
+    def run(self, destination_parent, *, full, storage_mount):
+        self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+        if self.on_started:
+            self.on_started(987654)
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.mkdir(parents=True, exist_ok=True)
+        (device_path / "Manifest.plist").write_bytes(b"manifest")
+        (device_path / "Manifest.db").write_bytes(b"manifest-db")
+        (device_path / "Info.plist").write_bytes(b"info")
+        (device_path / "Status.plist").write_bytes(b"status")
+        if self.on_stopped:
+            self.on_stopped()
+
+
+class FakeWorkingCopyBuilder:
+    calls = []
+
+    def __init__(self, backup_root, storage_mount, *, min_free_bytes, **kwargs):
+        self.backup_root = backup_root
+        self.free_space_probe = kwargs.get("free_space_probe")
+
+    def build(self, source, destination):
+        self.calls.append((Path(source), Path(destination)))
+        shutil.copytree(
+            source,
+            destination,
+            ignore=shutil.ignore_patterns(".iphone-backup-generation.json"),
+        )
+        return SimpleNamespace(path=destination, regular_files=2, bytes_copied=20)
+
+
+def make_config(tmp_path: Path) -> BackupConfig:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    return BackupConfig(
+        device_udid="device-1",
+        filesystem_uuid="11111111-2222-4333-8444-555555555555",
+        storage_mountpoint=mount,
+        backup_root=mount / "iPhone-Backups",
+        state_directory=tmp_path / "internal" / "state",
+        lock_path=tmp_path / "internal" / "state" / "runner.lock",
+        pymobiledevice3=tmp_path / "bin" / "pymobiledevice3",
+        secret_tool="/usr/bin/secret-tool",
+        keyring_service="iphone-backup",
+        timezone_name="Europe/Brussels",
+        discovery_timeout_seconds=1,
+        backup_timeout_seconds=100,
+        space_check_interval_seconds=1,
+        graceful_stop_seconds=1,
+        terminate_seconds=1,
+        kill_reap_seconds=1,
+        min_free_bytes=1,
+        alert_free_bytes=100 * 1024**3,
+        notifications=NotificationConfig(),
+    )
+
+
+def make_runner(config: BackupConfig) -> BackupRunner:
+    runner = BackupRunner(config)
+    runner.notifications_configured = True
+    runner.alerts.daily_alert = lambda free, now: []
+    return runner
+
+
+def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeBackupTool.calls = []
+    FakeWorkingCopyBuilder.calls = []
+    monkeypatch.setattr("iphone_backup.runner.StorageGuard", FakeStorageGuard)
+    monkeypatch.setattr("iphone_backup.runner.BonjourDeviceDiscovery", FakeDiscovery)
+    monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
+    monkeypatch.setattr("iphone_backup.runner.PymobiledeviceBackupTool", FakeBackupTool)
+    monkeypatch.setattr("iphone_backup.runner.WorkingCopyBuilder", FakeWorkingCopyBuilder)
+    monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
+    monkeypatch.setattr("iphone_backup.runner.importlib.metadata.version", lambda name: "test-version")
+
+
+def test_runner_executes_full_a_then_full_b_then_incremental_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    runner.transaction_manager.clock = lambda: start
+    first = runner.run_once(start)
+    runner.transaction_manager.clock = lambda: start + timedelta(days=5)
+    second = runner.run_once(start + timedelta(days=5))
+    runner.transaction_manager.clock = lambda: start + timedelta(days=10)
+    third = runner.run_once(start + timedelta(days=10))
+
+    assert first.startswith("backup-complete:A:full")
+    assert second.startswith("backup-complete:B:full")
+    assert third.startswith("backup-complete:A:incremental")
+    assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
+    assert len(FakeWorkingCopyBuilder.calls) == 1
+
+    state = runner.state_store.load()
+    assert state.scheduler.last_slot is Slot.A
+    assert state.scheduler.last_full_a_at == start
+    assert state.scheduler.last_full_b_at == start + timedelta(days=5)
+    assert state.scheduler.last_success_at == start + timedelta(days=10)
+    assert state.transaction is None
+
+    active_a = config.backup_root / "Backup-A" / config.device_udid
+    active_b = config.backup_root / "Backup-B" / config.device_udid
+    assert (active_a / ".iphone-backup-generation.json").is_file()
+    assert (active_b / ".iphone-backup-generation.json").is_file()
+
+
+def test_runner_keeps_slot_pending_when_phone_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.discovery.device = None
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    assert runner.run_once(now) == "device-unavailable"
+    state = runner.state_store.load()
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.transaction is None
+    assert FakeBackupTool.calls == []
+
+
+def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        # Simulate failure before a child process is created.
+        if self.on_stopped:
+            self.on_stopped()
+        raise __import__("iphone_backup.backup_tool", fromlist=["BackupToolError"]).BackupToolError(
+            "simulated transfer failure"
+        )
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert runner.run_once(now) == "failed"
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
+    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+
+
+def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    assert runner.run_once(now) == "notifications-not-configured"
+    assert FakeBackupTool.calls == []
+
+
+def test_runner_recovers_markerless_preparing_transaction_after_writer_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    transaction_id = str(uuid4())
+    candidate = config.backup_root / ".staging" / transaction_id / config.device_udid
+    transaction = TransactionRecord(
+        transaction_id=transaction_id,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    runner.discovery.device = None
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "device-unavailable"
+    assert not candidate.exists()
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
+
+
+def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    monkeypatch.setattr("iphone_backup.runner.os.killpg", lambda pgid, sig: None)
+    transaction_id = str(uuid4())
+    candidate = config.backup_root / ".staging" / transaction_id / config.device_udid
+    transaction = TransactionRecord(
+        transaction_id=transaction_id,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "writer-still-running"
+    assert (candidate / "partial-payload").read_bytes() == b"partial"
+    assert runner.state_store.load().transaction.phase is TransactionPhase.PREPARING
+
+
+
+def test_runner_returns_error_for_unsafe_lock_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    target = tmp_path / "lock-target"
+    target.write_text("")
+    config.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    config.lock_path.symlink_to(target)
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "error"
+
+
+def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    generation = str(uuid4())
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    evidence = VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=now,
+        file_count=1,
+        manifest_ok=True,
+    )
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=generation,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=evidence,
+        ),
+    )
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    attempts = 0
+
+    def inventory(path, udid):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            from iphone_backup.settings_inventory import SettingsInventoryError
+            raise SettingsInventoryError("simulated inventory interruption")
+        return {pref: "a" * 64}
+
+    runner.settings_inventory.inventory = inventory
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(last_success_at=now, last_slot=Slot.A),
+            pending_settings_audit=PendingSettingsAudit(
+                generation_uuid=generation,
+                active_path=str(active),
+                device_udid=config.device_udid,
+                captured_at=now,
+            ),
+        ),
+        expected_revision=None,
+    )
+
+    first_result = runner.run_once(now)
+    assert first_result == "not-due"
+    assert runner.state_store.load().pending_settings_audit is None
+    incomplete = runner.settings_audit.record_for_generation(generation)
+    assert incomplete is not None
+    assert incomplete["status"] == "incomplete"
+
+    result = runner.run_once(now)
+
+    assert result == "not-due"
+    assert runner.state_store.load().pending_settings_audit is None
+    assert attempts == 1
+    records = [json.loads(line) for line in runner.settings_audit.log_path.read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["generation_uuid"] == generation
+    assert records[0]["status"] == "incomplete"
+
+
+def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    config.backup_root.mkdir(parents=True)
+    legacy = config.backup_root / "Backup-A"
+    legacy.mkdir()
+    sentinel = legacy / "preserve.bin"
+    sentinel.write_bytes(b"existing backup data")
+
+    runner = make_runner(config)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "needs-operator:state-missing"
+    assert sentinel.read_bytes() == b"existing backup data"
+    assert not (config.state_directory / "state.json").exists()
+    assert not (legacy / config.device_udid).exists()
+
+
+def test_runner_passes_device_reported_udid_spelling_to_backup_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.discovery = SimpleNamespace(
+        discover=lambda: DiscoveredDevice("DEVICE-1", "192.0.2.21", "27.2.1")
+    )
+
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert FakeBackupTool.calls[0][0] == "DEVICE-1"
+
+
+def test_runner_transfer_space_probe_revalidates_ssd_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    calls = []
+
+    class CountingGuard(FakeStorageGuard):
+        def validate(self):
+            calls.append("identity")
+            return "ext4"
+
+        def validate_path_on_mount(self, path):
+            calls.append(("mount", Path(path)))
+
+    runner.storage_guard = CountingGuard(config.storage_mountpoint, config.filesystem_uuid)
+    monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: calls.append("space") or 123)
+
+    assert runner._validated_free_space(config.storage_mountpoint) == 123
+    assert calls == ["identity", ("mount", config.backup_root), "space"]
+
+
+def test_transfer_failure_removes_only_partial_staging_and_preserves_active_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.backup_tool import BackupToolError
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    (active / "Manifest.plist").write_bytes(b"manifest")
+    (active / "Manifest.db").write_bytes(b"database")
+    (active / "Info.plist").write_bytes(b"info")
+    (active / "Status.plist").write_bytes(b"status")
+    (active / "preserve.bin").write_bytes(b"verified previous payload")
+    previous_uuid = str(uuid4())
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now,
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now,
+            ),
+        ),
+    )
+
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        if self.on_started:
+            self.on_started(987654)
+        partial = Path(destination_parent) / self.config.device_udid
+        partial.mkdir(parents=True)
+        (partial / "partial-payload").write_bytes(b"interrupted transfer")
+        if self.on_stopped:
+            self.on_stopped()
+        raise BackupToolError("simulated transfer failure")
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    result = runner.run_once(now)
+
+    assert result == "failed"
+    assert read_marker(active).generation_uuid == previous_uuid
+    assert (active / "preserve.bin").read_bytes() == b"verified previous payload"
+    staging = config.backup_root / ".staging"
+    assert staging.is_dir()
+    assert list(staging.iterdir()) == []
+    state = runner.state_store.load()
+    assert state.transaction is None
+    assert state.scheduler.pending_slot is Slot.A
+
+
+def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_full_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    payloads = {}
+    for slot in (Slot.A, Slot.B):
+        directory_name = config.device_udid.lower() if slot is Slot.A else config.device_udid
+        path = config.backup_root / f"Backup-{slot.value}" / directory_name
+        path.mkdir(parents=True)
+        for name, data in (
+            ("Manifest.plist", b"manifest"),
+            ("Manifest.db", b"database"),
+            ("Info.plist", b"info"),
+            ("Status.plist", b"status"),
+            ("preserve.bin", f"slot-{slot.value}".encode()),
+        ):
+            (path / name).write_bytes(data)
+        payloads[slot] = (path, (path / "preserve.bin").read_bytes())
+
+    result = runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+    )
+
+    assert result == "initialized:full-A-pending"
+    state = runner.state_store.load()
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.scheduler.last_success_at is None
+    for slot, (path, payload) in payloads.items():
+        marker = read_marker(path)
+        assert marker.slot is slot
+        assert marker.durability is not None
+        assert (path / "preserve.bin").read_bytes() == payload
+
+
+def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    stale = config.backup_root / ".rollback" / "interrupted"
+    stale.mkdir(parents=True)
+
+    with pytest.raises(TransactionError, match="transaction or unknown entries"):
+        runner.initialize_state(
+            confirm_device_udid=config.device_udid,
+            confirm_backup_root=str(config.backup_root),
+            confirm_writer_stopped=True,
+        )
+
+    assert not (config.state_directory / "state.json").exists()
+
+
+def test_incremental_noop_writer_does_not_receive_scheduler_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    last_success = now - timedelta(days=6)
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"manifest"),
+        ("Manifest.db", b"database"),
+        ("Info.plist", b"info"),
+        ("Status.plist", b"status"),
+        ("preserve.bin", b"verified active payload"),
+    ):
+        (active / name).write_bytes(data)
+    previous_uuid = str(uuid4())
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=previous_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now - timedelta(days=20),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now - timedelta(days=20),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now - timedelta(days=20),
+            ),
+        ),
+    )
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(
+                last_success_at=last_success,
+                last_full_a_at=now - timedelta(days=20),
+                last_full_b_at=now - timedelta(days=15),
+                last_slot=Slot.B,
+            )
+        ),
+        expected_revision=None,
+    )
+    def noop_run(self, destination_parent, *, full, storage_mount):
+        self.calls.append((self.config.device_udid, full, Path(destination_parent)))
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+
+    monkeypatch.setattr(FakeBackupTool, "run", noop_run)
+    result = runner.run_once(now)
+
+    assert result == "failed"
+    assert FakeBackupTool.calls[-1][1] is False
+    assert read_marker(active).generation_uuid == previous_uuid
+    assert (active / "preserve.bin").read_bytes() == b"verified active payload"
+    state = runner.state_store.load()
+    assert state.scheduler.last_success_at == last_success
+    assert state.scheduler.pending_slot is Slot.A
+    assert state.transaction is None
+
+
+def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    runner.state_store.save(
+        PersistentState(
+            scheduler=SchedulerState(
+                last_success_at=now - timedelta(days=15),
+                last_full_a_at=now - timedelta(days=20),
+                last_full_b_at=now - timedelta(days=15),
+                last_slot=Slot.B,
+            )
+        ),
+        expected_revision=None,
+    )
+    alert_calls = []
+    runner.alerts.full_backup_age_alert = lambda when: alert_calls.append(when) or []
+    from iphone_backup.storage import StorageIdentityError
+    class MissingSSD(FakeStorageGuard):
+        def validate(self):
+            raise StorageIdentityError("simulated SSD disconnect")
+    runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
+
+    assert runner.run_once(now) == "failed"
+    assert alert_calls == [now]
+
+
+def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+    original_register = runner.transaction_manager.register_candidate
+
+    def fail_registration(tx):
+        raise TransactionError("simulated journal registration failure")
+
+    monkeypatch.setattr(runner.transaction_manager, "register_candidate", fail_registration)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    assert runner.run_once(now) == "failed"
+
+    state = runner.state_store.load()
+    assert state.transaction is not None
+    assert state.transaction.phase is TransactionPhase.PREPARING
+    assert state.transaction.writer_state is WriterState.STOPPED
+    candidate = Path(state.transaction.candidate_path)
+    assert read_marker(candidate).generation_uuid == state.transaction.candidate_uuid
+
+    monkeypatch.setattr(runner.transaction_manager, "register_candidate", original_register)
+    result = runner.run_once(now + timedelta(minutes=1))
+
+    assert result == "recovered:committed"
+    assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
+    assert runner.state_store.load().transaction is None
+
+
+def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.settings_inventory import SettingsInventoryError
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    active = config.backup_root / "Backup-A" / config.device_udid
+    active.mkdir(parents=True)
+    generation_uuid = str(uuid4())
+    write_marker(
+        active,
+        GenerationMarker(
+            generation_uuid=generation_uuid,
+            transaction_id=str(uuid4()),
+            slot=Slot.A,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now,
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now,
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=1,
+                completed_at=now,
+            ),
+        ),
+    )
+    runner.state_store.save(
+        PersistentState(
+            pending_settings_audit=PendingSettingsAudit(
+                generation_uuid=generation_uuid,
+                active_path=str(active),
+                device_udid=config.device_udid,
+                captured_at=now,
+            )
+        ),
+        expected_revision=None,
+    )
+    monkeypatch.setattr(
+        runner.settings_inventory,
+        "inventory",
+        lambda *args, **kwargs: (_ for _ in ()).throw(SettingsInventoryError("unreadable preference")),
+    )
+
+    assert runner._complete_pending_settings_audit() is True
+    assert runner.state_store.load().pending_settings_audit is None
+    record = runner.settings_audit.record_for_generation(generation_uuid)
+    assert record is not None
+    assert record["status"] == "incomplete"
+    assert record["error_type"] == "SettingsInventoryError"
+
+
+def test_recovery_confirms_persisted_process_group_is_gone_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.discovery.discover = lambda: None
+    txid = str(uuid4())
+    candidate = config.backup_root / ".staging" / txid / config.device_udid
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    transaction = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    monkeypatch.setattr(
+        "iphone_backup.runner.os.killpg",
+        lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError()),
+    )
+
+    assert runner.run_once(datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)) == "device-unavailable"
+    assert runner.state_store.load().transaction is None
+    assert not candidate.parent.exists()
+
+
+def test_ambiguous_writer_start_is_preserved_until_operator_confirms_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.discovery.discover = lambda: None
+    txid = str(uuid4())
+    candidate = config.backup_root / ".staging" / txid / config.device_udid
+    candidate.mkdir(parents=True)
+    (candidate / "partial-payload").write_bytes(b"partial")
+    transaction = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.STARTING,
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+
+    assert runner.run_once(datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)) == "writer-still-running"
+    assert candidate.is_dir()
+    assert runner.resolve_transaction(txid, "confirm-writer-stopped") == "writer-stopped-confirmed"
+    assert runner.run_once(datetime(2026, 12, 17, 8, 1, tzinfo=timezone.utc)) == "device-unavailable"
+    assert runner.state_store.load().transaction is None
+
+
+def test_recovery_treats_confirmed_boot_change_as_writer_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    transaction_id = str(uuid4())
+    transaction = TransactionRecord(
+        transaction_id=transaction_id,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(config.backup_root / ".staging" / transaction_id / config.device_udid),
+        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
+        rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
+        quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
+        candidate_uuid=str(uuid4()),
+        device_udid=config.device_udid,
+        full_backup=True,
+        writer_state=WriterState.RUNNING,
+        writer_pgid=12345,
+        writer_boot_id="11111111-2222-4333-8444-555555555555",
+    )
+    runner.state_store.save(PersistentState(transaction=transaction), expected_revision=None)
+    monkeypatch.setattr("iphone_backup.runner.current_boot_id", lambda: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+    monkeypatch.setattr(
+        "iphone_backup.runner.os.killpg",
+        lambda *args: pytest.fail("must not probe a reused process-group ID after reboot"),
+    )
+
+    assert runner._writer_exit_confirmed(transaction) is True
+    persisted = runner.state_store.load().transaction
+    assert persisted is not None
+    assert persisted.writer_state is WriterState.STOPPED
+    assert persisted.writer_boot_id is None
+
+
+def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    legacy_name = config.device_udid.lower()
+    legacy_path = config.backup_root / "Backup-A" / legacy_name
+    legacy_path.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"legacy-manifest"),
+        ("Manifest.db", b"legacy-database"),
+        ("Info.plist", b"legacy-info"),
+        ("Status.plist", b"legacy-status"),
+    ):
+        (legacy_path / name).write_bytes(data)
+
+    runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+    )
+    runner.discovery = FakeDiscovery(
+        config.device_udid.upper(), config.discovery_timeout_seconds
+    )
+
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert FakeBackupTool.calls[0][0] == legacy_name
+    assert (legacy_path / ".iphone-backup-generation.json").is_file()
+    assert not (config.backup_root / "Backup-A" / config.device_udid.upper()).exists()
+
+
+def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    config.state_directory.mkdir(parents=True)
+    legacy = {
+        "schema": 1,
+        "last_success": "2026-12-10T10:00:00+00:00",
+        "last_slot": "A",
+        "last_full_A": "2026-12-01T10:00:00+00:00",
+        "last_full_B": "2026-12-06T10:00:00+00:00",
+    }
+    runner.state_store.path.write_text(json.dumps(legacy))
+
+    with pytest.raises(TransactionError, match="archive-legacy-state"):
+        runner.initialize_state(
+            confirm_device_udid=config.device_udid,
+            confirm_backup_root=str(config.backup_root),
+            confirm_writer_stopped=True,
+        )
+
+    result = runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+        archive_legacy_state=True,
+    )
+
+    assert result == "initialized:legacy-state-imported"
+    archives = list(config.state_directory.glob("state.json.legacy.*"))
+    assert len(archives) == 1
+    assert json.loads(archives[0].read_text()) == legacy
+    scheduler = runner.state_store.load().scheduler
+    assert scheduler.last_success_at == datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.last_full_a_at == datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.last_full_b_at == datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    assert scheduler.pending_slot is Slot.B
+
+
+def test_low_space_during_transfer_sends_throttled_storage_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    free = 40 * 1024**3
+    alerts = []
+    monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: free)
+    runner.alerts.storage_alert = lambda value, timestamp: alerts.append((value, timestamp))
+
+    assert runner._validated_free_space(config.storage_mountpoint, now) == free
+    assert alerts == [(free, now)]
+
+========================================================================================
+FILE: tests/test_scheduler.py
+BLOB SHA: 3020f9ccbdbf0d42b5a97806f2ca8669f8c7e290
+========================================================================================
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from iphone_backup.models import SchedulerState, Slot
+from iphone_backup.scheduler import (
+    add_calendar_months,
+    daily_alert_allowed,
+    full_backup_overdue,
+    plan_next_backup,
+    set_pending_slot,
+)
+
+
+def dt(day: int, month: int = 12) -> datetime:
+    return datetime(2026, month, day, 12, 0, tzinfo=timezone.utc)
+
+
+def test_first_run_is_full_a() -> None:
+    plan = plan_next_backup(SchedulerState(), dt(16))
+    assert plan.due
+    assert plan.slot is Slot.A
+    assert plan.full
+
+
+def test_after_full_a_next_slot_is_incremental_b_until_stagger_date() -> None:
+    state = SchedulerState(
+        last_success_at=dt(16),
+        last_full_a_at=dt(16),
+        last_slot=Slot.A,
+    )
+    before = plan_next_backup(state, dt(20))
+    assert not before.due
+    due = plan_next_backup(state, dt(21))
+    assert due.due
+    assert due.slot is Slot.B
+    assert due.full
+
+
+def test_full_a_repeats_after_three_calendar_months() -> None:
+    start = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    assert add_calendar_months(start, 3) == datetime(2026, 4, 30, 12, 0, tzinfo=timezone.utc)
+    state = SchedulerState(
+        last_success_at=start + timedelta(days=5),
+        last_full_a_at=start,
+        last_full_b_at=start + timedelta(days=5),
+        last_slot=Slot.B,
+    )
+    due = plan_next_backup(state, datetime(2026, 4, 30, 12, 0, tzinfo=timezone.utc))
+    assert due.slot is Slot.A
+    assert due.full
+
+
+def test_pending_slot_is_retried_after_missed_device_window() -> None:
+    state = SchedulerState(
+        last_success_at=dt(1),
+        last_full_a_at=dt(1),
+        last_slot=Slot.A,
+        pending_slot=Slot.B,
+    )
+    plan = plan_next_backup(state, dt(20))
+    assert plan.slot is Slot.B
+    assert plan.due
+
+
+def test_success_interval_is_measured_from_last_success() -> None:
+    state = SchedulerState(
+        last_success_at=dt(10),
+        last_full_a_at=dt(1),
+        last_slot=Slot.B,
+    )
+    assert not plan_next_backup(state, dt(14)).due
+    assert plan_next_backup(state, dt(15)).due
+
+
+def test_full_backup_alert_is_strictly_after_ten_days() -> None:
+    state = SchedulerState(last_full_a_at=dt(1))
+    assert not full_backup_overdue(state, dt(11))
+    assert full_backup_overdue(state, dt(12))
+
+
+def test_daily_alert_throttle_uses_local_calendar_day() -> None:
+    previous = datetime(2026, 12, 16, 22, 30, tzinfo=timezone.utc)
+    same_local_day = datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc)
+    next_local_day = datetime(2026, 12, 16, 23, 30, tzinfo=timezone.utc)
+    assert not daily_alert_allowed(previous, same_local_day, "Europe/Brussels")
+    assert daily_alert_allowed(previous, next_local_day, "Europe/Brussels")
+
+
+def test_naive_current_time_is_rejected() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        plan_next_backup(SchedulerState(), datetime(2026, 12, 16, 12, 0))
+
+
+def test_set_pending_slot_preserves_success_history() -> None:
+    state = SchedulerState(last_success_at=dt(1), last_slot=Slot.A)
+    updated = set_pending_slot(state, Slot.B)
+    assert updated.pending_slot is Slot.B
+    assert updated.last_success_at == state.last_success_at
+    assert updated.last_slot is Slot.A
+
+========================================================================================
+FILE: tests/test_settings_audit.py
+BLOB SHA: ac18f8ca43f734eb7d5743553180fb1b02eeaa34
+========================================================================================
+import fcntl
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.settings_audit import (
+    SettingsAudit,
+    SettingsAuditError,
+    compare_settings,
+    filter_settings_inventory,
+)
+
+
+def test_inventory_keeps_only_allowlisted_paths_and_hashes() -> None:
+    entries = {
+        "HomeDomain/Library/Preferences/com.example.app.plist": "a" * 64,
+        "RootDomain/Library/Preferences/global.plist": "b" * 64,
+        "AppDomain/com.example.app/file.dat": "c" * 64,
+    }
+    filtered = filter_settings_inventory(entries)
+    assert len(filtered) == 2
+    assert "AppDomain/com.example.app/file.dat" not in filtered
+
+
+def test_inventory_rejects_path_traversal_and_invalid_hash() -> None:
+    with pytest.raises(SettingsAuditError, match="path traversal"):
+        filter_settings_inventory({
+            "HomeDomain/Library/Preferences/../../secret": "a" * 64
+        })
+    with pytest.raises(SettingsAuditError, match="invalid SHA-256"):
+        filter_settings_inventory({
+            "HomeDomain/Library/Preferences/settings.plist": "not-a-hash"
+        })
+
+
+def test_compare_settings_reports_added_modified_and_removed() -> None:
+    old = {
+        "a": "a" * 64,
+        "b": "b" * 64,
+    }
+    new = {
+        "a": "c" * 64,
+        "c": "d" * 64,
+    }
+    changes = compare_settings(old, new)
+    assert [(item["path"], item["change"]) for item in changes] == [
+        ("a", "modified"),
+        ("b", "removed"),
+        ("c", "added"),
+    ]
+
+
+def test_capture_writes_hash_only_snapshot_and_dated_log(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first_uuid = str(uuid4())
+    second_uuid = str(uuid4())
+    path = "HomeDomain/Library/Preferences/com.example.settings.plist"
+
+    assert audit.capture({path: "a" * 64}, generation_uuid=first_uuid, captured_at=now) == []
+    changes = audit.capture({path: "b" * 64}, generation_uuid=second_uuid, captured_at=now)
+    assert len(changes) == 1
+    assert changes[0]["change"] == "modified"
+
+    snapshot = json.loads(audit.snapshot_path.read_text())
+    assert snapshot["entries"][path] == "b" * 64
+    log = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert len(log) == 2
+    assert log[1]["generation_uuid"] == second_uuid
+    assert log[1]["changes"][0]["previous_sha256"] == "a" * 64
+    assert "preference_value" not in audit.log_path.read_text()
+
+
+def test_capture_rejects_naive_timestamp(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    with pytest.raises(SettingsAuditError, match="timezone-aware"):
+        audit.capture({}, generation_uuid=str(uuid4()), captured_at=datetime(2026, 12, 16))
+
+
+def test_capture_is_idempotent_for_same_generation_after_interrupted_snapshot(
+    tmp_path: Path,
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    path = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({path: "a" * 64}, generation_uuid=generation, captured_at=now)
+    audit.capture({path: "a" * 64}, generation_uuid=generation, captured_at=now)
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert len(records) == 1
+
+
+def test_interrupted_snapshot_write_is_reconciled_before_next_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first, interrupted, next_generation = str(uuid4()), str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+
+    real_atomic_write = audit_module.atomic_write_json
+
+    def fail_snapshot(path: Path, value: dict, *, mode: int = 0o600) -> None:
+        if Path(path) == audit.snapshot_path:
+            raise OSError("simulated snapshot disk error")
+        real_atomic_write(path, value, mode=mode)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", fail_snapshot)
+    with pytest.raises(SettingsAuditError, match="persist settings snapshot"):
+        audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", real_atomic_write)
+    changes = audit.capture({pref: "c" * 64}, generation_uuid=next_generation, captured_at=now)
+
+    assert len(changes) == 1
+    assert changes[0]["previous_sha256"] == "b" * 64
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert records[-1]["generation_uuid"] == next_generation
+    assert records[-1]["changes"][0]["previous_sha256"] == "b" * 64
+
+
+def test_interrupted_partial_audit_log_tail_is_discarded_before_next_append(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    first, second = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    with audit.log_path.open("ab") as stream:
+        stream.write(b'{"schema_version":1,"generation_uuid":"partial')
+        stream.flush()
+
+    audit.capture({pref: "b" * 64}, generation_uuid=second, captured_at=now)
+
+    records = [json.loads(line) for line in audit.log_path.read_text().splitlines()]
+    assert [record["generation_uuid"] for record in records] == [first, second]
+    assert records[-1]["changes"][0]["previous_sha256"] == "a" * 64
+
+
+def test_retry_for_same_generation_rejects_changed_inventory_and_preserves_baseline(
+    tmp_path: Path,
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    original = "a" * 64
+    changed = "b" * 64
+
+    audit.capture({pref: original}, generation_uuid=generation, captured_at=now)
+    snapshot_before = audit.snapshot_path.read_bytes()
+    log_before = audit.log_path.read_bytes()
+
+    with pytest.raises(SettingsAuditError, match="different inventory"):
+        audit.capture({pref: changed}, generation_uuid=generation, captured_at=now)
+
+    assert audit.snapshot_path.read_bytes() == snapshot_before
+    assert audit.log_path.read_bytes() == log_before
+    snapshot = json.loads(audit.snapshot_path.read_text())
+    assert snapshot["entries"][pref] == original
+
+
+def test_capture_creates_a_new_audit_directory_before_reconciliation(tmp_path: Path) -> None:
+    audit_dir = tmp_path / "state" / "settings-audit"
+    audit_dir.parent.mkdir()
+    audit = SettingsAudit(audit_dir)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+
+    audit.capture(
+        {pref: "a" * 64},
+        generation_uuid=str(uuid4()),
+        captured_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+    )
+
+    assert audit_dir.is_dir()
+    assert audit.log_path.is_file()
+    assert audit.snapshot_path.is_file()
+
+
+def test_reconciliation_rejects_malformed_latest_complete_record(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture(
+        {pref: "a" * 64},
+        generation_uuid=generation,
+        captured_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+    )
+    record = json.loads(audit.log_path.read_text().splitlines()[-1])
+    record["schema_version"] = 999
+    audit.log_path.write_text(json.dumps(record) + "\n")
+
+    with pytest.raises(SettingsAuditError, match="invalid schema"):
+        audit.capture(
+            {pref: "b" * 64},
+            generation_uuid=str(uuid4()),
+            captured_at=datetime(2026, 12, 17, 8, 5, tzinfo=timezone.utc),
+        )
+
+
+def test_audit_log_rotates_into_bounded_segments_without_losing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SettingsAudit, "MAX_LOG_SEGMENT_BYTES", 700)
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    first, second = str(uuid4()), str(uuid4())
+
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    audit.capture({pref: "b" * 64}, generation_uuid=second, captured_at=now)
+
+    archives = sorted(tmp_path.glob("settings-changes-*.jsonl"))
+    assert len(archives) == 1
+    assert len(audit._read_log_records()) == 2
+    assert audit._record_for_generation(first) is not None
+    assert audit._record_for_generation(second) is not None
+
+
+def test_interrupted_snapshot_write_can_retry_same_generation_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    first, interrupted = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    real_atomic_write = audit_module.atomic_write_json
+
+    def fail_snapshot(path: Path, value: dict, *, mode: int = 0o600) -> None:
+        if Path(path) == audit.snapshot_path:
+            raise OSError("simulated snapshot disk error")
+        real_atomic_write(path, value, mode=mode)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", fail_snapshot)
+    with pytest.raises(SettingsAuditError, match="persist settings snapshot"):
+        audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+
+    monkeypatch.setattr(audit_module, "atomic_write_json", real_atomic_write)
+    retried_changes = audit.capture(
+        {pref: "b" * 64}, generation_uuid=interrupted, captured_at=now
+    )
+
+    snapshot = json.loads(audit.snapshot_path.read_text())
+    assert snapshot["generation_uuid"] == interrupted
+    assert snapshot["entries"][pref] == "b" * 64
+    records = audit._read_log_records()
+    assert [record["generation_uuid"] for record in records] == [first, interrupted]
+    assert retried_changes[0]["previous_sha256"] == "a" * 64
+
+
+def test_incomplete_audit_record_preserves_last_good_snapshot_and_is_idempotent(
+    tmp_path: Path
+) -> None:
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    first, second = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+    snapshot_before = audit.snapshot_path.read_bytes()
+
+    audit.capture_failure(
+        generation_uuid=second,
+        slot="A",
+        captured_at=now + timedelta(days=1),
+        error_type="SettingsInventoryError",
+    )
+    audit.capture_failure(
+        generation_uuid=second,
+        slot="A",
+        captured_at=now + timedelta(days=1),
+        error_type="SettingsInventoryError",
+    )
+
+    assert audit.snapshot_path.read_bytes() == snapshot_before
+    records = audit._read_log_records()
+    assert len(records) == 2
+    assert records[-1]["status"] == "incomplete"
+    assert records[-1]["error_type"] == "SettingsInventoryError"
+    assert audit.capture(
+        {pref: "b" * 64},
+        generation_uuid=second,
+        captured_at=now + timedelta(days=1),
+    ) == []
+    assert audit.snapshot_path.read_bytes() == snapshot_before
+
+
+
+def test_retry_resynchronizes_existing_log_record_before_marking_audit_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    first, interrupted = str(uuid4()), str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    audit.capture({pref: "a" * 64}, generation_uuid=first, captured_at=now)
+
+    log_info = audit.log_path.stat()
+    real_fsync = audit_module.os.fsync
+    failed = False
+
+    def fail_append_file_sync(fd: int) -> None:
+        nonlocal failed
+        info = os.fstat(fd)
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if (
+            not failed
+            and (info.st_dev, info.st_ino) == (log_info.st_dev, log_info.st_ino)
+            and (flags & os.O_ACCMODE) == os.O_WRONLY
+        ):
+            failed = True
+            raise OSError("simulated audit append fsync failure")
+        real_fsync(fd)
+
+    import os
+    monkeypatch.setattr(audit_module.os, "fsync", fail_append_file_sync)
+    with pytest.raises(SettingsAuditError, match="cannot append settings audit log"):
+        audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+    assert failed
+
+    monkeypatch.setattr(audit_module.os, "fsync", real_fsync)
+    log_info = audit.log_path.stat()
+    directory_info = audit.state_directory.stat()
+    synced_log = False
+    synced_directory = False
+
+    def record_retry_barriers(fd: int) -> None:
+        nonlocal synced_log, synced_directory
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (log_info.st_dev, log_info.st_ino):
+            synced_log = True
+        if (info.st_dev, info.st_ino) == (directory_info.st_dev, directory_info.st_ino):
+            synced_directory = True
+        real_fsync(fd)
+
+    monkeypatch.setattr(audit_module.os, "fsync", record_retry_barriers)
+    changes = audit.capture({pref: "b" * 64}, generation_uuid=interrupted, captured_at=now)
+
+    assert synced_log
+    assert synced_directory
+    assert changes[0]["previous_sha256"] == "a" * 64
+    records = audit._read_log_records()
+    assert [record["generation_uuid"] for record in records] == [first, interrupted]
+
+
+def test_oversized_snapshot_is_recorded_incomplete_and_future_capture_continues(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    oversized = {
+        f"HomeDomain/Library/Preferences/{index:06d}-{'x' * 110}.plist": "a" * 64
+        for index in range(90000)
+    }
+    oversized_generation = str(uuid4())
+    assert audit.capture(oversized, generation_uuid=oversized_generation) == []
+    incomplete = audit.record_for_generation(oversized_generation)
+    assert incomplete is not None
+    assert incomplete["status"] == "incomplete"
+    assert "8 MiB" in incomplete["failure_reason"]
+    assert not audit.snapshot_path.exists()
+
+    small_generation = str(uuid4())
+    pref = "HomeDomain/Library/Preferences/settings.plist"
+    assert audit.capture({pref: "b" * 64}, generation_uuid=small_generation) == []
+    assert json.loads(audit.snapshot_path.read_text())["entries"][pref] == "b" * 64
+
+
+def test_incomplete_record_schema_is_checked_by_all_idempotent_entry_points(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    generation = str(uuid4())
+    audit._ensure_state_directory()
+    audit._append_log({
+        "schema_version": 1,
+        "status": "incomplete",
+        "generation_uuid": generation,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.record_for_generation(generation)
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.capture_failure(
+            generation_uuid=generation,
+            slot="A",
+            captured_at=datetime.now(timezone.utc),
+            error_type="InventoryError",
+        )
+    with pytest.raises(SettingsAuditError, match="incomplete settings audit record"):
+        audit.capture(
+            {"HomeDomain/Library/Preferences/settings.plist": "a" * 64},
+            generation_uuid=generation,
+        )
+
+
+def test_audit_directory_fsync_failure_is_classified_as_settings_audit_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import iphone_backup.settings_audit as audit_module
+
+    audit = SettingsAudit(tmp_path / "settings-audit")
+    generation = str(uuid4())
+    audit.capture({}, generation_uuid=generation)
+    directory_info = audit.state_directory.stat()
+    real_fsync = audit_module.os.fsync
+
+    def fail_directory_sync(fd: int) -> None:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (directory_info.st_dev, directory_info.st_ino):
+            raise OSError("simulated log directory fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(audit_module.os, "fsync", fail_directory_sync)
+    with pytest.raises(SettingsAuditError, match="sync settings audit directory"):
+        audit.record_for_generation(generation)
+
+========================================================================================
+FILE: tests/test_settings_inventory.py
+BLOB SHA: ec4cca81f0251443e7912b221510317b8f18c82a
+========================================================================================
+import hashlib
+from contextlib import nullcontext
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.settings_inventory import (
+    PyiosbackupSettingsInventory,
+    SettingsInventoryError,
+)
+
+
+class FakeEntry:
+    def __init__(self, domain, relative_path, content=b"settings"):
+        self.domain = domain
+        self.relative_path = relative_path
+        self.content = content
+
+    def read_bytes(self):
+        if isinstance(self.content, Exception):
+            raise self.content
+        return self.content
+
+
+class FakeBackup:
+    def __init__(self, entries):
+        self.entries = entries
+
+    def iter_files(self):
+        return iter(self.entries)
+
+
+class FakeVerifier:
+    def __init__(self, backup):
+        self.backup = backup
+
+    def open_backup(self, path, device_udid):
+        assert device_udid == "device-1"
+        return nullcontext(self.backup)
+
+
+def test_inventory_hashes_only_identifiable_settings_artifacts(tmp_path: Path) -> None:
+    entries = [
+        FakeEntry("HomeDomain", "Library/Preferences/com.apple.foo.plist", b"home"),
+        FakeEntry("RootDomain", "Library/ConfigurationProfiles/profile.plist", b"profile"),
+        FakeEntry("AppDomain-com.example.app", "Library/Preferences/settings.plist", b"app"),
+        FakeEntry("MediaDomain", "Library/Preferences/ignored.plist", b"media"),
+        FakeEntry("HomeDomain", "Library/Caches/cache.db", b"cache"),
+    ]
+    inventory = PyiosbackupSettingsInventory(FakeVerifier(FakeBackup(entries)))
+    result = inventory.inventory(tmp_path / "backup", "device-1")
+
+    assert len(result) == 3
+    assert result["HomeDomain/Library/Preferences/com.apple.foo.plist"] == hashlib.sha256(b"home").hexdigest()
+    assert result["RootDomain/Library/ConfigurationProfiles/profile.plist"] == hashlib.sha256(b"profile").hexdigest()
+    assert result["AppDomain-com.example.app/Library/Preferences/settings.plist"] == hashlib.sha256(b"app").hexdigest()
+
+
+def test_inventory_fails_closed_when_settings_file_cannot_be_decrypted(tmp_path: Path) -> None:
+    entries = [
+        FakeEntry("HomeDomain", "Library/Preferences/settings.plist", ValueError("decryption failed"))
+    ]
+    inventory = PyiosbackupSettingsInventory(FakeVerifier(FakeBackup(entries)))
+    with pytest.raises(SettingsInventoryError, match="cannot decrypt settings artifact"):
+        inventory.inventory(tmp_path / "backup", "device-1")
