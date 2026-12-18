@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -14,7 +14,7 @@ from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
 
 
-ALERT_CLASSES = ("storage", "backup_age", "operational")
+ALERT_CLASSES = ("storage", "backup_age", "full_refresh", "operational")
 
 
 class AlertService:
@@ -138,19 +138,41 @@ class AlertService:
         *,
         priority: int = 3,
         title: str = "iPhone backup maintenance warning",
+        cooldowns: dict[str, timedelta] | None = None,
     ):
         """Send each class to channels whose own daily slot is still available."""
         if not messages:
             return []
         deliveries = self._channel_deliveries()
         local_date = now.astimezone(self.timezone).date()
+        cooldowns = cooldowns or {}
         groups: dict[frozenset[str], set[str]] = {}
         for channel, channel_deliveries in deliveries.items():
-            due = frozenset(
-                kind for kind in messages
-                if kind not in channel_deliveries
-                or channel_deliveries[kind].astimezone(self.timezone).date() != local_date
+            daily_already_sent = any(
+                kind in channel_deliveries
+                and channel_deliveries[kind].astimezone(self.timezone).date() == local_date
+                for kind in ("storage", "backup_age", "operational")
             )
+            due_kinds = set()
+            for kind in messages:
+                last_sent = channel_deliveries.get(kind)
+                if kind in cooldowns:
+                    due_now = (
+                        last_sent is None
+                        or now.astimezone(timezone.utc) - last_sent.astimezone(timezone.utc) >= cooldowns[kind]
+                    )
+                else:
+                    due_now = (
+                        last_sent is None
+                        or last_sent.astimezone(self.timezone).date() != local_date
+                    )
+                # A non-daily full-refresh notice must not create a second
+                # same-day notification after a daily maintenance warning.
+                if kind == "full_refresh" and daily_already_sent:
+                    due_now = False
+                if due_now:
+                    due_kinds.add(kind)
+            due = frozenset(due_kinds)
             if due:
                 groups.setdefault(due, set()).add(channel)
 
