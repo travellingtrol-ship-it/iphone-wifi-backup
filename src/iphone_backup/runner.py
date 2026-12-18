@@ -665,7 +665,12 @@ class BackupRunner:
             state = self.state_store.load()
             free = available_bytes(self.config.storage_mountpoint)
             storage = assess_storage(free, state, now, self.config.timezone_name, min_free_bytes=self.config.min_free_bytes, alert_free_bytes=self.config.alert_free_bytes)
-            alert_results = self.alerts.daily_alert(free, now)
+            try:
+                alert_results = self.alerts.daily_alert(free, now)
+            except Exception:
+                # Alert state or delivery failures must never block a safe backup.
+                self.logger.exception("maintenance alert evaluation failed; backup scheduling continues")
+                alert_results = []
             for channel_result in alert_results:
                 if not channel_result.delivered:
                     self.logger.error("alert delivery failed for channel %s", channel_result.channel)
@@ -677,10 +682,13 @@ class BackupRunner:
                 retry_state = self.retry_state.load()
             except RetryStateError as exc:
                 self.logger.critical("retry state is corrupt or unsafe: %s", exc)
-                self.alerts.operational_alert(
-                    "The backup retry state is corrupt or unsafe. Operator attention is required.",
-                    now,
-                )
+                try:
+                    self.alerts.operational_alert(
+                        "The backup retry state is corrupt or unsafe. Operator attention is required.",
+                        now,
+                    )
+                except Exception:
+                    self.logger.exception("could not deliver retry-state operator alert")
                 return "needs-operator:retry-state"
             if (
                 retry_state.last_failure_at is not None
@@ -694,12 +702,15 @@ class BackupRunner:
                 retry_state = RetryState()
             if retry_state.next_retry_at is not None and now < retry_state.next_retry_at:
                 if retry_state.attempts >= 3:
-                    self.alerts.operational_alert(
-                        f"Repeated backup failures ({retry_state.attempts} attempts). "
-                        f"Last error: {retry_state.last_error or 'unknown'}. "
-                        f"Next retry is scheduled for {retry_state.next_retry_at.isoformat()}.",
-                        now,
-                    )
+                    try:
+                        self.alerts.operational_alert(
+                            f"Repeated backup failures ({retry_state.attempts} attempts). "
+                            f"Last error: {retry_state.last_error or 'unknown'}. "
+                            f"Next retry is scheduled for {retry_state.next_retry_at.isoformat()}.",
+                            now,
+                        )
+                    except Exception:
+                        self.logger.exception("could not deliver repeated-failure warning")
                 self.logger.warning(
                     "backup retry backoff active until %s after %s failed attempts",
                     retry_state.next_retry_at.isoformat(),
