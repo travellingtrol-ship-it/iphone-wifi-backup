@@ -13,10 +13,77 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from bpylist2 import archiver
+from pyiosbackup.backup import Backup
+from pyiosbackup.manifest_dbs.manifest_db_interface import ManifestDb
 from .models import VerificationEvidence, VerificationLevel
 
 
 IN_PROGRESS_MARKER_NAME = ".iphone-backup-in-progress.json"
+
+
+
+class _InMemoryManifestDb(ManifestDb):
+    """Public ManifestDb adapter backed by sqlite3's in-memory deserialize API."""
+
+    NAME = "Manifest.db"
+
+    def __init__(self, path: Path, connection: sqlite3.Connection):
+        super().__init__(path)
+        self.connection = connection
+
+    @classmethod
+    def from_path(cls, path: Path, manifest, keybag):
+        raise NotImplementedError("the verifier constructs this adapter only from an in-memory database")
+
+    @staticmethod
+    def _decode_row(row: sqlite3.Row) -> dict:
+        archive_obj = archiver.unarchive(row["file"])
+        encryption_key = (
+            archive_obj.decode("EncryptionKey").NSdata
+            if "EncryptionKey" in archive_obj.object else b""
+        )
+        return {
+            "file_id": row["fileID"],
+            "domain": row["domain"],
+            "relative_path": archive_obj.decode("RelativePath"),
+            "last_modified": datetime.fromtimestamp(archive_obj.object["LastModified"], timezone.utc),
+            "created": datetime.fromtimestamp(archive_obj.object["Birth"], timezone.utc),
+            "last_status_change": datetime.fromtimestamp(archive_obj.object["LastStatusChange"], timezone.utc),
+            "size": archive_obj.object["Size"],
+            "mode": archive_obj.object["Mode"],
+            "group_id": archive_obj.object["GroupID"],
+            "user_id": archive_obj.object["UserID"],
+            "encryption_key": encryption_key,
+        }
+
+    def get_metadata_by_id(self, file_id: str):
+        row = self.connection.execute(
+            "SELECT fileID, domain, relativePath, file FROM Files WHERE fileID = ?",
+            (file_id,),
+        ).fetchone()
+        if row is None:
+            from pyiosbackup.exceptions import MissingEntryError
+            raise MissingEntryError()
+        return self._decode_row(row)
+
+    def get_metadata_by_domain_and_path(self, domain: str, relative_path: str):
+        row = self.connection.execute(
+            "SELECT fileID, domain, relativePath, file FROM Files WHERE domain = ? AND relativePath = ?",
+            (domain, relative_path),
+        ).fetchone()
+        if row is None:
+            from pyiosbackup.exceptions import MissingEntryError
+            raise MissingEntryError()
+        return self._decode_row(row)
+
+    def get_all_entries(self):
+        rows = self.connection.execute(
+            "SELECT fileID, domain, relativePath, file FROM Files ORDER BY relativePath"
+        )
+        for row in rows:
+            yield self._decode_row(row)
+
 
 
 class VerificationError(RuntimeError):
@@ -168,13 +235,12 @@ class EncryptedBackupVerifier:
         self._validate_status(status, expected_udid)
 
         password = self._password()
-        manifest_db = None
+        connection = None
         try:
             from packaging.version import Version
             from pyiosbackup.backup import Backup
             from pyiosbackup.keybag import Keybag
             from pyiosbackup.manifest_dbs.mbdb import ManifestDbMbdb
-            from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
             from pyiosbackup.manifest_plist import ManifestPlist
 
             parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
@@ -185,18 +251,12 @@ class EncryptedBackupVerifier:
                     decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
                 connection = self._new_manifest_connection()
                 connection.row_factory = sqlite3.Row
-                try:
-                    if not hasattr(connection, "deserialize"):
-                        raise VerificationError(
-                            "Python SQLite lacks in-memory database deserialization; refusing plaintext disk fallback"
-                        )
-                    connection.deserialize(decrypted)
-                    manifest_db = ManifestDbSqlite3.__new__(ManifestDbSqlite3)
-                    manifest_db.path = backup_directory / "Manifest.db"
-                    manifest_db._conn = connection
-                except BaseException:
-                    connection.close()
-                    raise
+                if not hasattr(connection, "deserialize"):
+                    raise VerificationError(
+                        "Python SQLite lacks in-memory database deserialization; refusing plaintext disk fallback"
+                    )
+                connection.deserialize(decrypted)
+                manifest_db = _InMemoryManifestDb(backup_directory / "Manifest.db", connection)
             else:
                 manifest_db = ManifestDbMbdb.from_path(
                     backup_directory / ManifestDbMbdb.NAME, parsed_manifest, keybag
@@ -206,12 +266,10 @@ class EncryptedBackupVerifier:
             if backup.target_identifier.casefold() != expected_udid.casefold():
                 raise VerificationError("decrypted backup manifest identifies a different iPhone")
         except VerificationError:
-            connection = getattr(manifest_db, "_conn", None)
             if connection is not None:
                 connection.close()
             raise
         except Exception as exc:
-            connection = getattr(manifest_db, "_conn", None)
             if connection is not None:
                 connection.close()
             # Avoid propagating library exception text that might include sensitive metadata.
@@ -222,7 +280,6 @@ class EncryptedBackupVerifier:
         try:
             yield backup
         finally:
-            connection = getattr(manifest_db, "_conn", None)
             if connection is not None:
                 connection.close()
 
