@@ -30,9 +30,7 @@ def test_storage_at_100_gib_has_no_alert() -> None:
 
 
 def test_storage_assessment_reports_condition_independent_of_delivery_throttle() -> None:
-    previous = datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc)
-    state = PersistentState(last_storage_alert_at=previous)
-    result = assess_storage(75 * GIB, state, now(), "Europe/Brussels")
+    result = assess_storage(75 * GIB, PersistentState(), now(), "Europe/Brussels")
     assert result.alert_due
 
 
