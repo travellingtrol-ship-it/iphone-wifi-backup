@@ -51,6 +51,7 @@ class BackupConfig:
     min_free_bytes: int
     alert_free_bytes: int
     notifications: NotificationConfig
+    initial_full_backup_estimate_bytes: int = 350 * 1024**3
 
     @classmethod
     def load(cls, path: Path) -> "BackupConfig":
@@ -74,7 +75,7 @@ class BackupConfig:
             return value
 
         device = section("device", {"udid"})
-        storage = section("storage", {"filesystem_uuid", "mountpoint", "backup_root", "min_free_gib", "alert_free_gib"})
+        storage = section("storage", {"filesystem_uuid", "mountpoint", "backup_root", "min_free_gib", "alert_free_gib", "initial_full_estimate_gib"})
         paths = section("paths", {"state_directory", "lock_path"})
         tools = section("tools", {"pymobiledevice3", "secret_tool", "keyring_service"})
         schedule = section("schedule", {
@@ -242,6 +243,7 @@ class BackupConfig:
 
         min_free = positive_integer(storage, "min_free_gib", 50) * 1024**3
         alert_free = positive_integer(storage, "alert_free_gib", 100) * 1024**3
+        initial_full_estimate = positive_integer(storage, "initial_full_estimate_gib", 350) * 1024**3
         if min_free <= 0 or alert_free <= min_free:
             raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
 
@@ -267,4 +269,5 @@ class BackupConfig:
             min_free_bytes=min_free,
             alert_free_bytes=alert_free,
             notifications=notification_config,
+            initial_full_backup_estimate_bytes=initial_full_estimate,
         )
