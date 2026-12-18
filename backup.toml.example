@@ -10,6 +10,8 @@ mountpoint = "/run/media/USER/FILESYSTEM_UUID"
 backup_root = "/run/media/USER/FILESYSTEM_UUID/iPhone-Backups"
 min_free_gib = 50
 alert_free_gib = 100
+# Conservative initial full-backup size estimate used before the first A/B anchor exists.
+initial_full_estimate_gib = 350
 
 [paths]
 state_directory = "~/.local/state/iphone-backup"
