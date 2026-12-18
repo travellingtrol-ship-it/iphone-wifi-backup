@@ -613,7 +613,7 @@ class InPlaceBackupUpdater:
             device_udid=self.config.device_udid,
             target_path=str(target_path),
             anchor_path=str(anchor_path) if anchor_path is not None else None,
-            previous_generation_uuid=previous_marker.generation_uuid if previous_marker and not full else None,
+            previous_generation_uuid=previous_marker.generation_uuid if previous_marker else None,
             candidate_generation_uuid=candidate_uuid,
             full_backup=full,
             phase="PREPARING",
