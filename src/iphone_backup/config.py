@@ -135,16 +135,6 @@ class BackupConfig:
         if not keyring_service.strip():
             raise ConfigurationError("tools.keyring_service must be non-empty")
 
-        for name, value in (
-            ("mountpoint", mountpoint),
-            ("backup_root", backup_root),
-            ("state_directory", state_dir),
-            ("lock_path", lock_path),
-            ("pymobiledevice3", executable),
-        ):
-            if not value.is_absolute():
-                raise ConfigurationError(f"{name} must be an absolute path")
-
         try:
             backup_root.absolute().relative_to(mountpoint.absolute())
         except ValueError as exc:
