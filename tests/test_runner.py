@@ -998,3 +998,76 @@ def test_deferred_storage_warning_uses_last_reading_if_ssd_disappears(
     runner._flush_pending_storage_warning(now, writer_stopped=True)
 
     assert sent == [(70 * 1024**3, now)]
+
+
+
+def test_pending_settings_audit_retries_transient_generation_errors_three_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    import iphone_backup.runner as runner_module
+    from iphone_backup.generation import GenerationError
+    from iphone_backup.models import PendingSettingsAudit, PersistentState
+    from iphone_backup.runner import BackupRunner
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    pending = PendingSettingsAudit(
+        generation_uuid=str(uuid4()),
+        active_path=str(tmp_path / "Backup-A" / "device"),
+        device_udid="device",
+        captured_at=now,
+    )
+
+    class FakeStateStore:
+        def __init__(self):
+            self.state = PersistentState(pending_settings_audit=pending)
+        def load(self):
+            return self.state
+        def update(self, updater):
+            self.state = updater(self.state)
+
+    class FakeSettingsAudit:
+        def __init__(self):
+            self.failures = []
+        def record_for_generation(self, generation_uuid):
+            return None
+        def capture_failure(self, **kwargs):
+            self.failures.append(kwargs)
+
+    store = FakeStateStore()
+    audit = FakeSettingsAudit()
+    runner = object.__new__(BackupRunner)
+    runner.state_store = store
+    runner.settings_audit = audit
+    runner.settings_inventory = SimpleNamespace(
+        inventory=lambda *args: (_ for _ in ()).throw(GenerationError("temporary manifest read failure"))
+    )
+    runner.logger = logging.getLogger("test-settings-audit-retry")
+    monkeypatch.setattr(
+        runner_module,
+        "read_marker",
+        lambda path: SimpleNamespace(generation_uuid=pending.generation_uuid, device_udid="device"),
+    )
+
+    assert not runner._complete_pending_settings_audit(now)
+    first = store.state.pending_settings_audit
+    assert first.attempts == 1
+    assert first.next_retry_at == now + timedelta(minutes=15)
+    assert audit.failures == []
+
+    assert not runner._complete_pending_settings_audit(now + timedelta(minutes=14))
+    assert store.state.pending_settings_audit.attempts == 1
+
+    second_time = now + timedelta(minutes=15)
+    assert not runner._complete_pending_settings_audit(second_time)
+    second = store.state.pending_settings_audit
+    assert second.attempts == 2
+    assert second.next_retry_at == second_time + timedelta(minutes=30)
+
+    third_time = now + timedelta(minutes=45)
+    assert runner._complete_pending_settings_audit(third_time)
+    assert store.state.pending_settings_audit is None
+    assert len(audit.failures) == 1
+    assert audit.failures[0]["error_type"] == "GenerationError"
