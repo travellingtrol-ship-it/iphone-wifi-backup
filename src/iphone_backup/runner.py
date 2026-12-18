@@ -111,6 +111,7 @@ class BackupRunner:
             self.verifier,
             free_space_probe=self._validated_free_space,
             logger=self.logger,
+            settings_inventory_callback=self.settings_inventory.inventory_from_backup,
         )
 
     def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
@@ -279,13 +280,28 @@ class BackupRunner:
             TransactionPhase.DONE,
         }
 
-    def _complete_latest_settings_audit(self, marker) -> None:
-        """Keep settings audit supplemental and never let it change backup success."""
+    def _complete_latest_settings_audit(
+        self,
+        marker,
+        inventory: dict[str, str] | None = None,
+        inventory_error: Exception | None = None,
+    ) -> None:
+        """Use the verifier's in-memory manifest for normal audits; keep audit failures supplemental."""
         if marker is None:
             return
         try:
-            self._complete_pending_settings_audit()
             pending = self.state_store.load().pending_settings_audit
+            if pending is not None and pending.generation_uuid != marker.generation_uuid:
+                if not self._complete_pending_settings_audit():
+                    self.settings_audit.capture_failure(
+                        generation_uuid=marker.generation_uuid,
+                        slot=marker.slot.value,
+                        captured_at=marker.created_at,
+                        error_type="PreviousAuditStillPending",
+                    )
+                    return
+                pending = self.state_store.load().pending_settings_audit
+
             if pending is None:
                 active_path = self.inplace_updater.last_committed_path
                 if active_path is None:
@@ -300,16 +316,35 @@ class BackupRunner:
                     lambda state: replace(state, pending_settings_audit=new_pending)
                     if state.pending_settings_audit is None else state
                 )
-                self._complete_pending_settings_audit()
-                return
-            if pending.generation_uuid != marker.generation_uuid:
-                # Keep the older pending identity and explicitly record this
-                # generation's audit as incomplete rather than overwrite it.
+                pending = self.state_store.load().pending_settings_audit
+
+            if pending is None or pending.generation_uuid != marker.generation_uuid:
+                raise SettingsAuditError("pending settings audit does not identify the committed generation")
+
+            if inventory_error is not None:
                 self.settings_audit.capture_failure(
                     generation_uuid=marker.generation_uuid,
                     slot=marker.slot.value,
                     captured_at=marker.created_at,
-                    error_type="PreviousAuditStillPending",
+                    error_type=type(inventory_error).__name__,
+                )
+            elif inventory is not None:
+                self.settings_audit.capture(
+                    inventory,
+                    generation_uuid=marker.generation_uuid,
+                    captured_at=marker.created_at,
+                )
+            else:
+                self._complete_pending_settings_audit()
+                return
+
+            record = self.settings_audit.record_for_generation(marker.generation_uuid)
+            if record is not None:
+                self.state_store.update(
+                    lambda state: replace(state, pending_settings_audit=None)
+                    if state.pending_settings_audit is not None
+                    and state.pending_settings_audit.generation_uuid == marker.generation_uuid
+                    else state
                 )
         except Exception:
             self.logger.exception(
@@ -629,7 +664,11 @@ class BackupRunner:
                     self.retry_state.clear()
                 except RetryStateError:
                     self.logger.exception("in-place backup recovered, but retry state could not be cleared")
-                self._complete_latest_settings_audit(self.inplace_updater.last_committed_marker)
+                self._complete_latest_settings_audit(
+                    self.inplace_updater.last_committed_marker,
+                    self.inplace_updater.last_settings_inventory,
+                    self.inplace_updater.last_settings_inventory_error,
+                )
                 return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
@@ -742,7 +781,11 @@ class BackupRunner:
                     self.retry_state.clear()
                 except RetryStateError:
                     self.logger.exception("backup committed, but retry state could not be cleared")
-                self._complete_latest_settings_audit(self.inplace_updater.last_committed_marker)
+                self._complete_latest_settings_audit(
+                    self.inplace_updater.last_committed_marker,
+                    self.inplace_updater.last_settings_inventory,
+                    self.inplace_updater.last_settings_inventory_error,
+                )
             return result
 
         except ShutdownIncompleteError as exc:
