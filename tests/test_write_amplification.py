@@ -88,16 +88,19 @@ class DeltaOnlyWriter:
         return 0
 
 
-def _generation(path: Path, slot: Slot, *, now: datetime, payload: bytes) -> None:
+def _generation(path: Path, slot: Slot, *, now: datetime, payload_size: int) -> None:
     path.mkdir(parents=True, exist_ok=True)
     for name, data in (
         ("Manifest.plist", b"manifest"),
         ("Manifest.db", b"database"),
         ("Info.plist", b"info"),
         ("Status.plist", b"status"),
-        ("large-existing-payload.bin", payload),
     ):
         (path / name).write_bytes(data)
+    # A sparse 300 GiB payload gives the test realistic file size without
+    # consuming 300 GiB of test-runner storage.
+    with (path / "large-existing-payload.bin").open("wb") as stream:
+        stream.truncate(payload_size)
     write_marker(
         path,
         GenerationMarker(
@@ -127,14 +130,13 @@ def _generation(path: Path, slot: Slot, *, now: datetime, payload: bytes) -> Non
     )
 
 
-def _inventory(root: Path, read_bytes) -> dict[str, tuple[int, int, int, str]]:
+def _inventory(root: Path) -> dict[str, tuple[int, int, int, int, int]]:
     result = {}
     for path in sorted(root.rglob("*")):
         if path.is_file():
             info = path.stat()
-            digest = hashlib.sha256(read_bytes(path)).hexdigest()
             result[str(path.relative_to(root))] = (
-                info.st_dev, info.st_ino, info.st_size, digest
+                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
             )
     return result
 
@@ -152,9 +154,9 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
 
     target = backup_root / "Backup-A" / DEVICE
     anchor = backup_root / "Backup-B" / DEVICE
-    large_payload = b"P" * (4 * 1024 * 1024)
-    _generation(target, Slot.A, now=now, payload=large_payload)
-    _generation(anchor, Slot.B, now=now, payload=large_payload)
+    large_payload_size = 300 * GIB
+    _generation(target, Slot.A, now=now, payload_size=large_payload_size)
+    _generation(anchor, Slot.B, now=now, payload_size=large_payload_size)
 
     store = StateStore(state_directory / "state.json")
     store.save(
@@ -194,7 +196,7 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     )
     monkeypatch.setattr("iphone_backup.inplace.PymobiledeviceBackupTool", DeltaOnlyWriter)
 
-    protected_before = _inventory(anchor, Path.read_bytes)
+    protected_before = _inventory(anchor)
     target_inode_before = target.stat().st_ino
     anchor_inode_before = anchor.stat().st_ino
     real_read_bytes = Path.read_bytes
@@ -296,8 +298,8 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     assert verifier.verified_paths == [anchor, target]
     assert target.stat().st_ino == target_inode_before
     assert anchor.stat().st_ino == anchor_inode_before
-    assert _inventory(anchor, real_read_bytes) == protected_before
-    assert (target / "large-existing-payload.bin").stat().st_size == len(large_payload)
+    assert _inventory(anchor) == protected_before
+    assert (target / "large-existing-payload.bin").stat().st_size == large_payload_size
     assert writes.get(str(target / "delta.bin"), 0) == DELTA_BYTES
     assert writes.get(str(target / "large-existing-payload.bin"), 0) == 0
 
