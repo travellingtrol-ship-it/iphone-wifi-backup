@@ -215,7 +215,7 @@ def test_quarterly_full_refresh_warning_has_30_day_cooldown(tmp_path: Path) -> N
     first = alerts.daily_alert(200 * 1024**3, now)
     assert len(first) == 2
     assert len(dispatcher.sent) == 1
-    assert "Quarterly full refresh" in dispatcher.sent[0].body
+    assert "Quarterly full refresh" in dispatcher.sent[0][0].body
 
     assert alerts.daily_alert(200 * 1024**3, now + timedelta(days=1)) == []
     assert len(dispatcher.sent) == 1
