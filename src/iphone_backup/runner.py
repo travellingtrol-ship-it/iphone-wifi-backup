@@ -595,6 +595,13 @@ class BackupRunner:
                 self.logger.critical(
                     "host transaction journal is missing while backup data exists; refusing automatic initialization"
                 )
+                try:
+                    self.alerts.operational_alert(
+                        "The host transaction journal is missing while backup data exists. Automatic initialization is blocked to protect existing generations.",
+                        now,
+                    )
+                except Exception:
+                    self.logger.exception("could not deliver missing-journal operator alert")
                 return "needs-operator:state-missing"
             # If the SSD cannot be validated, still report backup age and
             # materially overdue quarterly full refreshes. When it is available,
@@ -738,6 +745,13 @@ class BackupRunner:
         except ShutdownIncompleteError as exc:
             writer_stopped = False
             self.logger.critical("backup writer shutdown could not be proven; in-place target remains unavailable: %s", exc)
+            try:
+                self.alerts.operational_alert(
+                    f"Backup writer shutdown could not be confirmed; the target slot remains unavailable: {exc}",
+                    now,
+                )
+            except Exception:
+                self.logger.exception("could not deliver writer-shutdown operator alert")
             return "needs-operator:writer-shutdown"
         except InPlaceError as exc:
             self.logger.critical("in-place A/B update requires recovery or operator attention: %s", exc)
