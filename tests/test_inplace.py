@@ -123,9 +123,10 @@ def test_full_preflight_counts_reclaimable_older_slot_space(tmp_path: Path) -> N
         storage_guard=SimpleNamespace(),
         state_store=SimpleNamespace(),
         verifier=SimpleNamespace(),
-        free_space_probe=lambda path: 19 * gib,
+        free_space_probe=lambda path, now: 19 * gib,
         logger=logging.getLogger("test-in-place-preflight"),
     )
 
-    assert updater._full_preflight(anchor, target)
-    assert not updater._full_preflight(anchor, tmp_path / "missing-target")
+    now = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
+    assert updater._full_preflight(anchor, target, now)
+    assert not updater._full_preflight(anchor, tmp_path / "missing-target", now)
