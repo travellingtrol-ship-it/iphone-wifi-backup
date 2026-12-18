@@ -315,7 +315,7 @@ class InPlaceBackupUpdater:
         if marker.durability is None:
             raise InPlaceError("generation has no recorded filesystem durability evidence")
         evidence = self.verifier.verify(path)
-        if evidence.level.value not in {"payload-audit", "physical-restore"}:
+        if evidence.level.value not in {"payload_audit", "physical_restore"}:
             raise InPlaceError("generation does not meet the payload-audit verification level")
         return marker
 
@@ -475,7 +475,7 @@ class InPlaceBackupUpdater:
                 expected_transaction_id=marker.transaction_id,
             )
         else:
-            if marker.durability is None or marker.verification.level.value not in {"payload-audit", "physical-restore"}:
+            if marker.durability is None or marker.verification.level.value not in {"payload_audit", "physical_restore"}:
                 raise InPlaceError("new generation marker lacks payload-audit or durability evidence")
             updated_marker = marker
 
