@@ -404,8 +404,6 @@ class PersistentState:
     revision: int = 0
     scheduler: SchedulerState = field(default_factory=SchedulerState)
     transaction: TransactionRecord | None = None
-    last_storage_alert_at: datetime | None = None
-    last_full_backup_alert_at: datetime | None = None
     pending_settings_audit: PendingSettingsAudit | None = None
 
     def __post_init__(self) -> None:
@@ -424,8 +422,6 @@ class PersistentState:
             "revision": self.revision,
             "scheduler": self.scheduler.to_dict(),
             "transaction": self.transaction.to_dict() if self.transaction else None,
-            "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
-            "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
             "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
         }
 
@@ -448,8 +444,6 @@ class PersistentState:
             revision=revision,
             scheduler=SchedulerState.from_dict(scheduler_data),
             transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
-            last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
-            last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
             pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
         )
 
