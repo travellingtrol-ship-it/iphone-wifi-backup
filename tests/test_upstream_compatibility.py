@@ -7,10 +7,11 @@ from importlib.metadata import version
 from pathlib import Path
 
 from packaging.version import Version
+from bpylist2 import archiver
 from pyiosbackup.backup import Backup
 from pyiosbackup.keybag import Keybag
 from pyiosbackup.manifest_dbs.mbdb import ManifestDbMbdb
-from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
+from pyiosbackup.manifest_dbs.manifest_db_interface import ManifestDb
 from pyiosbackup.manifest_plist import ManifestPlist
 from pymobiledevice3.cli.backup import cli as backup_cli
 from pymobiledevice3.lockdown import get_mobdev2_lockdowns
@@ -27,15 +28,16 @@ def test_pinned_pyiosbackup_interfaces_import_and_support_manifest_adapter() -> 
     assert callable(Keybag.from_manifest)
     assert callable(ManifestDbMbdb.from_path)
     assert callable(ManifestPlist.from_path)
-    # The SQLite adapter currently uses these internals. Keep that dependency
-    # explicit and fail CI immediately if the pinned upstream interface changes.
-    assert callable(ManifestDbSqlite3)
-    assert hasattr(ManifestDbSqlite3, "__new__")
-    pyiosbackup_pin = next(
-        requirement for requirement in _project_metadata()["dependencies"]
-        if requirement.startswith("pyiosbackup==")
-    )
+    assert callable(ManifestDb)
+    assert callable(ManifestDb.get_all_entries)
+    assert callable(archiver.unarchive)
+    backup_parameters = inspect.signature(Backup).parameters
+    assert {"backup_path", "manifest_db", "manifest_plist", "status", "info", "keybag"} <= set(backup_parameters)
+    dependencies = _project_metadata()["dependencies"]
+    pyiosbackup_pin = next(requirement for requirement in dependencies if requirement.startswith("pyiosbackup=="))
+    bpylist2_pin = next(requirement for requirement in dependencies if requirement.startswith("bpylist2=="))
     assert Version(pyiosbackup_pin.split("==", 1)[1]) == Version(version("pyiosbackup"))
+    assert Version(bpylist2_pin.split("==", 1)[1]) == Version(version("bpylist2"))
 
 
 def test_pymobiledevice3_wifi_discovery_signature_is_compatible() -> None:
