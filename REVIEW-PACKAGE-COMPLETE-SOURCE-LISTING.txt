@@ -1,0 +1,120 @@
+IPHONE WI-FI BACKUP — COMPLETE SOURCE AND SCRIPT LISTING
+Exact source commit: 10c1bdd8e2741ab91edbf5b99809e886535b3336
+Repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+Branch: implementation/clean-rebuild-v1
+
+Each file below is reproduced verbatim, line by line, from the exact source commit. File boundaries and blob identifiers are included.
+
+========================================================================================
+FILE: .github/workflows/tests.yml
+BLOB SHA: d68aa2cc3e8f669cc33a33a97ffbd4b92d9aaa9f
+========================================================================================
+name: Python tests
+
+on:
+  push:
+    branches: [main, implementation/clean-rebuild-v1]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-rebuild-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install packaging and test tools
+        run: python -m pip install --upgrade pytest setuptools wheel
+      - name: Install clean rebuild package without device dependencies
+        run: python -m pip install --no-build-isolation --no-deps -e .
+      - name: Compile clean rebuild package
+        run: python -m compileall -q src tests
+      - name: Check module and console entry points
+        run: |
+          python -m iphone_backup --help
+          iphone-backup --help
+      - name: Run complete test suite
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q
+
+========================================================================================
+FILE: backup.env.example
+BLOB SHA: 2aa4808f5cdfcf23e396b8e05c610ea9d2ca420c
+========================================================================================
+# Copy to ~/.config/iphone-backup/backup.env and replace placeholders.
+# Keep the real file private (chmod 600); never commit it.
+IPHONE_BACKUP_MOUNT=/mnt/your-backup-ssd
+IPHONE_BACKUP_ROOT=/mnt/your-backup-ssd/iPhone-Backups
+IPHONE_BACKUP_UDID=00000000-0000-0000-0000-000000000000
+IPHONE_BACKUP_TIMEZONE=Etc/UTC
+IPHONE_BACKUP_VENV=/home/your-user/.venvs/iphone-backup
+IPHONE_BACKUP_PYTHON=/home/your-user/.venvs/iphone-backup/bin/python
+IPHONE_BACKUP_PMD=/home/your-user/.venvs/iphone-backup/bin/pymobiledevice3
+IPHONE_BACKUP_MOBDEV2_HOST=
+IPHONE_BACKUP_KEYRING_SERVICE=iphone-backup
+# These defaults make the first scheduled A backup full, then B full five days later.
+IPHONE_BACKUP_BASELINE_LAST_SUCCESS=2000-01-01T00:00:00+00:00
+IPHONE_BACKUP_BASELINE_LAST_SLOT=B
+IPHONE_BACKUP_BASELINE_LAST_FULL_A=
+IPHONE_BACKUP_BASELINE_LAST_FULL_B=
+
+========================================================================================
+FILE: backup.toml.example
+BLOB SHA: 07d171443c47ede762d3317f221a9f2289ac1fa2
+========================================================================================
+# Copy to ~/.config/iphone-backup/config.toml and replace the placeholders.
+# This file contains paths and identifiers only; encryption and push tokens stay in Secret Service.
+
+[device]
+udid = "REPLACE_WITH_IPHONE_UDID"
+
+[storage]
+filesystem_uuid = "REPLACE_WITH_EXTERNAL_SSD_FILESYSTEM_UUID"
+mountpoint = "/run/media/USER/FILESYSTEM_UUID"
+backup_root = "/run/media/USER/FILESYSTEM_UUID/iPhone-Backups"
+min_free_gib = 50
+alert_free_gib = 100
+
+[paths]
+state_directory = "~/.local/state/iphone-backup"
+lock_path = "~/.local/state/iphone-backup/runner.lock"
+
+[tools]
+pymobiledevice3 = "~/iphone-verify-env/bin/pymobiledevice3"
+secret_tool = "/usr/bin/secret-tool"
+keyring_service = "iphone-backup"
+
+[schedule]
+timezone = "Europe/Brussels"
+discovery_timeout_seconds = 8
+backup_timeout_seconds = 28800
+space_check_interval_seconds = 30
+graceful_stop_seconds = 30
+terminate_seconds = 10
+kill_reap_seconds = 10
+
+# Configure both delivery channels when ready.
+[notifications]
+# sendmail = "/usr/bin/msmtp"
+# email_sender = "backup-host@example.invalid"
+# email_recipient = "owner@example.invalid"
+# ntfy_server = "https://ntfy.example.invalid"
+# ntfy_topic = "private-topic-name"
+# ntfy_token_service = "iphone-backup-notifications"
+# ntfy_token_key = "ntfy-token"
+
+========================================================================================
+FILE: iphone-backup-launcher.sh
+BLOB SHA: 78bfecf5fc6c35b1ebc8570838c183e5313e1d04
+========================================================================================
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+: "${IPHONE_BACKUP_PYTHON:?Set IPHONE_BACKUP_PYTHON in backup.env}"
+exec "$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" "$@"
