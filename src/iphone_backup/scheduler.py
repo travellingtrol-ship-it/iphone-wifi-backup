@@ -22,8 +22,6 @@ class SchedulerPolicy:
             raise ValueError("full interval must be positive")
         if self.full_stagger.total_seconds() <= 0:
             raise ValueError("full stagger must be positive")
-        if self.full_backup_alert_after.total_seconds() <= 0:
-            raise ValueError("full-backup alert interval must be positive")
 
 
 @dataclass(frozen=True)
