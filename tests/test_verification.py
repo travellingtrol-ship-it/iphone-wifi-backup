@@ -314,3 +314,36 @@ def test_verifier_rejects_manifest_payload_size_mismatch(tmp_path: Path, monkeyp
     ))
     with pytest.raises(VerificationError, match="payload size mismatch"):
         verifier.verify(backup_path)
+
+
+
+def test_verifier_refuses_generation_with_in_progress_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "slot" / "device-1")
+    marker = backup_path.parent / ".iphone-backup-in-progress.json"
+    marker.write_text('{"transaction_id":"test"}', encoding="utf-8")
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("in-progress marker must be checked before keyring lookup"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="marked as being updated"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_can_audit_target_for_transaction_recovery_when_explicitly_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "slot" / "device-1")
+    (backup_path.parent / ".iphone-backup-in-progress.json").write_text(
+        '{"transaction_id":"test"}', encoding="utf-8"
+    )
+    install_pyiosbackup(monkeypatch)
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+    evidence = verifier.verify(backup_path, allow_in_progress=True)
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
