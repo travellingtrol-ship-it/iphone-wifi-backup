@@ -170,6 +170,54 @@ class AlertService:
                 self._record_channel_deliveries(now, successful)
         return all_results
 
+    def _backup_age_baseline(self, state, now: datetime) -> datetime | None:
+        """Start the ten-day clock once when no successful backup exists yet."""
+        if state.scheduler.last_success_at is not None:
+            return None
+        path = self.state_store.path.with_name("backup-age-baseline.json")
+        try:
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("backup-age baseline directory cannot be opened safely") from exc
+        try:
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                baseline = now.astimezone(self.timezone)
+                atomic_write_json(
+                    path,
+                    {"schema_version": 1, "started_at": baseline.isoformat()},
+                    mode=0o600,
+                )
+                return baseline
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+                raise RuntimeError("backup-age baseline must be a bounded single-link regular file")
+            fd = os.open(
+                path.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent_fd,
+            )
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("backup-age baseline changed while opening")
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise RuntimeError("backup-age baseline exceeds its size limit")
+        except RuntimeError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("backup-age baseline cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or set(data) != {"schema_version", "started_at"} or data["schema_version"] != 1:
+                raise RuntimeError("backup-age baseline has an unsupported schema")
+            return self._parse_timestamp(data["started_at"])
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise RuntimeError("backup-age baseline is malformed") from exc
+
     def daily_alert(self, free_bytes: int, now: datetime):
         """Evaluate storage and backup-age conditions without sharing their throttle slots."""
         state = self.state_store.load()
@@ -178,7 +226,7 @@ class AlertService:
             min_free_bytes=self.min_free_bytes,
             alert_free_bytes=self.alert_free_bytes,
         )
-        backup_age = assess_backup_age(state, now)
+        backup_age = assess_backup_age(state, now, baseline_at=self._backup_age_baseline(state, now))
         messages: dict[str, str] = {}
         if storage.alert_due:
             free_gib = free_bytes / GIB
