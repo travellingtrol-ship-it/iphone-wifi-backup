@@ -1,0 +1,73 @@
+PROJECT HANDOVER — GEMINI / CLAUDE INDEPENDENT REVIEW
+
+Review snapshot source commit: 5a576121440c229f6a6452c673e9ec07b605a542
+Repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+Implementation branch: implementation/claude-review-remediation
+Implementation PR: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/21
+PR 21 is a draft remediation PR based on implementation/clean-rebuild-v1.
+
+PROJECT PURPOSE
+
+Build a reliable encrypted local Wi-Fi backup system for an iPhone, running on Ubuntu and storing backups on an external SSD. It retains two independently identifiable A/B backup generations, discovers the paired iPhone over Wi-Fi, verifies backups, provides a restore workflow and warns about storage or missed backups. It has no cloud dependency.
+
+REQUIRED BEHAVIOUR
+
+1. Keep two generations: Backup-A/<UDID> and Backup-B/<UDID>.
+2. Run a successful verified backup every five days. The interval starts after success; device absence leaves the selected slot pending.
+3. Alternate A/B. The most recently successful generation is the protected recovery anchor. Only the older slot may be updated.
+4. Use incremental MobileBackup2 backups for ordinary runs. Schedule staggered quarterly full refreshes: A, then B five days later.
+5. Warn once daily if more than ten days pass without any successful verified backup. Incremental and full backups both reset this clock. A separate, non-daily reminder covers materially overdue quarterly full refreshes.
+6. Warn below 100 GiB free on the SSD. Below 50 GiB, postpone or stop the writer safely. Full refreshes require estimated data size plus reserve headroom.
+7. Retry device discovery when the iPhone is unavailable. Repeated writer or verification failures use bounded exponential backoff with jitter.
+8. Send email and iPhone push alerts independently. One channel's failure or missing configuration must not block backups or suppress the other channel's warning.
+9. Keep a dated, hash-only audit of selected settings/configuration artifacts. This audit is supplemental and must never block backup scheduling or commit.
+10. Verify encryption, device identity, Status.plist completion, the decrypted manifest, and existence/type/expected size of every manifest-listed payload.
+11. Provide an encrypted restore workflow. Do not claim physical restore testing until a real compatible-device restore succeeds.
+
+A/B SAFETY AND WRITE AMPLIFICATION
+
+The earlier copy-based design created a complete working copy for every incremental run. For a 300 GiB generation, that would add approximately 21.4 TiB (about 23.5 TB decimal) of avoidable writes per year at a five-day cadence.
+
+The remediation replaces that model with direct in-place updates to the older A/B slot. The latest successful slot remains protected and is independently verified before the other slot is touched. The target is durably marked as updating and is unavailable for restore until verification and commit complete. An interrupted or uncertain target is rebuilt full before reuse; the protected anchor remains untouched.
+
+The ordinary incremental path contains no whole-generation copy, reflink clone, hardlink copy, or full-payload content-hash pass. It checks payload paths and sizes and performs filesystem durability barriers without reading every payload. The planned eight staggered quarterly full refreshes represent about 2.4 TiB/year for a 300 GiB generation. Actual changed backup data and exceptional full rebuilds remain additional write costs; the code cannot promise a fixed total independent of changes on the phone.
+
+IMPLEMENTATION STRUCTURE
+
+The Python package is under src/iphone_backup/ and is divided into:
+- config.py: configuration and path validation
+- device_discovery.py: paired-device Bonjour discovery
+- backup_tool.py: MobileBackup2 subprocess, bounded shutdown, space monitoring and diagnostic logs
+- inplace.py: in-place A/B transaction journal, protected anchor and recovery
+- generation.py, durability.py, storage.py: generation identity, filesystem checks and durability
+- verification.py: encrypted manifest, Status.plist and payload audit
+- scheduler.py, monitor.py, alerts.py, notifications.py, retry.py: cadence, thresholds, delivery and retry
+- settings_inventory.py, settings_audit.py: supplemental settings history
+- restore.py: explicit-confirmation restore workflow
+- runner.py, cli.py: orchestration and command-line interface
+
+Pinned runtime and test dependency locks are included. CI installs the real pinned dependency closure before running tests. The older copy/swap architecture RFC is retained only as historical design documentation and is explicitly marked superseded.
+
+CURRENT VERIFICATION
+
+GitHub Actions CI for this exact source commit completed successfully:
+- Workflow run: 50295383947
+- Complete automated test suite: 287 passed
+- Python 3.12 CI environment
+This is automated test evidence only. It does not prove real SSD power-loss durability, real iPhone unattended Wi-Fi operation, or physical restore success.
+
+KNOWN PHYSICAL ACCEPTANCE GATES
+
+- Measure actual SSD write-sector totals during a controlled incremental backup on the target SSD.
+- Confirm real pymobiledevice3 incremental behaviour on the paired iPhone and measure changed-data writes.
+- Test Wi-Fi discovery and backup without an interactive passcode prompt.
+- Test Secret Service/keyring availability at unattended service start.
+- Interrupt a real transfer and verify that the latest successful A/B anchor remains usable.
+- Perform a restore to an approved compatible test device.
+- Test power-loss/filesystem crash behaviour beyond Python-level fault injection.
+
+REPOSITORY AND APPROVAL STATUS
+
+The source is on the remediation branch and PR 21 remains a draft. No merge or installation has been performed. No systemd service has been activated, no new real-device pairing or restore has been performed, and the user's existing Backup-A/Backup-B data has not been modified by this remediation work.
+
+The attached COMPLETE-SOURCE-CODE.txt contains all 68 tracked files from the exact source commit above, including the complete test suite, dependency locks, example configuration, documentation and systemd units. Each file is labelled with its repository path, blob SHA and line count.
