@@ -46,6 +46,7 @@ class BackupRunner:
     def __init__(self, config: BackupConfig, *, logger: logging.Logger | None = None):
         self.config = config
         self.logger = logger or logging.getLogger("iphone_backup")
+        self._pending_storage_warning = False
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
         self.lock = ExclusiveRunLock(config.lock_path)
@@ -114,12 +115,9 @@ class BackupRunner:
             validate_backup_path(self.config.backup_root)
         free = available_bytes(path)
         if free < self.config.alert_free_bytes:
-            try:
-                self.alerts.storage_alert(free, now or datetime.now(timezone.utc))
-            except Exception:
-                # A notification failure must not mask the reserve check that
-                # will stop the writer before it consumes the protected space.
-                self.logger.exception("could not send low-space warning during backup transfer")
+            # Notification I/O is deliberately deferred until the writer has
+            # exited. The 30-second storage probe must never wait on SMTP/HTTP.
+            self._pending_storage_warning = True
         return free
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
@@ -451,6 +449,13 @@ class BackupRunner:
             )
             return "initialized:legacy-state-imported" if legacy_state is not None else "initialized:full-A-pending"
         finally:
+            if writer_stopped and self._pending_storage_warning:
+                try:
+                    self.storage_guard.validate()
+                    free = available_bytes(self.config.storage_mountpoint)
+                    self.alerts.storage_alert(free, now)
+                except Exception:
+                    self.logger.exception("could not deliver deferred storage warning after writer exit")
             self.lock.release()
 
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
@@ -484,6 +489,7 @@ class BackupRunner:
 
         transaction_started = False
         writer_stopped = True
+        self._pending_storage_warning = False
         try:
             # Check journal/data consistency before alert bookkeeping: alert
             # delivery must never create a fresh journal over existing backups.
@@ -511,16 +517,29 @@ class BackupRunner:
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
-                if recovery == "committed" and not self._complete_pending_settings_audit():
-                    return "recovered:settings-audit-pending"
+                if recovery == "committed":
+                    self._complete_pending_settings_audit()
                 return f"recovered:{recovery}"
 
             if not self._complete_pending_settings_audit():
-                return "settings-audit-pending"
+                self.logger.error("supplemental settings audit remains pending; backup scheduling will continue")
+                try:
+                    self.alerts.operational_alert(
+                        "The supplemental settings audit remains pending. Encrypted backup scheduling continues.",
+                        now,
+                    )
+                except Exception:
+                    self.logger.exception("could not deliver settings-audit-pending alert")
 
             if not self.notifications_configured:
-                self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
-                return "notifications-not-configured"
+                self.logger.error("email and iPhone push are not both configured; backup scheduling will continue")
+                try:
+                    self.alerts.operational_alert(
+                        "Backup notifications are not fully configured. Check email and iPhone push settings.",
+                        now,
+                    )
+                except Exception:
+                    self.logger.exception("could not deliver notifications-not-configured alert")
 
             state = self.state_store.load()
             free = available_bytes(self.config.storage_mountpoint)
@@ -663,7 +682,14 @@ class BackupRunner:
                 device.host,
             )
             if not self._complete_pending_settings_audit():
-                return "backup-complete:settings-audit-pending"
+                self.logger.error("backup committed; supplemental settings audit remains pending")
+                try:
+                    self.alerts.operational_alert(
+                        "A backup completed, but its supplemental settings audit remains pending.",
+                        now,
+                    )
+                except Exception:
+                    self.logger.exception("could not deliver settings-audit-pending alert")
             return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
 
         except ShutdownIncompleteError as exc:
@@ -671,6 +697,13 @@ class BackupRunner:
             return "needs-operator:writer-shutdown"
         except NeedsOperatorError as exc:
             self.logger.critical("transaction requires operator resolution: %s", exc)
+            try:
+                self.alerts.operational_alert(
+                    f"Backup transaction requires operator resolution: {exc}",
+                    now,
+                )
+            except Exception:
+                self.logger.exception("could not deliver needs-operator alert")
             return "needs-operator"
         except DeviceDiscoveryError as exc:
             self.logger.warning("paired iPhone discovery failed: %s", exc)
