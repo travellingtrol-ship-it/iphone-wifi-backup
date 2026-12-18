@@ -708,3 +708,1015 @@ Unit=iphone-backup.service
 
 [Install]
 WantedBy=timers.target
+
+
+================================================================================
+FILE: pyproject.toml
+================================================================================
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iphone-wifi-backup"
+version = "0.1.0"
+description = "Crash-conscious encrypted local iPhone Wi-Fi backup runner for Linux"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "iPhone Wi-Fi Backup contributors" }]
+dependencies = [
+  "pymobiledevice3==11.75.0",
+  "pyiosbackup>=0.2.4,<0.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0,<9"]
+
+[project.scripts]
+iphone-backup = "iphone_backup.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+
+================================================================================
+FILE: src/iphone_backup/__init__.py
+================================================================================
+"""Encrypted local iPhone Wi-Fi backup runner."""
+
+__version__ = "0.1.0"
+
+
+================================================================================
+FILE: src/iphone_backup/__main__.py
+================================================================================
+from .cli import main
+
+raise SystemExit(main())
+
+
+================================================================================
+FILE: src/iphone_backup/adoption.py
+================================================================================
+"""Adopt previously verified USB/Wi-Fi backups into the new generation protocol."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+import os
+import stat
+from typing import Callable
+from uuid import uuid4
+
+from .durability import durable_candidate
+from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
+from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from .storage import path_under_root
+
+
+class AdoptionError(RuntimeError):
+    """An existing generation could not be adopted without ambiguity."""
+
+
+class LegacyGenerationAdopter:
+    def __init__(
+        self,
+        backup_root: Path,
+        storage_guard,
+        verifier: Callable[[Path, str], VerificationEvidence],
+        *,
+        tool_version: str = "legacy-origin-unknown",
+    ):
+        self.backup_root = Path(backup_root)
+        self.storage_guard = storage_guard
+        self.verifier = verifier
+        self.tool_version = tool_version
+
+    def adopt(self, path: Path, *, slot: Slot, device_udid: str) -> GenerationMarker:
+        path = path_under_root(self.backup_root, path, allow_missing=False)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect legacy generation: {exc}") from exc
+        if not path.is_dir() or path.is_symlink():
+            raise AdoptionError("legacy generation must be a real directory")
+
+        filesystem_type = self.storage_guard.validate()
+        try:
+            root_info = self.backup_root.stat()
+            generation_info = path.stat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect backup filesystem identity: {exc}") from exc
+        if (
+            (info.st_dev, info.st_ino) != (generation_info.st_dev, generation_info.st_ino)
+            or generation_info.st_dev != root_info.st_dev
+            or os.path.ismount(path)
+        ):
+            raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+        def revalidate_path_identity() -> None:
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise AdoptionError(f"legacy generation path changed during adoption: {exc}") from exc
+            if (
+                (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(current.st_mode)
+                or stat.S_ISLNK(current.st_mode)
+                or current.st_dev != root_info.st_dev
+                or os.path.ismount(path)
+            ):
+                raise AdoptionError("legacy generation path identity changed during adoption")
+
+        revalidate_path_identity()
+        marker_path = path / MARKER_NAME
+        try:
+            marker_path.lstat()
+            marker_exists = True
+        except FileNotFoundError:
+            marker_exists = False
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect generation marker: {exc}") from exc
+
+        needs_barrier = False
+        if marker_exists:
+            try:
+                marker = read_marker(path)
+            except GenerationError as exc:
+                raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
+            if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
+                raise AdoptionError("existing generation marker belongs to another slot or device")
+            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
+        else:
+            evidence = self._verify(path, device_udid)
+            marker = GenerationMarker(
+                generation_uuid=str(uuid4()),
+                transaction_id=str(uuid4()),
+                slot=slot,
+                device_udid=device_udid,
+                backup_format="mobilebackup2",
+                tool_version=self.tool_version,
+                created_at=datetime.now(timezone.utc),
+                full_backup=None,
+                parent_uuid=None,
+                verification=evidence,
+            )
+            try:
+                write_marker(path, marker)
+            except GenerationError as exc:
+                raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
+            needs_barrier = True
+
+        barrier = None
+        if needs_barrier:
+            barrier = durable_candidate(path, filesystem_type=filesystem_type)
+            self.storage_guard.validate()
+            revalidate_path_identity()
+
+        # Publish no durability claim until a fresh verification after the
+        # durability barrier agrees with the evidence recorded in the marker.
+        # An interrupted or mismatched adoption remains visibly incomplete
+        # (durability=None) and can be retried without stale evidence.
+        fresh = self._verify(path, device_udid)
+        revalidate_path_identity()
+        if fresh.file_count != marker.verification.file_count:
+            raise AdoptionError("legacy generation file count changed during adoption")
+        if fresh.level != marker.verification.level:
+            raise AdoptionError("legacy generation verification level changed during adoption")
+
+        if barrier is not None:
+            durability = DurabilityEvidence(
+                method=str(barrier["method"]),
+                filesystem_type=str(barrier["filesystem_type"]),
+                regular_files=int(barrier["regular_files"]),
+                completed_at=datetime.fromtimestamp(
+                    int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc
+                ),
+            )
+            marker = replace(marker, durability=durability)
+            update_marker(
+                path,
+                marker,
+                expected_generation_uuid=marker.generation_uuid,
+                expected_transaction_id=marker.transaction_id,
+            )
+            self.storage_guard.validate()
+            revalidate_path_identity()
+        return marker
+
+    def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
+        try:
+            evidence = self.verifier(path, device_udid)
+        except Exception as exc:
+            raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
+        if not isinstance(evidence, VerificationEvidence):
+            raise AdoptionError("legacy verifier returned invalid evidence")
+        if (
+            evidence.level not in {
+                VerificationLevel.ENCRYPTED_MANIFEST,
+                VerificationLevel.PAYLOAD_AUDIT,
+                VerificationLevel.PHYSICAL_RESTORE,
+            }
+            or not evidence.manifest_ok
+            or evidence.file_count is None
+        ):
+            raise AdoptionError("legacy backup lacks encrypted-manifest verification")
+        return evidence
+
+
+================================================================================
+FILE: src/iphone_backup/alerts.py
+================================================================================
+"""Daily alert orchestration with one shared throttle across both channels and alert types."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .durability import atomic_write_json, open_directory_nofollow
+from .models import PersistentState
+from .monitor import GIB, assess_full_backup_age, assess_storage
+from .notifications import Notification, NotificationDispatcher
+from .state_store import StateStore
+
+
+class AlertService:
+    def __init__(
+        self,
+        state_store: StateStore,
+        dispatcher: NotificationDispatcher,
+        *,
+        timezone_name: str,
+        min_free_bytes: int = 50 * GIB,
+        alert_free_bytes: int = 100 * GIB,
+    ):
+        self.state_store = state_store
+        self.dispatcher = dispatcher
+        self.timezone_name = timezone_name
+        self.timezone = ZoneInfo(timezone_name)
+        self.min_free_bytes = min_free_bytes
+        self.alert_free_bytes = alert_free_bytes
+
+    def _channel_deliveries(self) -> dict[str, datetime]:
+        path = self.state_store.path.with_name("alert-delivery.json")
+        try:
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("alert delivery state directory cannot be opened safely") from exc
+        try:
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {}
+            except OSError as exc:
+                raise RuntimeError("alert delivery state cannot be inspected safely") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("alert delivery state must be a single-link regular file")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise RuntimeError("alert delivery state changed while opening")
+                    raw_bytes = stream.read(65537)
+                if len(raw_bytes) > 65536:
+                    raise RuntimeError("alert delivery state exceeds its size limit")
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except RuntimeError:
+                raise
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("alert delivery state cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            raise RuntimeError("alert delivery state has an unsupported schema")
+        deliveries: dict[str, datetime] = {}
+        for channel in ("email", "iphone"):
+            value = raw.get(channel)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise RuntimeError("alert delivery timestamp is malformed")
+            try:
+                timestamp = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise RuntimeError("alert delivery timestamp is malformed") from exc
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise RuntimeError("alert delivery timestamp lacks a timezone")
+            deliveries[channel] = timestamp
+        return deliveries
+
+    def _channels_due_today(self, now: datetime) -> set[str]:
+        deliveries = self._channel_deliveries()
+        local_date = now.astimezone(self.timezone).date()
+        return {
+            channel for channel in ("email", "iphone")
+            if channel not in deliveries
+            or deliveries[channel].astimezone(self.timezone).date() != local_date
+        }
+
+    def _record_channel_deliveries(self, now: datetime, channels: set[str]) -> None:
+        deliveries = self._channel_deliveries()
+        for channel in channels:
+            if channel in {"email", "iphone"}:
+                deliveries[channel] = now
+        payload = {
+            "schema_version": 1,
+            **{
+                channel: deliveries[channel].astimezone(self.timezone).isoformat()
+                for channel in ("email", "iphone") if channel in deliveries
+            },
+        }
+        atomic_write_json(
+            self.state_store.path.with_name("alert-delivery.json"),
+            payload,
+            mode=0o600,
+        )
+
+    def _record_event(self, now: datetime, *, storage_due: bool, full_due: bool) -> None:
+        def update(current: PersistentState) -> PersistentState:
+            return PersistentState(
+                revision=current.revision,
+                scheduler=current.scheduler,
+                transaction=current.transaction,
+                last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
+                last_full_backup_alert_at=now if full_due else current.last_full_backup_alert_at,
+                pending_settings_audit=current.pending_settings_audit,
+            )
+        self.state_store.update(update)
+
+    def _send(
+        self,
+        notification: Notification,
+        now: datetime,
+        *,
+        storage_due: bool,
+        full_due: bool,
+    ):
+        channels = self._channels_due_today(now)
+        if not channels:
+            return []
+        results = self.dispatcher.send(notification, channels=channels)
+        successful = {result.channel for result in results if result.delivered}
+        if successful:
+            self._record_channel_deliveries(now, successful)
+            self._record_event(now, storage_due=storage_due, full_due=full_due)
+        return results
+
+    def daily_alert(self, free_bytes: int, now: datetime):
+        """Send a combined warning, retrying only channels that failed earlier today."""
+        state = self.state_store.load()
+        storage = assess_storage(
+            free_bytes, state, now, self.timezone_name,
+            min_free_bytes=self.min_free_bytes,
+            alert_free_bytes=self.alert_free_bytes,
+        )
+        full_age = assess_full_backup_age(state, now, self.timezone_name)
+        if not storage.alert_due and not full_age.alert_due:
+            return []
+
+        parts = []
+        if storage.alert_due:
+            free_gib = free_bytes / GIB
+            parts.append(
+                f"Storage: {storage.reason}. Available space: {free_gib:.1f} GiB. "
+                f"The backup scheduler preserves the {self.min_free_bytes / GIB:g} GiB minimum reserve."
+            )
+        if full_age.alert_due:
+            parts.append(
+                f"Full backup: {full_age.reason}. A successful full backup is required "
+                "to refresh the A/B recovery set."
+            )
+        priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
+        return self._send(
+            Notification("iPhone backup maintenance warning", "\n".join(parts), priority),
+            now,
+            storage_due=storage.alert_due,
+            full_due=full_age.alert_due,
+        )
+
+    def storage_alert(self, free_bytes: int, now: datetime):
+        state = self.state_store.load()
+        assessment = assess_storage(
+            free_bytes, state, now, self.timezone_name,
+            min_free_bytes=self.min_free_bytes,
+            alert_free_bytes=self.alert_free_bytes,
+        )
+        if not assessment.alert_due:
+            return []
+        priority = 5 if free_bytes < self.min_free_bytes else 3
+        return self._send(
+            Notification(
+                "iPhone backup SSD storage warning",
+                f"{assessment.reason}. Available space: {free_bytes / GIB:.1f} GiB.",
+                priority,
+            ),
+            now,
+            storage_due=True,
+            full_due=False,
+        )
+
+    def full_backup_age_alert(self, now: datetime):
+        state = self.state_store.load()
+        assessment = assess_full_backup_age(state, now, self.timezone_name)
+        if not assessment.alert_due:
+            return []
+        body = (
+            f"{assessment.reason}.\n"
+            "A successful full backup is required to refresh the A/B recovery set."
+        )
+        return self._send(
+            Notification("iPhone backup full refresh overdue", body, 3),
+            now,
+            storage_due=False,
+            full_due=True,
+        )
+
+
+================================================================================
+FILE: src/iphone_backup/backup_tool.py
+================================================================================
+"""pymobiledevice3 adapter with bounded process-group shutdown and space monitoring."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import time
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .storage import available_bytes
+
+
+class BackupToolError(RuntimeError):
+    """The backup tool failed or could not be started."""
+
+
+class LowSpaceError(BackupToolError):
+    """The SSD crossed the non-negotiable 50 GiB reserve during transfer."""
+
+
+class BackupTimeoutError(BackupToolError):
+    """The backup exceeded its configured wall-clock timeout."""
+
+
+class ShutdownIncompleteError(BackupToolError):
+    """The backup process group could not be proven stopped and reaped."""
+
+
+class BackupInterruptedError(BackupToolError):
+    """The backup was interrupted by a controlled service or operator signal."""
+
+
+@dataclass(frozen=True)
+class BackupToolConfig:
+    executable: Path
+    device_udid: str
+    mobdev2_host: str | None = None
+    timeout_seconds: int = 8 * 60 * 60
+    poll_interval_seconds: float = 2.0
+    space_check_interval_seconds: float = 30.0
+    graceful_stop_seconds: float = 30.0
+    terminate_seconds: float = 10.0
+    kill_reap_seconds: float = 10.0
+    min_free_bytes: int = 50 * 1024**3
+
+    def __post_init__(self) -> None:
+        if not self.device_udid:
+            raise ValueError("device_udid is required")
+        if self.timeout_seconds <= 0 or self.poll_interval_seconds <= 0:
+            raise ValueError("backup timeout and polling interval must be positive")
+        if self.space_check_interval_seconds <= 0:
+            raise ValueError("space check interval must be positive")
+        if min(self.graceful_stop_seconds, self.terminate_seconds, self.kill_reap_seconds) <= 0:
+            raise ValueError("shutdown waits must be positive and bounded")
+        if self.min_free_bytes <= 0:
+            raise ValueError("minimum free-space reserve must be positive")
+
+
+def build_backup_command(config: BackupToolConfig, destination_parent: Path, *, full: bool) -> list[str]:
+    """Build argv without shell interpolation or credentials."""
+    command = [str(config.executable), "backup2", "backup"]
+    if config.mobdev2_host:
+        command.extend(["--mobdev2-host", config.mobdev2_host])
+    else:
+        command.append("--mobdev2")
+    command.extend(["--udid", config.device_udid])
+    if full:
+        command.append("--full")
+    command.append(str(destination_parent))
+    return command
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_for_exit(process: subprocess.Popen, pgid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        process.poll()
+        if process.returncode is not None and not _group_exists(pgid):
+            return True
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    process.poll()
+    return process.returncode is not None and not _group_exists(pgid)
+
+
+def stop_process_group(
+    process: subprocess.Popen,
+    *,
+    graceful_seconds: float,
+    terminate_seconds: float,
+    kill_reap_seconds: float,
+) -> int:
+    """Escalate SIGINT -> SIGTERM -> SIGKILL with a finite wait at every stage."""
+    pgid = process.pid
+    if process.poll() is not None and not _group_exists(pgid):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGINT)
+    if _wait_for_exit(process, pgid, graceful_seconds):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGTERM)
+    if _wait_for_exit(process, pgid, terminate_seconds):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGKILL)
+    try:
+        process.wait(timeout=kill_reap_seconds)
+    except subprocess.TimeoutExpired as exc:
+        raise ShutdownIncompleteError("backup process leader did not exit after SIGKILL") from exc
+    if _group_exists(pgid):
+        deadline = time.monotonic() + kill_reap_seconds
+        while time.monotonic() < deadline and _group_exists(pgid):
+            time.sleep(0.1)
+    if _group_exists(pgid):
+        raise ShutdownIncompleteError("backup process group still exists after SIGKILL")
+    return process.returncode
+
+
+class PymobiledeviceBackupTool:
+    def __init__(
+        self,
+        config: BackupToolConfig,
+        *,
+        free_space_probe: Callable[[Path], int] = available_bytes,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        on_started: Callable[[int], None] | None = None,
+        on_stopped: Callable[[], None] | None = None,
+    ):
+        self.config = config
+        self.free_space_probe = free_space_probe
+        self.monotonic = monotonic
+        self.sleeper = sleeper
+        self.on_started = on_started
+        self.on_stopped = on_stopped
+
+    def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
+        process = None
+        previous_handlers: dict[int, object] = {}
+        pending_signal: int | None = None
+        stopped_notified = False
+
+        def notify_stopped() -> None:
+            nonlocal stopped_notified
+            if stopped_notified:
+                return
+            if self.on_stopped is not None:
+                self.on_stopped()
+            stopped_notified = True
+
+        def stop_and_notify() -> None:
+            if process is not None and (process.poll() is None or _group_exists(process.pid)):
+                stop_process_group(
+                    process,
+                    graceful_seconds=self.config.graceful_stop_seconds,
+                    terminate_seconds=self.config.terminate_seconds,
+                    kill_reap_seconds=self.config.kill_reap_seconds,
+                )
+            notify_stopped()
+
+        try:
+            executable = self.config.executable
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                notify_stopped()
+                raise BackupToolError(f"pymobiledevice3 executable is unavailable: {executable}")
+            command = build_backup_command(self.config, destination_parent, full=full)
+
+            def handle_signal(signum, frame):
+                # Signal handlers must not re-enter journal callbacks: SIGTERM
+                # may interrupt on_started/on_stopped while either holds the
+                # state-file flock. Record intent only; the main control flow
+                # performs shutdown after the callback releases its lock.
+                nonlocal pending_signal
+                if pending_signal is None:
+                    pending_signal = signum
+
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    previous_handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, handle_signal)
+
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                notify_stopped()
+                raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
+
+            try:
+                if self.on_started is not None:
+                    self.on_started(process.pid)
+            except Exception as exc:
+                stop_and_notify()
+                raise BackupToolError("cannot persist backup writer process-group identity") from exc
+
+            if pending_signal is not None:
+                stop_and_notify()
+                raise BackupInterruptedError(
+                    f"backup interrupted by signal {pending_signal} during process startup"
+                )
+
+            started = self.monotonic()
+            next_space_check = started
+            while True:
+                if pending_signal is not None:
+                    stop_and_notify()
+                    raise BackupInterruptedError(
+                        f"backup interrupted by signal {pending_signal}"
+                    )
+                now = self.monotonic()
+                if now - started >= self.config.timeout_seconds:
+                    stop_and_notify()
+                    raise BackupTimeoutError(
+                        f"backup exceeded {self.config.timeout_seconds} seconds"
+                    )
+                return_code = process.poll()
+                if return_code is not None:
+                    if _group_exists(process.pid):
+                        stop_process_group(
+                            process,
+                            graceful_seconds=self.config.graceful_stop_seconds,
+                            terminate_seconds=self.config.terminate_seconds,
+                            kill_reap_seconds=self.config.kill_reap_seconds,
+                        )
+                    notify_stopped()
+                    if pending_signal is not None:
+                        raise BackupInterruptedError(
+                            f"backup interrupted by signal {pending_signal}"
+                        )
+                    if return_code != 0:
+                        raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
+                    return return_code
+
+                if now >= next_space_check:
+                    try:
+                        free = self.free_space_probe(storage_mount)
+                    except Exception as exc:
+                        stop_and_notify()
+                        raise BackupToolError(f"cannot monitor SSD identity/free space: {exc}") from exc
+                    if free < self.config.min_free_bytes:
+                        stop_and_notify()
+                        raise LowSpaceError(
+                            f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
+                        )
+                    next_space_check = now + self.config.space_check_interval_seconds
+                remaining = max(0.0, self.config.timeout_seconds - (now - started))
+                self.sleeper(min(self.config.poll_interval_seconds, remaining))
+        except BaseException:
+            # Even on exceptional paths, persist STOPPED only after the process
+            # leader is reaped and the complete session process group is gone.
+            stop_and_notify()
+            raise
+        finally:
+            for signum, previous_handler in previous_handlers.items():
+                signal.signal(signum, previous_handler)
+
+
+================================================================================
+FILE: src/iphone_backup/cli.py
+================================================================================
+"""Command-line entry point for the clean iPhone backup runner."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from .config import BackupConfig, ConfigurationError
+from .durability import ensure_directory_path_nofollow
+from .generation import GenerationError, read_marker
+from .models import Slot
+from .runner import BackupRunner
+from .transaction import NeedsOperatorError, TransactionError
+from .restore import BackupRestorer, RestoreError
+from .state_store import StateStore
+from .storage import (
+    StorageIdentityError, StorageGuard, StorageOperationError, available_bytes,
+    resolve_device_backup_path,
+)
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="iphone-backup")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("~/.config/iphone-backup/config.toml").expanduser(),
+        help="TOML configuration file",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("run", help="run one scheduled backup/recovery cycle")
+    subparsers.add_parser("status", help="show scheduler and storage status")
+    verify = subparsers.add_parser("verify", help="verify the active encrypted backup")
+    verify.add_argument("--slot", choices=("A", "B"), required=True)
+    restore = subparsers.add_parser("restore", help="restore a verified backup to a paired iPhone")
+    restore.add_argument("--slot", choices=("A", "B"), required=True)
+    restore.add_argument("--target-udid", required=True, help="UDID of the destination iPhone")
+    restore.add_argument(
+        "--confirm-target-udid",
+        required=True,
+        help="repeat the exact destination UDID to authorize the destructive restore",
+    )
+    resolve = subparsers.add_parser(
+        "resolve", help="explicitly resolve a transaction requiring operator intervention"
+    )
+    resolve.add_argument("--transaction-id", required=True)
+    resolve.add_argument("--confirm-transaction-id", required=True)
+    resolve.add_argument("--action", choices=("resume", "rollback", "confirm-writer-stopped"), required=True)
+    initialize = subparsers.add_parser(
+        "initialize", help="verify existing A/B generations and create the first state journal"
+    )
+    initialize.add_argument("--confirm-device-udid", required=True)
+    initialize.add_argument("--confirm-backup-root", required=True)
+    initialize.add_argument(
+        "--confirm-writer-stopped",
+        action="store_true",
+        help="confirm that all legacy backup writers have stopped before cutover",
+    )
+    initialize.add_argument(
+        "--archive-legacy-state",
+        action="store_true",
+        help="archive and import the stopped legacy schema-1 scheduler journal",
+    )
+    return parser
+
+
+
+class PinnedRotatingFileHandler(RotatingFileHandler):
+    """Rotating log whose parent directory is held open without following symlinks."""
+
+    def __init__(self, state_directory: Path, **kwargs):
+        self._state_directory_fd = ensure_directory_path_nofollow(state_directory)
+        try:
+            super().__init__(
+                f"/proc/self/fd/{self._state_directory_fd}/runner.log",
+                **kwargs,
+            )
+        except BaseException:
+            os.close(self._state_directory_fd)
+            self._state_directory_fd = -1
+            raise
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            fd = getattr(self, "_state_directory_fd", -1)
+            if fd >= 0:
+                self._state_directory_fd = -1
+                os.close(fd)
+
+
+def _configure_logging(config: BackupConfig) -> logging.Logger:
+    logger = logging.getLogger("iphone_backup")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = PinnedRotatingFileHandler(
+        config.state_directory,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    logger.addHandler(console)
+    return logger
+
+
+def _status(config: BackupConfig) -> int:
+    state = StateStore(config.state_directory / "state.json").load()
+    result = {
+        "revision": state.revision,
+        "last_success_at": state.scheduler.last_success_at.isoformat() if state.scheduler.last_success_at else None,
+        "last_full_a_at": state.scheduler.last_full_a_at.isoformat() if state.scheduler.last_full_a_at else None,
+        "last_full_b_at": state.scheduler.last_full_b_at.isoformat() if state.scheduler.last_full_b_at else None,
+        "last_slot": state.scheduler.last_slot.value,
+        "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
+        "transaction_phase": state.transaction.phase.value if state.transaction else None,
+        "recovery_note": state.transaction.recovery_note if state.transaction else None,
+        "transaction_id": state.transaction.transaction_id if state.transaction else None,
+        "operator_resume_phase": (
+            state.transaction.operator_resume_phase.value
+            if state.transaction and state.transaction.operator_resume_phase else None
+        ),
+        "storage_mounted": False,
+        "free_bytes": None,
+    }
+    try:
+        StorageGuard(config.storage_mountpoint, config.filesystem_uuid).validate()
+        free_bytes = available_bytes(config.storage_mountpoint)
+    except (StorageIdentityError, StorageOperationError, OSError):
+        result["storage_mounted"] = False
+        result["free_bytes"] = None
+    else:
+        result["storage_mounted"] = True
+        result["free_bytes"] = free_bytes
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _verify(config: BackupConfig, slot: Slot) -> int:
+    guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+    guard.validate()
+    guard.validate_path_on_mount(config.backup_root)
+    backup_path = resolve_device_backup_path(
+        config.backup_root,
+        config.backup_root / f"Backup-{slot.value}",
+        config.device_udid,
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid=config.device_udid,
+        keyring_service=config.keyring_service,
+        secret_tool=config.secret_tool,
+    ))
+    evidence = verifier.verify(backup_path, config.device_udid)
+    marker_data = None
+    try:
+        marker = read_marker(backup_path)
+        if marker.slot is not slot or marker.device_udid.casefold() != config.device_udid.casefold():
+            raise VerificationError("generation marker does not match the requested slot/device")
+        marker_data = {
+            "generation_uuid": marker.generation_uuid,
+            "durability_recorded": marker.durability is not None,
+            "full_backup": marker.full_backup,
+            "parent_uuid": marker.parent_uuid,
+        }
+    except GenerationError:
+        marker_data = {"legacy_marker": "missing_or_invalid"}
+    print(json.dumps({
+        "slot": slot.value,
+        "device_udid": config.device_udid,
+        "verification_level": evidence.level.value,
+        "manifest_ok": evidence.manifest_ok,
+        "file_count": evidence.file_count,
+        "verified_at": evidence.verified_at.isoformat() if evidence.verified_at else None,
+        "generation": marker_data,
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_exit_code(result: str) -> int:
+    """Map every runner outcome explicitly; unresolved states must fail the service."""
+    if result.startswith("needs-operator"):
+        return 2
+    if result in {
+        "idle",
+        "busy",
+        "not-due",
+        "device-unavailable",
+        "postponed-low-space",
+        "recovered:committed",
+        "recovered:rolled_back",
+    }:
+        return 0
+    if result.startswith("backup-complete:") and "settings-audit-pending" not in result:
+        return 0
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        config = BackupConfig.load(args.config)
+    except ConfigurationError as exc:
+        print(f"Configuration error: {exc}")
+        return 2
+
+    if args.command == "status":
+        return _status(config)
+    if args.command == "initialize":
+        try:
+            result = BackupRunner(config).initialize_state(
+                confirm_device_udid=args.confirm_device_udid,
+                confirm_backup_root=args.confirm_backup_root,
+                confirm_writer_stopped=args.confirm_writer_stopped,
+                archive_legacy_state=args.archive_legacy_state,
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Initialization failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Initialization failed: {type(exc).__name__}")
+            return 2
+        print(f"Initialization result: {result}")
+        return 0
+    if args.command == "resolve":
+        if args.transaction_id != args.confirm_transaction_id:
+            print("Transaction resolution refused: the confirmation ID does not match.")
+            return 2
+        try:
+            result = BackupRunner(config).resolve_transaction(
+                args.transaction_id, args.action
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Transaction resolution failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Transaction resolution failed: {type(exc).__name__}")
+            return 2
+        print(f"Transaction resolution result: {result}")
+        return 0
+    if args.command == "verify":
+        try:
+            return _verify(config, Slot(args.slot))
+        except (StorageIdentityError, StorageOperationError, VerificationError) as exc:
+            print(f"Verification failed: {exc}")
+            return 1
+    if args.command == "restore":
+        verifier = EncryptedBackupVerifier(VerificationConfig(
+            device_udid=config.device_udid,
+            keyring_service=config.keyring_service,
+            secret_tool=config.secret_tool,
+        ))
+        restorer = BackupRestorer(config, verifier)
+        try:
+            print(
+                f"Restoring encrypted backup slot {args.slot} to {args.target_udid}. "
+                "The target iPhone's data will be replaced."
+            )
+            restorer.restore(
+                Slot(args.slot),
+                target_udid=args.target_udid,
+                confirmed_target_udid=args.confirm_target_udid,
+            )
+        except RestoreError as exc:
+            print(f"Restore failed: {exc}")
+            return 1
+        print("Restore command completed. Physical restore and post-restore validation remain untested.")
+        return 0
+
+    logger = _configure_logging(config)
+    result = BackupRunner(config, logger=logger).run_once()
+    logger.info("run result: %s", result)
+    return _run_exit_code(result)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
