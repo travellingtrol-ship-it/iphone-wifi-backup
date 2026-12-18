@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -23,7 +24,7 @@ from .generation import GenerationError, GenerationMarker, read_marker, write_ma
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .inplace import InPlaceBackupUpdater, InPlaceError
 from .retry import RetryState, RetryStateStore, RetryStateError
-from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
+from .models import PendingSettingsAudit, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
     EmailNotifier,
@@ -279,6 +280,52 @@ class BackupRunner:
             TransactionPhase.DONE,
         }
 
+    def _complete_latest_settings_audit(self, marker) -> None:
+        """Keep settings audit supplemental and never lose a pending generation's outcome."""
+        if marker is None:
+            return
+        self._complete_pending_settings_audit()
+        pending = self.state_store.load().pending_settings_audit
+        if pending is None:
+            new_pending = PendingSettingsAudit(
+                generation_uuid=marker.generation_uuid,
+                active_path=str(marker_path := self.config.backup_root / f"Backup-{marker.slot.value}" / self.config.device_udid),
+                device_udid=self.config.device_udid,
+                captured_at=marker.created_at,
+            )
+            try:
+                self.state_store.update(
+                    lambda state: replace(state, pending_settings_audit=new_pending)
+                    if state.pending_settings_audit is None else state
+                )
+            except StateStoreError:
+                self.logger.exception("could not queue supplemental settings audit for the newly committed generation")
+                try:
+                    self.settings_audit.capture_failure(
+                        generation_uuid=marker.generation_uuid,
+                        slot=marker.slot.value,
+                        captured_at=marker.created_at,
+                        error_type="PendingAuditStateWriteFailed",
+                    )
+                except SettingsAuditError:
+                    self.logger.exception("could not record incomplete supplemental settings audit")
+                return
+            self._complete_pending_settings_audit()
+            return
+        if pending.generation_uuid != marker.generation_uuid:
+            # One pending audit is retained durably. If an older one remains
+            # blocked, record the newer generation as explicitly incomplete
+            # rather than overwrite the older pending identity or block backup.
+            try:
+                self.settings_audit.capture_failure(
+                    generation_uuid=marker.generation_uuid,
+                    slot=marker.slot.value,
+                    captured_at=marker.created_at,
+                    error_type="PreviousAuditStillPending",
+                )
+            except SettingsAuditError:
+                self.logger.exception("could not record incomplete audit while a previous audit remains pending")
+
     def _complete_pending_settings_audit(self) -> bool:
         """Complete a settings audit or durably record why its supplemental scan was incomplete."""
         pending = self.state_store.load().pending_settings_audit
@@ -525,7 +572,7 @@ class BackupRunner:
                     self.retry_state.clear()
                 except RetryStateError:
                     self.logger.exception("in-place backup recovered, but retry state could not be cleared")
-                self._complete_pending_settings_audit()
+                self._complete_latest_settings_audit(self.inplace_updater.last_committed_marker)
                 return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
@@ -627,15 +674,7 @@ class BackupRunner:
                     self.retry_state.clear()
                 except RetryStateError:
                     self.logger.exception("backup committed, but retry state could not be cleared")
-                if not self._complete_pending_settings_audit():
-                    self.logger.error("backup committed; supplemental settings audit remains pending")
-                    try:
-                        self.alerts.operational_alert(
-                            "A backup completed, but its supplemental settings audit remains pending.",
-                            now,
-                        )
-                    except Exception:
-                        self.logger.exception("could not deliver settings-audit-pending alert")
+                self._complete_latest_settings_audit(self.inplace_updater.last_committed_marker)
             return result
 
         except ShutdownIncompleteError as exc:
