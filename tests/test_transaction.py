@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from iphone_backup.durability import fsync_directory
+from iphone_backup.durability import atomic_write_json, fsync_directory
 from iphone_backup.generation import GenerationMarker, read_marker, update_marker, write_marker
 from iphone_backup.models import (
     DurabilityEvidence,
@@ -819,7 +819,11 @@ def test_rollback_checks_full_candidate_identity_before_displacing_source(
     assert current is not None
     manager._phase(current, TransactionPhase.CANDIDATE_REJECT_INTENT)
     marker = read_marker(Path(tx.candidate_path))
-    write_marker(Path(tx.candidate_path), replace(marker, slot=Slot.B))
+    atomic_write_json(
+        Path(tx.candidate_path) / ".iphone-backup-generation.json",
+        replace(marker, slot=Slot.B).to_dict(),
+        mode=0o600,
+    )
 
     with pytest.raises(NeedsOperatorError):
         manager.recover()
