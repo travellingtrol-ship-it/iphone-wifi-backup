@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+import plistlib
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -473,6 +474,7 @@ class BackupRunner:
                     "backup root contains transaction or unknown entries; manual reconciliation is required"
                 )
 
+            adopted: dict[Slot, tuple[GenerationMarker, datetime]] = {}
             for slot in (Slot.A, Slot.B):
                 slot_root = self.config.backup_root / f"Backup-{slot.value}"
                 try:
@@ -487,15 +489,52 @@ class BackupRunner:
                 )
                 if not device_path.exists():
                     continue
-                self.adopter.adopt(
+                marker = self.adopter.adopt(
                     device_path,
                     slot=slot,
                     device_udid=self.config.device_udid,
                 )
+                backup_date = marker.created_at
+                status_path = device_path / "Status.plist"
+                try:
+                    status_info = status_path.lstat()
+                    if stat.S_ISREG(status_info.st_mode) and status_info.st_nlink == 1:
+                        status = plistlib.loads(status_path.read_bytes())
+                        candidate_date = status.get("Date") if isinstance(status, dict) else None
+                        if isinstance(candidate_date, datetime):
+                            if candidate_date.tzinfo is None:
+                                candidate_date = candidate_date.replace(tzinfo=timezone.utc)
+                            backup_date = candidate_date.astimezone(timezone.utc)
+                except (OSError, ValueError, plistlib.InvalidFileException):
+                    # The generation has already passed the encrypted-manifest
+                    # verifier. If legacy Status.plist lacks a usable date,
+                    # marker creation time is the only trustworthy baseline.
+                    pass
+                adopted[slot] = (marker, backup_date)
 
             legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
             if legacy_state is None:
-                scheduler = SchedulerState(pending_slot=Slot.A)
+                if adopted:
+                    latest_slot, (_, latest_date) = max(
+                        adopted.items(), key=lambda item: (item[1][1], item[0].value)
+                    )
+                    marker_a = adopted.get(Slot.A, (None, None))[0]
+                    marker_b = adopted.get(Slot.B, (None, None))[0]
+                    scheduler = SchedulerState(
+                        last_success_at=latest_date,
+                        last_full_a_at=(
+                            adopted[Slot.A][1]
+                            if marker_a is not None and marker_a.full_backup is True else None
+                        ),
+                        last_full_b_at=(
+                            adopted[Slot.B][1]
+                            if marker_b is not None and marker_b.full_backup is True else None
+                        ),
+                        last_slot=latest_slot,
+                        pending_slot=Slot.B if latest_slot is Slot.A else Slot.A,
+                    )
+                else:
+                    scheduler = SchedulerState(pending_slot=Slot.A)
             else:
                 def legacy_time(value: str | None) -> datetime | None:
                     return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
