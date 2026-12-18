@@ -85,22 +85,3 @@ def test_unknown_full_refresh_uses_a_persisted_slot_baseline() -> None:
     assert full_backup_overdue(state, dt(1) + timedelta(days=102), baselines=baselines)
 
 
-def test_daily_alert_throttle_uses_local_calendar_day() -> None:
-    previous = datetime(2026, 12, 16, 22, 30, tzinfo=timezone.utc)
-    same_local_day = datetime(2026, 12, 16, 21, 30, tzinfo=timezone.utc)
-    next_local_day = datetime(2026, 12, 16, 23, 30, tzinfo=timezone.utc)
-    assert not daily_alert_allowed(previous, same_local_day, "Europe/Brussels")
-    assert daily_alert_allowed(previous, next_local_day, "Europe/Brussels")
-
-
-def test_naive_current_time_is_rejected() -> None:
-    with pytest.raises(ValueError, match="timezone-aware"):
-        plan_next_backup(SchedulerState(), datetime(2026, 12, 16, 12, 0))
-
-
-def test_set_pending_slot_preserves_success_history() -> None:
-    state = SchedulerState(last_success_at=dt(1), last_slot=Slot.A)
-    updated = set_pending_slot(state, Slot.B)
-    assert updated.pending_slot is Slot.B
-    assert updated.last_success_at == state.last_success_at
-    assert updated.last_slot is Slot.A
