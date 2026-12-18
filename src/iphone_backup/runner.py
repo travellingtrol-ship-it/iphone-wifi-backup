@@ -489,7 +489,7 @@ class BackupRunner:
                 raise SettingsAuditError("pending audit device identity does not match the active backup")
             inventory = self.settings_inventory.inventory(active_path, pending.device_udid)
         except (SettingsInventoryError, GenerationError, SettingsAuditError) as exc:
-            return self._defer_settings_audit_failure(pending, exc, retry_now)
+            return self._defer_settings_audit_failure(pending, exc, now)
         except StateStoreError:
             self.logger.exception(
                 "settings audit state could not be updated for committed generation %s",
@@ -510,7 +510,7 @@ class BackupRunner:
             )
             return True
         except SettingsAuditError as exc:
-            return self._defer_settings_audit_failure(pending, exc, retry_now)
+            return self._defer_settings_audit_failure(pending, exc, now)
         except StateStoreError:
             self.logger.exception(
                 "settings audit state could not be updated for committed generation %s",
@@ -725,10 +725,10 @@ class BackupRunner:
                         self.retry_state.clear()
                     except RetryStateError:
                         self.logger.exception("transaction recovered, but retry state could not be cleared")
-                    self._complete_pending_settings_audit(retry_now)
+                    self._complete_pending_settings_audit(now)
                 return f"recovered:{recovery}"
 
-            if not self._complete_pending_settings_audit(retry_now):
+            if not self._complete_pending_settings_audit(now):
                 self.logger.error("supplemental settings audit remains pending; backup scheduling will continue")
                 try:
                     self.alerts.operational_alert(
