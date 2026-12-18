@@ -47,6 +47,17 @@ The settings audit records file-level additions, removals and content-hash chang
 
 The restore command checks the source generation and durability marker, then copies the backup to a private temporary directory on the internal disk. It verifies that private snapshot and restores from its read-only copy, so later changes to the external generation cannot alter the data being restored. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. **No physical restore has yet been performed.**
 
+## Pinned dependencies
+
+The complete runtime dependency closure is pinned in `requirements-runtime.lock`. Install that lock first, then install this package without a second dependency-resolution pass:
+
+```bash
+python -m pip install -r requirements-runtime.lock
+python -m pip install --no-deps -e .
+```
+
+Development and CI also install `requirements-test.lock`; it contains only the pinned test runner and its test-only dependencies.
+
 ## Configuration
 
 Copy `backup.toml.example` to:
