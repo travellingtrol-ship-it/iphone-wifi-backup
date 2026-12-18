@@ -13,6 +13,7 @@ authors = [{ name = "iPhone Wi-Fi Backup contributors" }]
 dependencies = [
   "pymobiledevice3==11.75.0",
   "pyiosbackup==0.2.4",
+  "bpylist2==4.1.1",
   "packaging==25.0",
 ]
 
