@@ -281,50 +281,42 @@ class BackupRunner:
         }
 
     def _complete_latest_settings_audit(self, marker) -> None:
-        """Keep settings audit supplemental and never lose a pending generation's outcome."""
+        """Keep settings audit supplemental and never let it change backup success."""
         if marker is None:
             return
-        self._complete_pending_settings_audit()
-        pending = self.state_store.load().pending_settings_audit
-        if pending is None:
-            new_pending = PendingSettingsAudit(
-                generation_uuid=marker.generation_uuid,
-                active_path=str(self.inplace_updater.last_committed_path),
-                device_udid=self.config.device_udid,
-                captured_at=marker.created_at,
-            )
-            try:
+        try:
+            self._complete_pending_settings_audit()
+            pending = self.state_store.load().pending_settings_audit
+            if pending is None:
+                active_path = self.inplace_updater.last_committed_path
+                if active_path is None:
+                    raise RuntimeError("committed backup path is unavailable for settings audit")
+                new_pending = PendingSettingsAudit(
+                    generation_uuid=marker.generation_uuid,
+                    active_path=str(active_path),
+                    device_udid=self.config.device_udid,
+                    captured_at=marker.created_at,
+                )
                 self.state_store.update(
                     lambda state: replace(state, pending_settings_audit=new_pending)
                     if state.pending_settings_audit is None else state
                 )
-            except StateStoreError:
-                self.logger.exception("could not queue supplemental settings audit for the newly committed generation")
-                try:
-                    self.settings_audit.capture_failure(
-                        generation_uuid=marker.generation_uuid,
-                        slot=marker.slot.value,
-                        captured_at=marker.created_at,
-                        error_type="PendingAuditStateWriteFailed",
-                    )
-                except SettingsAuditError:
-                    self.logger.exception("could not record incomplete supplemental settings audit")
+                self._complete_pending_settings_audit()
                 return
-            self._complete_pending_settings_audit()
-            return
-        if pending.generation_uuid != marker.generation_uuid:
-            # One pending audit is retained durably. If an older one remains
-            # blocked, record the newer generation as explicitly incomplete
-            # rather than overwrite the older pending identity or block backup.
-            try:
+            if pending.generation_uuid != marker.generation_uuid:
+                # Keep the older pending identity and explicitly record this
+                # generation's audit as incomplete rather than overwrite it.
                 self.settings_audit.capture_failure(
                     generation_uuid=marker.generation_uuid,
                     slot=marker.slot.value,
                     captured_at=marker.created_at,
                     error_type="PreviousAuditStillPending",
                 )
-            except SettingsAuditError:
-                self.logger.exception("could not record incomplete audit while a previous audit remains pending")
+        except Exception:
+            self.logger.exception(
+                "supplemental settings audit could not be completed for generation %s; backup remains committed",
+                marker.generation_uuid,
+            )
 
     def _complete_pending_settings_audit(self) -> bool:
         """Complete a settings audit or durably record why its supplemental scan was incomplete."""
