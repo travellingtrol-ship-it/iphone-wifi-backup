@@ -714,12 +714,13 @@ def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_r
         lambda *args, **kwargs: (_ for _ in ()).throw(SettingsInventoryError("unreadable preference")),
     )
 
-    assert runner._complete_pending_settings_audit() is True
-    assert runner.state_store.load().pending_settings_audit is None
-    record = runner.settings_audit.record_for_generation(generation_uuid)
-    assert record is not None
-    assert record["status"] == "incomplete"
-    assert record["error_type"] == "SettingsInventoryError"
+    assert runner._complete_pending_settings_audit(now) is False
+    pending = runner.state_store.load().pending_settings_audit
+    assert pending is not None
+    assert pending.generation_uuid == generation_uuid
+    assert pending.attempts == 1
+    assert pending.next_retry_at == now + timedelta(minutes=15)
+    assert runner.settings_audit.record_for_generation(generation_uuid) is None
 
 
 def test_recovery_confirms_persisted_process_group_is_gone_before_cleanup(
