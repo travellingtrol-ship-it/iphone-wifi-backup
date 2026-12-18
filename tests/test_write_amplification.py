@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import builtins
 import fcntl
-import hashlib
 import logging
 import os
 import shutil
