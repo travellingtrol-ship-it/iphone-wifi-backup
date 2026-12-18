@@ -11,7 +11,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - Two independently identifiable generations: `Backup-A/<UDID>` and `Backup-B/<UDID>`.
 - One successful backup every five days; the next interval starts only after a committed, verified backup.
 - Alternate A/B generations.
-- Quarterly full refresh of A, followed five days later by a full refresh of B.
+- Quarterly full refresh of A, followed five days later by a full refresh of B. Because the latest successful slot is protected, a due refresh may wait for that slot to become inactive; the observed A/B full-refresh interval can therefore drift to roughly 90–101 days.
 - Ordinary incremental backups update the older A/B slot in place. The most recently successful slot is verified and remains untouched as the protected recovery generation.
 - Each target slot is durably marked as updating and is unavailable for restore until verification and commit finish. An interrupted or uncertain target is rebuilt with a full backup; the protected slot remains unchanged.
 - The incremental path does not copy, clone, or hash the full generation. It writes the changed backup data and metadata produced by MobileBackup2, plus bounded journal and marker records.
