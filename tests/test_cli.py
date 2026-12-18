@@ -122,3 +122,42 @@ def test_resolve_parser_accepts_explicit_writer_stop_confirmation() -> None:
         "--action", "confirm-writer-stopped",
     ])
     assert args.action == "confirm-writer-stopped"
+
+
+
+def test_pinned_log_handler_rotates_with_directory_fd_relative_renames(tmp_path: Path) -> None:
+    state = tmp_path / "internal" / "state"
+    handler = cli_module.PinnedRotatingFileHandler(
+        state, maxBytes=48, backupCount=2
+    )
+    logger = __import__("logging").getLogger(f"test-pinned-log-{tmp_path.name}")
+    logger.setLevel(__import__("logging").INFO)
+    logger.handlers.clear()
+    logger.addHandler(handler)
+    try:
+        for index in range(8):
+            logger.info("record-%02d-abcdefghijkl", index)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    current = (state / "runner.log").read_text()
+    first = (state / "runner.log.1").read_text()
+    second = (state / "runner.log.2").read_text()
+    assert "record-07" in current
+    assert "record-06" in first
+    assert "record-05" in second
+    assert not (state / "runner.log.3").exists()
+
+
+def test_pinned_log_handler_refuses_symlinked_active_log(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    target = tmp_path / "outside.log"
+    target.write_text("outside")
+    (state / "runner.log").symlink_to(target)
+
+    with pytest.raises(OSError):
+        cli_module.PinnedRotatingFileHandler(state)
+
+    assert target.read_text() == "outside"
