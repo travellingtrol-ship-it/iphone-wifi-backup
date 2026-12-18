@@ -241,10 +241,10 @@ def test_full_refresh_warning_waits_if_daily_storage_warning_was_already_sent(
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
 
     assert len(alerts.storage_alert(70 * 1024**3, now)) == 2
-    assert alerts.full_refresh_alert(now) == []
+    assert alerts.daily_alert(200 * 1024**3, now) == []
     assert len(dispatcher.sent) == 1
 
-    assert len(alerts.full_refresh_alert(now + timedelta(days=1))) == 2
+    assert len(alerts.daily_alert(200 * 1024**3, now + timedelta(days=1))) == 2
     assert len(dispatcher.sent) == 2
 
 
