@@ -768,8 +768,6 @@ class BackupRunner:
                 return "device-unavailable"
             if device.udid.casefold() != self.config.device_udid.casefold():
                 raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
-            device_udid = self.config.device_udid
-
             result = self.inplace_updater.run(
                 slot=plan.slot.value,
                 device=device,
