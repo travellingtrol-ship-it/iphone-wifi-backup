@@ -6,6 +6,7 @@ import os
 import stat
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,20 @@ PHASES = {
 
 class InPlaceError(RuntimeError):
     """An in-place generation update cannot safely proceed or recover."""
+
+
+
+class TargetSlotDisposition(StrEnum):
+    EMPTY = "empty"
+    VERIFIED = "verified"
+    REBUILD_REQUIRED = "rebuild_required"
+
+
+@dataclass(frozen=True)
+class TargetSlotStatus:
+    disposition: TargetSlotDisposition
+    marker: Any | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -323,25 +338,26 @@ class InPlaceBackupUpdater:
             raise InPlaceError("generation does not meet the payload-audit verification level")
         return marker
 
-    def _read_target_marker(self, path: Path, slot: str):
-        """Trust the last committed marker; verify the protected anchor and new result fully."""
-        from .generation import GenerationError, read_marker
+    def _read_target_marker(self, path: Path, slot: str) -> TargetSlotStatus:
+        """Distinguish an empty slot from a present generation that must be rebuilt."""
+        from .generation import read_marker
         from .models import VerificationLevel
 
         if not self._path_exists(path):
-            return None
+            return TargetSlotStatus(TargetSlotDisposition.EMPTY)
         if path.is_symlink() or not path.is_dir():
             raise InPlaceError("inactive A/B target is not a real directory; refusing overwrite")
         try:
+            with os.scandir(path) as entries:
+                has_entries = next(entries, None) is not None
+        except OSError as exc:
+            raise InPlaceError("cannot safely inspect inactive A/B target") from exc
+        if not has_entries:
+            return TargetSlotStatus(TargetSlotDisposition.EMPTY, reason="target directory is empty")
+
+        try:
             marker = read_marker(path)
         except Exception as exc:
-            try:
-                with os.scandir(path) as entries:
-                    has_entries = next(entries, None) is not None
-            except OSError as scan_exc:
-                raise InPlaceError("cannot safely inspect inactive A/B target") from scan_exc
-            if not has_entries:
-                return None
             raise InPlaceError(
                 "inactive A/B target contains data but has no valid generation marker; operator review is required"
             ) from exc
@@ -355,9 +371,13 @@ class InPlaceBackupUpdater:
                 VerificationLevel.PHYSICAL_RESTORE,
             }
         ):
-            return None
+            return TargetSlotStatus(
+                TargetSlotDisposition.REBUILD_REQUIRED,
+                marker=marker,
+                reason="existing generation lacks payload-audit or durability evidence",
+            )
         self.storage_guard.validate_path_on_mount(path)
-        return marker
+        return TargetSlotStatus(TargetSlotDisposition.VERIFIED, marker=marker)
 
     def _verify_candidate(self, path: Path, *, allow_in_progress: bool):
         verify_with_inventory = getattr(self.verifier, "verify_with_inventory", None)
@@ -653,16 +673,23 @@ class InPlaceBackupUpdater:
                     raise InPlaceError("backup data exists but scheduler has no committed anchor; explicit initialization is required")
         previous_marker = None
         target_valid = False
-        if self._path_exists(target_path) and not dirty:
-            previous_marker = self._read_target_marker(target_path, slot)
-            if previous_marker is not None:
-                # The target's last committed marker proves it passed the full
-                # payload audit. The protected anchor is fully reverified above,
-                # and the updated target receives a fresh full payload audit
-                # after the writer exits. This avoids decrypting the same
-                # inactive manifest twice on every incremental run.
-                validate_tree(target_path)
-                target_valid = True
+        target_status = self._read_target_marker(target_path, slot) if not dirty else TargetSlotStatus(
+            TargetSlotDisposition.REBUILD_REQUIRED,
+            reason="an earlier in-place update left the slot marked in progress",
+        )
+        if target_status.disposition is TargetSlotDisposition.VERIFIED:
+            previous_marker = target_status.marker
+            # The target's last committed marker proves it passed the full
+            # payload audit. The protected anchor is reverified above, and the
+            # updated target receives a fresh payload audit after the writer exits.
+            validate_tree(target_path)
+            target_valid = True
+        elif target_status.disposition is TargetSlotDisposition.REBUILD_REQUIRED:
+            self.logger.warning(
+                "older A/B slot %s requires a full rebuild: %s",
+                slot,
+                target_status.reason or "incomplete previous generation",
+            )
         full = bool(full_requested or dirty or not target_valid)
         if not full and previous_marker is None:
             full = True
