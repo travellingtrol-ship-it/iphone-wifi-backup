@@ -846,6 +846,16 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     ):
         (legacy_path / name).write_bytes(data)
 
+    protected_b = config.backup_root / "Backup-B" / config.device_udid.upper()
+    protected_b.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"wifi-manifest"),
+        ("Manifest.db", b"wifi-database"),
+        ("Info.plist", b"wifi-info"),
+        ("Status.plist", b"wifi-status"),
+    ):
+        (protected_b / name).write_bytes(data)
+
     runner.initialize_state(
         confirm_device_udid=config.device_udid,
         confirm_backup_root=str(config.backup_root),
