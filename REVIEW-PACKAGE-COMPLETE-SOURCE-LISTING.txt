@@ -118,3 +118,1030 @@ BLOB SHA: 78bfecf5fc6c35b1ebc8570838c183e5313e1d04
 set -eu
 : "${IPHONE_BACKUP_PYTHON:?Set IPHONE_BACKUP_PYTHON in backup.env}"
 exec "$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" "$@"
+
+========================================================================================
+FILE: iphone-backup.py
+BLOB SHA: 43e2fbb345655e625bfc2845ac09eb9fc3d9f2cb
+========================================================================================
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A/B encrypted iPhone Wi-Fi backup runner.
+
+A single invocation runs at most one due backup. Failed runs do not advance
+state; a systemd timer retries the same pending slot later.
+"""
+from __future__ import annotations
+
+VERSION = "0.2.0-rc3"
+
+import argparse
+import calendar
+import fcntl
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# Deployment-specific values are supplied through a private systemd EnvironmentFile.
+# The public source contains only safe placeholders; no device identifiers or paths.
+SSD_MOUNT = Path(os.environ.get("IPHONE_BACKUP_MOUNT", "/mnt/iphone-backup"))
+BACKUP_ROOT = Path(os.environ.get(
+    "IPHONE_BACKUP_ROOT", str(SSD_MOUNT / "iPhone-Backups")
+))
+UDID = os.environ.get("IPHONE_BACKUP_UDID", "00000000-0000-0000-0000-000000000000")
+ZONE = ZoneInfo(os.environ.get("IPHONE_BACKUP_TIMEZONE", "UTC"))
+VENV = Path(os.environ.get("IPHONE_BACKUP_VENV", str(Path.home() / ".venvs/iphone-backup")))
+PMD = Path(os.environ.get("IPHONE_BACKUP_PMD", str(VENV / "bin" / "pymobiledevice3")))
+MOBDEV2_HOST = os.environ.get("IPHONE_BACKUP_MOBDEV2_HOST", "").strip()
+SECRET_TOOL = os.environ.get(
+    "IPHONE_BACKUP_SECRET_TOOL", shutil.which("secret-tool") or "secret-tool"
+)
+KEYRING_SERVICE = os.environ.get("IPHONE_BACKUP_KEYRING_SERVICE", "iphone-backup")
+
+STATE_DIR = Path(os.environ.get(
+    "IPHONE_BACKUP_STATE_DIR", str(Path.home() / ".local" / "state" / "iphone-backup")
+))
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "backup.log"
+LOCK_FILE = STATE_DIR / "backup.lock"
+
+BACKUP_INTERVAL = timedelta(days=5)
+FULL_INTERVAL_MONTHS = 3
+BACKUP_TIMEOUT_SECONDS = 8 * 60 * 60
+PROCESS_POLL_SECONDS = 60
+MIN_FREE_BYTES = 50 * 1024**3
+WARN_FREE_BYTES = 100 * 1024**3
+
+KEYRING_QUERY = [
+    SECRET_TOOL, "lookup", "service", KEYRING_SERVICE, "device", UDID
+]
+
+# New installations start with an intentionally old baseline, making A the first
+# full backup and B the next full backup five days later. Existing installations
+# can set these four values in their private EnvironmentFile.
+INITIAL_STATE = {
+    "schema": 1,
+    "last_success": os.environ.get(
+        "IPHONE_BACKUP_BASELINE_LAST_SUCCESS", "2000-01-01T00:00:00+00:00"
+    ),
+    "last_slot": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_SLOT", "B"),
+    "last_full_A": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_A") or None,
+    "last_full_B": os.environ.get("IPHONE_BACKUP_BASELINE_LAST_FULL_B") or None,
+}
+
+
+def now_local() -> datetime:
+    return datetime.now(ZONE)
+
+
+def parse_time(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timestamp has no timezone: {value!r}")
+    return parsed.astimezone(ZONE)
+
+
+def add_calendar_months(value: datetime, months: int) -> datetime:
+    month_index = value.year * 12 + value.month - 1 + months
+    year, month_zero = divmod(month_index, 12)
+    month = month_zero + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def choose_run(state: dict, now: datetime) -> tuple[str, bool]:
+    """Return next slot and whether that slot needs a quarterly full refresh."""
+    slot = "B" if state["last_slot"] == "A" else "A"
+
+    if slot == "A":
+        last_full_a = (
+            parse_time(state["last_full_A"])
+            if state["last_full_A"] else None
+        )
+        return "A", last_full_a is None or now >= add_calendar_months(
+            last_full_a, FULL_INTERVAL_MONTHS
+        )
+
+    last_full_a = (
+        parse_time(state["last_full_A"])
+        if state["last_full_A"] else None
+    )
+    last_full_b = (
+        parse_time(state["last_full_B"])
+        if state["last_full_B"] else None
+    )
+
+    # B's full refresh is paired five days after each successful full A.
+    b_full_due = last_full_a + BACKUP_INTERVAL if last_full_a else None
+    full_b_due = (
+        b_full_due is not None
+        and now >= b_full_due
+        and (last_full_b is None or last_full_b < b_full_due)
+    )
+    return "B", full_b_due
+
+
+def initial_state() -> dict:
+    return dict(INITIAL_STATE)
+
+
+def validate_state(state: dict) -> None:
+    expected = {"schema", "last_success", "last_slot", "last_full_A", "last_full_B"}
+    if set(state) != expected or state["schema"] != 1:
+        raise RuntimeError("Backup state file has an unsupported structure.")
+    if state["last_slot"] not in {"A", "B"}:
+        raise RuntimeError("Backup state contains an invalid last_slot.")
+    last_success = parse_time(state["last_success"])
+    for key in ("last_full_A", "last_full_B"):
+        if state[key] is not None and parse_time(state[key]) > last_success:
+            raise RuntimeError(f"Backup state timestamp {key} is later than last_success.")
+
+
+def load_state() -> dict:
+    if not STATE_FILE.is_file():
+        raise RuntimeError(
+            "Backup state is not initialized. Run this script once with --initialize."
+        )
+    with STATE_FILE.open(encoding="utf-8") as handle:
+        state = json.load(handle)
+    validate_state(state)
+    return state
+
+
+def save_state(state: dict) -> None:
+    validate_state(state)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    fd, temp_name = tempfile.mkstemp(prefix="state.", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, STATE_FILE)
+        dir_fd = os.open(STATE_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def configure_logging() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = RotatingFileHandler(
+        LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    file_handler.setFormatter(formatter)
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+    root.handlers.clear()
+    root.addHandler(file_handler)
+    root.addHandler(console_handler)
+
+
+def tree_size(path: Path) -> int:
+    """Return regular-file bytes below a generation, without following symlinks."""
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def check_storage(slot: str | None = None, full: bool = False) -> int:
+    # SSD_MOUNT is the UUID-named mount point; BACKUP_ROOT is a child directory.
+    if not SSD_MOUNT.is_mount():
+        raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+    if not BACKUP_ROOT.is_dir():
+        raise RuntimeError(f"Backup root is missing: {BACKUP_ROOT}")
+    for existing_slot in ("A", "B"):
+        directory = BACKUP_ROOT / f"Backup-{existing_slot}"
+        if not directory.is_dir():
+            raise RuntimeError(f"Expected generation directory is missing: {directory}")
+
+    free = shutil.disk_usage(SSD_MOUNT).free
+    if free < MIN_FREE_BYTES:
+        raise RuntimeError(
+            f"Only {free / 1024**3:.1f} GiB free; below 50 GiB. Backup postponed."
+        )
+    if full and slot in {"A", "B"}:
+        existing = tree_size(BACKUP_ROOT / f"Backup-{slot}")
+        required = existing + MIN_FREE_BYTES
+        if free < required:
+            raise RuntimeError(
+                f"Full Backup-{slot} needs staging space: "
+                f"{existing / 1024**3:.1f} GiB estimated existing size "
+                f"plus 50 GiB reserve; only {free / 1024**3:.1f} GiB free."
+            )
+    if free < WARN_FREE_BYTES:
+        logging.warning(
+            "SSD has %.1f GiB free; below the 100 GiB warning threshold.",
+            free / 1024**3,
+        )
+    else:
+        logging.info("SSD free space: %.1f GiB.", free / 1024**3)
+    return free
+
+
+def verify_backup(device_dir: Path) -> int:
+    """Verify completion metadata, encryption, password and readable file manifest."""
+    required = ("Status.plist", "Info.plist", "Manifest.plist", "Manifest.db")
+    missing = [name for name in required if not (device_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"Backup is missing required files: {', '.join(missing)}")
+
+    with (device_dir / "Manifest.plist").open("rb") as handle:
+        manifest = plistlib.load(handle)
+    if manifest.get("IsEncrypted") is not True:
+        raise RuntimeError("Backup manifest does not declare encryption enabled.")
+
+    # Status.plist's SnapshotState is not treated as proof of completion:
+    # pymobiledevice3 creates/initializes it before the transfer starts.
+    secret_result = subprocess.run(
+        KEYRING_QUERY, check=True, text=True, capture_output=True
+    )
+    password = secret_result.stdout.rstrip("\r\n")
+    if not password:
+        raise RuntimeError("GNOME Keyring returned an empty backup password.")
+
+    from pyiosbackup import Backup
+
+    backup = Backup.from_path(device_dir, password)
+    file_count = sum(1 for _ in backup.iter_files())
+    if file_count <= 0:
+        raise RuntimeError("Decrypted backup manifest contains no files.")
+    return file_count
+
+
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Stop the backup process and any children it may have started."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    # The CLI may have exited while a descendant remains in its process group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def run_command_with_monitoring(command: list[str]) -> None:
+    """Run backup with a hard timeout and periodic SSD-space observations."""
+    started = time.monotonic()
+    next_space_check = started
+    last_band = None
+    # A separate process group lets timeout/low-space handling stop descendants too.
+    process = subprocess.Popen(command, start_new_session=True)
+    try:
+        while True:
+            elapsed = time.monotonic() - started
+            if elapsed >= BACKUP_TIMEOUT_SECONDS:
+                stop_process_group(process)
+                raise subprocess.TimeoutExpired(command, BACKUP_TIMEOUT_SECONDS)
+
+            try:
+                return_code = process.wait(timeout=min(
+                    PROCESS_POLL_SECONDS,
+                    max(0.01, BACKUP_TIMEOUT_SECONDS - elapsed)
+                ))
+                if return_code:
+                    raise subprocess.CalledProcessError(return_code, command)
+                return
+            except subprocess.TimeoutExpired:
+                if time.monotonic() - started >= BACKUP_TIMEOUT_SECONDS:
+                    stop_process_group(process)
+                    raise subprocess.TimeoutExpired(command, BACKUP_TIMEOUT_SECONDS)
+
+            now_mono = time.monotonic()
+            if now_mono >= next_space_check:
+                if not SSD_MOUNT.is_mount():
+                    stop_process_group(process)
+                    raise RuntimeError("Backup SSD became unmounted during backup.")
+                free = shutil.disk_usage(SSD_MOUNT).free
+                band = "critical" if free < MIN_FREE_BYTES else (
+                    "warning" if free < WARN_FREE_BYTES else "normal"
+                )
+                if band != last_band:
+                    if band == "critical":
+                        logging.error(
+                            "Free space fell below 50 GiB during backup (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                        stop_process_group(process)
+                        raise RuntimeError(
+                            "Backup stopped below the 50 GiB reserve; "
+                            "the other A/B generation remains available."
+                        )
+                    elif band == "warning":
+                        logging.warning(
+                            "Free space fell below 100 GiB during backup (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                    else:
+                        logging.info(
+                            "Free space is back above 100 GiB (%.1f GiB).",
+                            free / 1024**3,
+                        )
+                    last_band = band
+                next_space_check = now_mono + PROCESS_POLL_SECONDS
+
+    except BaseException:
+        stop_process_group(process)
+        raise
+
+def full_transaction_paths(slot: str) -> tuple[Path, Path, Path]:
+    target = BACKUP_ROOT / f"Backup-{slot}"
+    staging = BACKUP_ROOT / f".Backup-{slot}.full-staging"
+    previous = BACKUP_ROOT / f".Backup-{slot}.previous"
+    return target, staging, previous
+
+
+def recover_full_transaction(slot: str) -> int | None:
+    """Recover a full-backup directory swap interrupted by a power loss."""
+    target, staging, previous = full_transaction_paths(slot)
+
+    if previous.exists():
+        if target.exists():
+            try:
+                count = verify_backup(target / UDID)
+            except Exception:
+                logging.warning(
+                    "Staged full generation was not verifiable; restoring previous Backup-%s.",
+                    slot,
+                )
+                shutil.rmtree(target)
+                os.replace(previous, target)
+                if staging.exists():
+                    shutil.rmtree(staging)
+                return None
+            else:
+                logging.info(
+                    "Recovered a completed full Backup-%s swap (%d manifest files).",
+                    slot, count,
+                )
+                shutil.rmtree(previous)
+                if staging.exists():
+                    shutil.rmtree(staging)
+                return count
+
+        # Power loss after moving the old target aside but before installing staging.
+        os.replace(previous, target)
+        if staging.exists():
+            shutil.rmtree(staging)
+        logging.warning("Restored previous Backup-%s after an interrupted swap.", slot)
+        return None
+
+    # Staging without a previous directory means the swap never began.
+    if staging.exists():
+        shutil.rmtree(staging)
+    return None
+
+
+def run_backup(slot: str, full: bool) -> int:
+    target = BACKUP_ROOT / f"Backup-{slot}"
+    destination = target
+
+    if full:
+        recovered_count = recover_full_transaction(slot)
+        if recovered_count is not None:
+            return recovered_count
+        _, destination, _ = full_transaction_paths(slot)
+        destination.mkdir(parents=True, exist_ok=True)
+
+    command = [str(PMD), "backup2", "backup"]
+    if MOBDEV2_HOST:
+        command.extend(["--mobdev2-host", MOBDEV2_HOST])
+    else:
+        command.append("--mobdev2")
+    command.extend(["--udid", UDID])
+    if full:
+        command.append("--full")
+    command.append(str(destination))
+
+    logging.info("Starting Backup-%s (full=%s).", slot, full)
+    # Enforce the 50 GiB floor for incremental and staged full runs alike.
+    run_command_with_monitoring(command)
+    file_count = verify_backup(destination / UDID)
+
+    if full:
+        _, staging, previous = full_transaction_paths(slot)
+        # Both directories are on the same SSD, so rename operations stay local.
+        os.replace(target, previous)
+        try:
+            os.replace(staging, target)
+        except Exception:
+            os.replace(previous, target)
+            raise
+        # Treat cleanup as part of the commit: if it fails, leave state unchanged.
+        # The next run can verify the installed generation and finish this cleanup.
+        shutil.rmtree(previous)
+
+    logging.info(
+        "Offline encrypted verification passed: %d files in manifest.", file_count
+    )
+    return file_count
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the next due A/B iPhone backup.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="check schedule and prerequisites without starting a backup",
+    )
+    parser.add_argument(
+        "--initialize",
+        action="store_true",
+        help="create the one-time state file from the reviewed existing-backup baseline",
+    )
+    args = parser.parse_args(argv)
+
+    os.umask(0o077)
+    configure_logging()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    with LOCK_FILE.open("a", encoding="utf-8") as lock_handle:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logging.info("Another backup process holds the lock; skipping this tick.")
+            return 0
+
+        if args.initialize:
+            if STATE_FILE.exists():
+                raise RuntimeError(
+                    f"Backup state already exists; refusing to overwrite it: {STATE_FILE}"
+                )
+            if not SSD_MOUNT.is_mount():
+                raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+            check_storage()
+            baseline_count = verify_backup(BACKUP_ROOT / "Backup-B" / UDID)
+            save_state(initial_state())
+            logging.info(
+                "Backup state initialized from the configured baseline "
+                "after verifying Backup-B (%d manifest files).",
+                baseline_count,
+            )
+            return 0
+
+        state = load_state()
+        now = now_local()
+        due_at = parse_time(state["last_success"]) + BACKUP_INTERVAL
+        if now < due_at:
+            logging.info("No backup due yet; next run is due at %s.", due_at.isoformat())
+            return 0
+
+        slot, full = choose_run(state, now)
+        if not SSD_MOUNT.is_mount():
+            raise RuntimeError(f"Backup SSD is not mounted at {SSD_MOUNT}")
+
+        # A dry run is read-only, including when a previous full swap needs recovery.
+        if args.dry_run and full:
+            _, staging_path, previous_path = full_transaction_paths(slot)
+            if staging_path.exists() or previous_path.exists():
+                logging.info(
+                    "Dry run: Backup-%s has a pending full-swap recovery.",
+                    slot,
+                )
+                return 0
+
+        # Recover an interrupted full-generation swap before checking that both
+        # visible A/B directories exist.
+        recovered_count = recover_full_transaction(slot) if full else None
+        check_storage(slot=slot, full=full and recovered_count is None)
+        if not PMD.is_file() and recovered_count is None:
+            raise RuntimeError(f"pymobiledevice3 executable is missing: {PMD}")
+
+        logging.info("Selected Backup-%s; full refresh=%s.", slot, full)
+        if args.dry_run:
+            logging.info("Dry run passed; no backup started.")
+            return 0
+
+        # A recovered, already-verified swap counts as the completed backup.
+        # Otherwise run the backup now. State advances only after verification.
+        if recovered_count is None:
+            run_backup(slot, full)
+        else:
+            logging.info(
+                "Recovered Backup-%s already verified (%d manifest files).",
+                slot, recovered_count,
+            )
+        completed = now_local().isoformat(timespec="seconds")
+        state["last_success"] = completed
+        state["last_slot"] = slot
+        if full:
+            state[f"last_full_{slot}"] = completed
+        save_state(state)
+        logging.info(
+            "Backup-%s completed and verified. Five-day interval starts now.",
+            slot,
+        )
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.TimeoutExpired:
+        logging.exception("Backup exceeded the eight-hour timeout.")
+        raise SystemExit(1)
+    except subprocess.CalledProcessError as error:
+        logging.error("Backup command failed with exit status %s.", error.returncode)
+        raise SystemExit(error.returncode or 1)
+    except Exception as error:
+        logging.exception("Backup run failed: %s", error)
+        raise SystemExit(1)
+
+========================================================================================
+FILE: iphone-backup.service
+BLOB SHA: 3a95fe015f882ac19c40ed02cac5445b6537e055
+========================================================================================
+[Unit]
+Description=Run the encrypted iPhone Wi-Fi backup check
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/iphone-backup/backup.env
+ExecStart=%h/bin/iphone-backup-launcher.sh
+
+========================================================================================
+FILE: iphone-backup.timer
+BLOB SHA: 77f548e0f0b23e76315a0dbc5c5070ccd9575836
+========================================================================================
+[Unit]
+Description=Check whether an iPhone backup is due every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+AccuracySec=1min
+Unit=iphone-backup.service
+
+[Install]
+WantedBy=timers.target
+
+========================================================================================
+FILE: pyproject.toml
+BLOB SHA: e4e08411102151519e94ac958fcfffa6e7033790
+========================================================================================
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iphone-wifi-backup"
+version = "0.1.0"
+description = "Crash-conscious encrypted local iPhone Wi-Fi backup runner for Linux"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "iPhone Wi-Fi Backup contributors" }]
+dependencies = [
+  "pymobiledevice3==11.75.0",
+  "pyiosbackup>=0.2.4,<0.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0,<9"]
+
+[project.scripts]
+iphone-backup = "iphone_backup.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+========================================================================================
+FILE: src/iphone_backup/__init__.py
+BLOB SHA: 49d522f836a949ec016260e6ae6ad86a90541646
+========================================================================================
+"""Encrypted local iPhone Wi-Fi backup runner."""
+
+__version__ = "0.1.0"
+
+========================================================================================
+FILE: src/iphone_backup/__main__.py
+BLOB SHA: eb53e2f31b2f703ad32ef64b8a41faa3e7d18e08
+========================================================================================
+from .cli import main
+
+raise SystemExit(main())
+
+========================================================================================
+FILE: src/iphone_backup/adoption.py
+BLOB SHA: cffbf91e1d4e688bdb23b27c4970f2092ba672c5
+========================================================================================
+"""Adopt previously verified USB/Wi-Fi backups into the new generation protocol."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+import os
+import stat
+from typing import Callable
+from uuid import uuid4
+
+from .durability import durable_candidate
+from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
+from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from .storage import path_under_root
+
+
+class AdoptionError(RuntimeError):
+    """An existing generation could not be adopted without ambiguity."""
+
+
+class LegacyGenerationAdopter:
+    def __init__(
+        self,
+        backup_root: Path,
+        storage_guard,
+        verifier: Callable[[Path, str], VerificationEvidence],
+        *,
+        tool_version: str = "legacy-origin-unknown",
+    ):
+        self.backup_root = Path(backup_root)
+        self.storage_guard = storage_guard
+        self.verifier = verifier
+        self.tool_version = tool_version
+
+    def adopt(self, path: Path, *, slot: Slot, device_udid: str) -> GenerationMarker:
+        path = path_under_root(self.backup_root, path, allow_missing=False)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect legacy generation: {exc}") from exc
+        if not path.is_dir() or path.is_symlink():
+            raise AdoptionError("legacy generation must be a real directory")
+
+        filesystem_type = self.storage_guard.validate()
+        try:
+            root_info = self.backup_root.stat()
+            generation_info = path.stat()
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect backup filesystem identity: {exc}") from exc
+        if (
+            (info.st_dev, info.st_ino) != (generation_info.st_dev, generation_info.st_ino)
+            or generation_info.st_dev != root_info.st_dev
+            or os.path.ismount(path)
+        ):
+            raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+        def revalidate_path_identity() -> None:
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise AdoptionError(f"legacy generation path changed during adoption: {exc}") from exc
+            if (
+                (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISDIR(current.st_mode)
+                or stat.S_ISLNK(current.st_mode)
+                or current.st_dev != root_info.st_dev
+                or os.path.ismount(path)
+            ):
+                raise AdoptionError("legacy generation path identity changed during adoption")
+
+        revalidate_path_identity()
+        marker_path = path / MARKER_NAME
+        try:
+            marker_path.lstat()
+            marker_exists = True
+        except FileNotFoundError:
+            marker_exists = False
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect generation marker: {exc}") from exc
+
+        needs_barrier = False
+        if marker_exists:
+            try:
+                marker = read_marker(path)
+            except GenerationError as exc:
+                raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
+            if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
+                raise AdoptionError("existing generation marker belongs to another slot or device")
+            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
+        else:
+            evidence = self._verify(path, device_udid)
+            marker = GenerationMarker(
+                generation_uuid=str(uuid4()),
+                transaction_id=str(uuid4()),
+                slot=slot,
+                device_udid=device_udid,
+                backup_format="mobilebackup2",
+                tool_version=self.tool_version,
+                created_at=datetime.now(timezone.utc),
+                full_backup=None,
+                parent_uuid=None,
+                verification=evidence,
+            )
+            try:
+                write_marker(path, marker)
+            except GenerationError as exc:
+                raise AdoptionError(f"cannot write legacy generation marker: {exc}") from exc
+            needs_barrier = True
+
+        barrier = None
+        if needs_barrier:
+            barrier = durable_candidate(path, filesystem_type=filesystem_type)
+            self.storage_guard.validate()
+            revalidate_path_identity()
+
+        # Publish no durability claim until a fresh verification after the
+        # durability barrier agrees with the evidence recorded in the marker.
+        # An interrupted or mismatched adoption remains visibly incomplete
+        # (durability=None) and can be retried without stale evidence.
+        fresh = self._verify(path, device_udid)
+        revalidate_path_identity()
+        if fresh.file_count != marker.verification.file_count:
+            raise AdoptionError("legacy generation file count changed during adoption")
+        if fresh.level != marker.verification.level:
+            raise AdoptionError("legacy generation verification level changed during adoption")
+
+        if barrier is not None:
+            durability = DurabilityEvidence(
+                method=str(barrier["method"]),
+                filesystem_type=str(barrier["filesystem_type"]),
+                regular_files=int(barrier["regular_files"]),
+                completed_at=datetime.fromtimestamp(
+                    int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc
+                ),
+            )
+            marker = replace(marker, durability=durability)
+            update_marker(
+                path,
+                marker,
+                expected_generation_uuid=marker.generation_uuid,
+                expected_transaction_id=marker.transaction_id,
+            )
+            self.storage_guard.validate()
+            revalidate_path_identity()
+        return marker
+
+    def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
+        try:
+            evidence = self.verifier(path, device_udid)
+        except Exception as exc:
+            raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
+        if not isinstance(evidence, VerificationEvidence):
+            raise AdoptionError("legacy verifier returned invalid evidence")
+        if (
+            evidence.level not in {
+                VerificationLevel.ENCRYPTED_MANIFEST,
+                VerificationLevel.PAYLOAD_AUDIT,
+                VerificationLevel.PHYSICAL_RESTORE,
+            }
+            or not evidence.manifest_ok
+            or evidence.file_count is None
+        ):
+            raise AdoptionError("legacy backup lacks encrypted-manifest verification")
+        return evidence
+
+========================================================================================
+FILE: src/iphone_backup/alerts.py
+BLOB SHA: a16f5e75eb510f076d5784a428725a22261a3771
+========================================================================================
+"""Daily alert orchestration with one shared throttle across both channels and alert types."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .durability import atomic_write_json, open_directory_nofollow
+from .models import PersistentState
+from .monitor import GIB, assess_full_backup_age, assess_storage
+from .notifications import Notification, NotificationDispatcher
+from .state_store import StateStore
+
+
+class AlertService:
+    def __init__(
+        self,
+        state_store: StateStore,
+        dispatcher: NotificationDispatcher,
+        *,
+        timezone_name: str,
+        min_free_bytes: int = 50 * GIB,
+        alert_free_bytes: int = 100 * GIB,
+    ):
+        self.state_store = state_store
+        self.dispatcher = dispatcher
+        self.timezone_name = timezone_name
+        self.timezone = ZoneInfo(timezone_name)
+        self.min_free_bytes = min_free_bytes
+        self.alert_free_bytes = alert_free_bytes
+
+    def _channel_deliveries(self) -> dict[str, datetime]:
+        path = self.state_store.path.with_name("alert-delivery.json")
+        try:
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("alert delivery state directory cannot be opened safely") from exc
+        try:
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {}
+            except OSError as exc:
+                raise RuntimeError("alert delivery state cannot be inspected safely") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("alert delivery state must be a single-link regular file")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise RuntimeError("alert delivery state changed while opening")
+                    raw_bytes = stream.read(65537)
+                if len(raw_bytes) > 65536:
+                    raise RuntimeError("alert delivery state exceeds its size limit")
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except RuntimeError:
+                raise
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("alert delivery state cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            raise RuntimeError("alert delivery state has an unsupported schema")
+        deliveries: dict[str, datetime] = {}
+        for channel in ("email", "iphone"):
+            value = raw.get(channel)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise RuntimeError("alert delivery timestamp is malformed")
+            try:
+                timestamp = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise RuntimeError("alert delivery timestamp is malformed") from exc
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise RuntimeError("alert delivery timestamp lacks a timezone")
+            deliveries[channel] = timestamp
+        return deliveries
+
+    def _channels_due_today(self, now: datetime) -> set[str]:
+        deliveries = self._channel_deliveries()
+        local_date = now.astimezone(self.timezone).date()
+        return {
+            channel for channel in ("email", "iphone")
+            if channel not in deliveries
+            or deliveries[channel].astimezone(self.timezone).date() != local_date
+        }
+
+    def _record_channel_deliveries(self, now: datetime, channels: set[str]) -> None:
+        deliveries = self._channel_deliveries()
+        for channel in channels:
+            if channel in {"email", "iphone"}:
+                deliveries[channel] = now
+        payload = {
+            "schema_version": 1,
+            **{
+                channel: deliveries[channel].astimezone(self.timezone).isoformat()
+                for channel in ("email", "iphone") if channel in deliveries
+            },
+        }
+        atomic_write_json(
+            self.state_store.path.with_name("alert-delivery.json"),
+            payload,
+            mode=0o600,
+        )
+
+    def _record_event(self, now: datetime, *, storage_due: bool, full_due: bool) -> None:
+        def update(current: PersistentState) -> PersistentState:
+            return PersistentState(
+                revision=current.revision,
+                scheduler=current.scheduler,
+                transaction=current.transaction,
+                last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
+                last_full_backup_alert_at=now if full_due else current.last_full_backup_alert_at,
+                pending_settings_audit=current.pending_settings_audit,
+            )
+        self.state_store.update(update)
+
+    def _send(
+        self,
+        notification: Notification,
+        now: datetime,
+        *,
+        storage_due: bool,
+        full_due: bool,
+    ):
+        channels = self._channels_due_today(now)
+        if not channels:
+            return []
+        results = self.dispatcher.send(notification, channels=channels)
+        successful = {result.channel for result in results if result.delivered}
+        if successful:
+            self._record_channel_deliveries(now, successful)
+            self._record_event(now, storage_due=storage_due, full_due=full_due)
+        return results
+
+    def daily_alert(self, free_bytes: int, now: datetime):
+        """Send a combined warning, retrying only channels that failed earlier today."""
+        state = self.state_store.load()
+        storage = assess_storage(
+            free_bytes, state, now, self.timezone_name,
+            min_free_bytes=self.min_free_bytes,
+            alert_free_bytes=self.alert_free_bytes,
+        )
+        full_age = assess_full_backup_age(state, now, self.timezone_name)
+        if not storage.alert_due and not full_age.alert_due:
+            return []
+
+        parts = []
+        if storage.alert_due:
+            free_gib = free_bytes / GIB
+            parts.append(
+                f"Storage: {storage.reason}. Available space: {free_gib:.1f} GiB. "
+                f"The backup scheduler preserves the {self.min_free_bytes / GIB:g} GiB minimum reserve."
+            )
+        if full_age.alert_due:
+            parts.append(
+                f"Full backup: {full_age.reason}. A successful full backup is required "
+                "to refresh the A/B recovery set."
+            )
+        priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
+        return self._send(
+            Notification("iPhone backup maintenance warning", "\n".join(parts), priority),
+            now,
+            storage_due=storage.alert_due,
+            full_due=full_age.alert_due,
+        )
+
+    def storage_alert(self, free_bytes: int, now: datetime):
+        state = self.state_store.load()
+        assessment = assess_storage(
+            free_bytes, state, now, self.timezone_name,
+            min_free_bytes=self.min_free_bytes,
+            alert_free_bytes=self.alert_free_bytes,
+        )
+        if not assessment.alert_due:
+            return []
+        priority = 5 if free_bytes < self.min_free_bytes else 3
+        return self._send(
+            Notification(
+                "iPhone backup SSD storage warning",
+                f"{assessment.reason}. Available space: {free_bytes / GIB:.1f} GiB.",
+                priority,
+            ),
+            now,
+            storage_due=True,
+            full_due=False,
+        )
+
+    def full_backup_age_alert(self, now: datetime):
+        state = self.state_store.load()
+        assessment = assess_full_backup_age(state, now, self.timezone_name)
+        if not assessment.alert_due:
+            return []
+        body = (
+            f"{assessment.reason}.\n"
+            "A successful full backup is required to refresh the A/B recovery set."
+        )
+        return self._send(
+            Notification("iPhone backup full refresh overdue", body, 3),
+            now,
+            storage_due=False,
+            full_due=True,
+        )
