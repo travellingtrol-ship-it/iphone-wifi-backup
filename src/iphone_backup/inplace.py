@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .models import Slot
 from uuid import UUID
 
 from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
