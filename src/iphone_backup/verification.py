@@ -15,6 +15,9 @@ from typing import Iterator
 from .models import VerificationEvidence, VerificationLevel
 
 
+IN_PROGRESS_MARKER_NAME = ".iphone-backup-in-progress.json"
+
+
 class VerificationError(RuntimeError):
     """Encrypted backup verification could not be completed."""
 
@@ -107,7 +110,11 @@ class EncryptedBackupVerifier:
 
     @contextmanager
     def open_backup(
-        self, backup_directory: Path, device_udid: str | None = None
+        self,
+        backup_directory: Path,
+        device_udid: str | None = None,
+        *,
+        allow_in_progress: bool = False,
     ) -> Iterator[object]:
         """Yield a decrypted backup whose plaintext manifest exists only in memory.
 
@@ -121,6 +128,18 @@ class EncryptedBackupVerifier:
             raise VerificationError("requested device identity differs from verifier configuration")
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
+        if not allow_in_progress:
+            for marker_path in (
+                backup_directory / IN_PROGRESS_MARKER_NAME,
+                backup_directory.parent / IN_PROGRESS_MARKER_NAME,
+            ):
+                try:
+                    marker_path.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise VerificationError("cannot safely inspect backup update marker") from exc
+                raise VerificationError("backup generation is currently marked as being updated")
 
         missing: list[str] = []
         for name in self.REQUIRED_FILES:
@@ -266,7 +285,13 @@ class EncryptedBackupVerifier:
         finally:
             os.close(current_fd)
 
-    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
+    def verify(
+        self,
+        backup_directory: Path,
+        device_udid: str | None = None,
+        *,
+        allow_in_progress: bool = False,
+    ) -> VerificationEvidence:
         """Decrypt the manifest, validate Status.plist, and audit every payload's path and size."""
         root = Path(backup_directory)
         root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -275,7 +300,7 @@ class EncryptedBackupVerifier:
         except OSError as exc:
             raise VerificationError(f"cannot safely open backup directory ({type(exc).__name__})") from exc
         try:
-            with self.open_backup(root, device_udid) as backup:
+            with self.open_backup(root, device_udid, allow_in_progress=allow_in_progress) as backup:
                 file_count = 0
                 for entry in backup.iter_files():
                     relative_path = Path(entry.hash_path)
