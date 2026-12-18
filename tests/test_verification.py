@@ -286,3 +286,52 @@ def test_verifier_can_audit_target_for_transaction_recovery_when_explicitly_allo
     install_password_lookup(monkeypatch)
     evidence = verifier().verify(backup_path, allow_in_progress=True)
     assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
+
+
+
+def test_verify_with_inventory_reuses_one_open_manifest_and_keeps_audit_supplemental(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+
+    backup_path = tmp_path / "backup"
+    backup_path.mkdir()
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    fake_backup = SimpleNamespace(
+        iter_files=lambda: iter([
+            SimpleNamespace(hash_path="payload.bin", size=16, encryption_key=b"encrypted")
+        ])
+    )
+    opened = []
+
+    @contextmanager
+    def open_once(path, device_udid=None, *, allow_in_progress=False):
+        opened.append(fake_backup)
+        yield fake_backup
+
+    monkeypatch.setattr(verifier, "open_backup", open_once)
+    monkeypatch.setattr(verifier, "_payload_size", lambda root_fd, relative_path: 32)
+
+    evidence, inventory, error = verifier.verify_with_inventory(
+        backup_path,
+        inventory_callback=lambda backup: {"HomeDomain/Library/Preferences/test.plist": "a" * 64},
+    )
+
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
+    assert evidence.file_count == 1
+    assert inventory == {"HomeDomain/Library/Preferences/test.plist": "a" * 64}
+    assert error is None
+    assert len(opened) == 1
+    assert opened[0] is fake_backup
+
+    evidence, inventory, error = verifier.verify_with_inventory(
+        backup_path,
+        inventory_callback=lambda backup: (_ for _ in ()).throw(RuntimeError("audit failure")),
+    )
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
+    assert inventory is None
+    assert isinstance(error, RuntimeError)
+    assert len(opened) == 2
