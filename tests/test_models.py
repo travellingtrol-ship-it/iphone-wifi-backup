@@ -193,3 +193,28 @@ def test_persistent_state_ignores_legacy_alert_timestamps_and_drops_them_on_save
     saved = restored.to_dict()
     assert "last_storage_alert_at" not in saved
     assert "last_full_backup_alert_at" not in saved
+
+
+
+def test_pending_settings_audit_persists_bounded_retry_state() -> None:
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    pending = PendingSettingsAudit(
+        generation_uuid=str(uuid4()),
+        active_path="/backup/Backup-A/device",
+        device_udid="device",
+        captured_at=now,
+        attempts=2,
+        next_retry_at=now + timedelta(minutes=30),
+        last_error="GenerationError",
+    )
+
+    assert PendingSettingsAudit.from_dict(pending.to_dict()) == pending
+
+    legacy = pending.to_dict()
+    legacy.pop("attempts")
+    legacy.pop("next_retry_at")
+    legacy.pop("last_error")
+    restored = PendingSettingsAudit.from_dict(legacy)
+    assert restored.attempts == 0
+    assert restored.next_retry_at is None
+    assert restored.last_error is None
