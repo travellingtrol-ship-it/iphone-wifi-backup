@@ -1,4 +1,5 @@
 import json
+import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -79,6 +80,20 @@ class FakeBackupTool:
             self.on_stopped()
 
 
+
+def tree_snapshot(root: Path) -> dict[str, tuple[int, int, str]]:
+    snapshot = {}
+    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        info = path.stat(follow_symlinks=False)
+        relative = str(path.relative_to(root))
+        snapshot[relative] = (
+            info.st_ino,
+            info.st_size,
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+    return snapshot
+
+
 def make_config(tmp_path: Path) -> BackupConfig:
     mount = tmp_path / "external"
     mount.mkdir()
@@ -136,6 +151,10 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     first = runner.run_once(start)
     runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     second = runner.run_once(start + timedelta(days=5))
+    protected_b = config.backup_root / "Backup-B" / config.device_udid
+    active_a = config.backup_root / "Backup-A" / config.device_udid
+    protected_snapshot = tree_snapshot(protected_b)
+    active_a_inode = active_a.stat().st_ino
     runner.transaction_manager.clock = lambda: start + timedelta(days=10)
     third = runner.run_once(start + timedelta(days=10))
 
@@ -144,6 +163,9 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert third.startswith("backup-complete:A:incremental")
     assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
     assert not hasattr(runner, "working_copy")
+    assert FakeBackupTool.calls[2][2] == config.backup_root / "Backup-A"
+    assert active_a.stat().st_ino == active_a_inode
+    assert tree_snapshot(protected_b) == protected_snapshot
 
     state = runner.state_store.load()
     assert state.scheduler.last_slot is Slot.A
