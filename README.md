@@ -12,11 +12,12 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - One successful backup every five days; the next interval starts only after a committed, verified backup.
 - Alternate A/B generations.
 - Quarterly full refresh of A, followed five days later by a full refresh of B.
-- Ordinary backups are incremental, but the writer operates on an independent working copy. The active generation is not passed to the incremental writer.
-- Incremental working copies use ordinary byte copies. Reflinks and hardlinks are not used.
+- Ordinary incremental backups update the older A/B slot in place. The most recently successful slot is verified and remains untouched as the protected recovery generation.
+- Each target slot is durably marked as updating and is unavailable for restore until verification and commit finish. An interrupted or uncertain target is rebuilt with a full backup; the protected slot remains unchanged.
+- The incremental path does not copy, clone, or hash the full generation. It writes the changed backup data and metadata produced by MobileBackup2, plus bounded journal and marker records.
 - A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery.
-- Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
-- Warn once daily when more than ten days have elapsed since the last successful backup, whether incremental or full. Any successful verified backup resets this timer.
+- Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer. Before a full refresh, require estimated backup size plus a safety margin and the 50 GiB reserve.
+- Warn once daily when more than ten days have elapsed since the last successful backup, whether incremental or full. Any successful verified backup resets this timer. Storage, backup-age and operational warnings have independent daily delivery slots per channel.
 - Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
 - No iCloud dependency.
 
@@ -27,20 +28,20 @@ The package is split by responsibility:
 - `config.py` — strict TOML configuration and path validation.
 - `device_discovery.py` — paired-UDID Bonjour discovery.
 - `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks.
-- `working_copy.py` — independent incremental staging with symlink/hardlink/special-file rejection and byte verification.
+- `inplace.py` — durable in-place transaction journal, protected A/B anchor, recovery and update markers.
 - `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
 - `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
 - `transaction.py` — journalled PREPARING, candidate registration, promotion, rollback, retirement, recovery and phase-aware operator resolution.
-- `scheduler.py`, `monitor.py`, `alerts.py`, `notifications.py` — cadence, thresholds, daily alert throttles, email and authenticated ntfy push.
+- `scheduler.py`, `monitor.py`, `alerts.py`, `notifications.py` — cadence, thresholds, per-alert-class daily throttles, email and authenticated ntfy push.
 - `settings_inventory.py`, `settings_audit.py` — hashes of selected settings artifacts; preference values are not stored.
 - `restore.py` — explicit-confirmation restore through the pymobiledevice3 Python API, retrieving the encryption password from Secret Service rather than process arguments.
 - `runner.py`, `cli.py` — orchestration and command-line interface.
 
 ## Verification levels and limitations
 
-A successful automated verification currently means that the backup is encrypted, its Info.plist identifies the expected source iPhone, and its encrypted manifest can be decrypted and enumerated. It does **not** mean every payload file has been independently decrypted and checked.
+A successful automated verification means that the backup is encrypted, Info.plist and Status.plist identify the expected source iPhone and a finished snapshot, the encrypted manifest can be decrypted and enumerated, and every manifest-listed payload path exists as a safe regular file with the expected encrypted size. Payload contents are not individually decrypted and compared with plaintext hashes, and no physical restore has yet been performed.
 
-Generation markers retain both verification and filesystem-durability evidence. Incremental staging uses independent copies; the original active generation remains untouched until the candidate is verified and promoted.
+Generation markers retain payload-audit and filesystem-durability evidence. During an incremental update, the older slot is marked unavailable and modified in place; the latest successful slot remains the protected recovery generation. The new marker and scheduler state are committed only after payload audit and the filesystem durability barrier.
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
