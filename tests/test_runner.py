@@ -558,6 +558,42 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
             ),
         ),
     )
+    anchor = config.backup_root / "Backup-B" / config.device_udid
+    anchor.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"manifest"),
+        ("Manifest.db", b"database"),
+        ("Info.plist", b"info"),
+        ("Status.plist", b"status"),
+        ("preserve.bin", b"verified protected anchor"),
+    ):
+        (anchor / name).write_bytes(data)
+    write_marker(
+        anchor,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now - timedelta(days=15),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.PAYLOAD_AUDIT,
+                verified_at=now - timedelta(days=15),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now - timedelta(days=15),
+            ),
+        ),
+    )
     runner.state_store.save(
         PersistentState(
             scheduler=SchedulerState(
