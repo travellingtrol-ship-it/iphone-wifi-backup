@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 import subprocess
+from importlib.metadata import version
 
 from packaging.version import Version
 from pyiosbackup.backup import Backup
@@ -22,7 +23,7 @@ def test_pinned_pyiosbackup_interfaces_import_and_support_manifest_adapter() -> 
     # explicit and fail CI immediately if the pinned upstream interface changes.
     assert callable(ManifestDbSqlite3)
     assert hasattr(ManifestDbSqlite3, "__new__")
-    assert Version("0.2.4") == Version(__import__("importlib.metadata").metadata.version("pyiosbackup"))
+    assert Version("0.2.4") == Version(version("pyiosbackup"))
 
 
 def test_pymobiledevice3_wifi_discovery_signature_is_compatible() -> None:
