@@ -1,3 +1,5 @@
+> **Historical architecture RFC — superseded.** This document describes the earlier copy/stage/swap design and its original full-backup-age alert wording. It is retained only as design history and is not the current implementation specification. The active design is in `CLEAN-REBUILD-PLAN.md` and `CLAUDE-REVIEW-REMEDIATION-PLAN.md`; the active code is under `src/iphone_backup/`.
+
 # Transaction Protocol Redesign — Architecture RFC v1
 
 Status: proposed design; not implemented or validated.
