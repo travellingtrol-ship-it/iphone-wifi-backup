@@ -384,20 +384,20 @@ def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
 
     first_result = runner.run_once(now)
     assert first_result == "not-due"
-    assert runner.state_store.load().pending_settings_audit is None
-    incomplete = runner.settings_audit.record_for_generation(generation)
-    assert incomplete is not None
-    assert incomplete["status"] == "incomplete"
+    pending = runner.state_store.load().pending_settings_audit
+    assert pending is not None
+    assert pending.attempts == 1
+    assert pending.next_retry_at == now + timedelta(minutes=15)
+    assert runner.settings_audit.record_for_generation(generation) is None
 
-    result = runner.run_once(now)
+    result = runner.run_once(now + timedelta(minutes=16))
 
     assert result == "not-due"
     assert runner.state_store.load().pending_settings_audit is None
-    assert attempts == 1
-    records = [json.loads(line) for line in runner.settings_audit.log_path.read_text().splitlines()]
-    assert len(records) == 1
-    assert records[0]["generation_uuid"] == generation
-    assert records[0]["status"] == "incomplete"
+    assert attempts == 2
+    record = runner.settings_audit.record_for_generation(generation)
+    assert record is not None
+    assert record["status"] == "complete"
 
 
 def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
