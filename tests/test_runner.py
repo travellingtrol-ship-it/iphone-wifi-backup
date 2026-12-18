@@ -203,6 +203,7 @@ def test_runner_marks_interrupted_in_place_target_unavailable_on_tool_failure(
     config = make_config(tmp_path)
     runner = make_runner(config)
     def failing_run(self, destination_parent, *, full, storage_mount):
+        FakeBackupTool.calls.append((self.config.device_udid, full, Path(destination_parent)))
         # Simulate a partially written in-place target before the writer exits.
         partial = destination_parent / self.config.device_udid
         partial.mkdir(parents=True, exist_ok=True)
