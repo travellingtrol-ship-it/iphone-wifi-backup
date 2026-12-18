@@ -133,7 +133,19 @@ def _status(config: BackupConfig) -> int:
         ),
         "storage_mounted": False,
         "free_bytes": None,
+        "notifications": {
+            "email_configured": bool(
+                config.notifications.email_sender and config.notifications.email_recipient
+            ),
+            "iphone_configured": bool(
+                config.notifications.ntfy_server and config.notifications.ntfy_topic
+            ),
+        },
     }
+    result["notifications"]["all_required_channels_configured"] = (
+        result["notifications"]["email_configured"]
+        and result["notifications"]["iphone_configured"]
+    )
     try:
         retry = RetryStateStore(config.state_directory / "retry-state.json").load()
         result["retry"] = {
