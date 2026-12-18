@@ -15,6 +15,7 @@ from pyiosbackup.manifest_dbs.manifest_db_interface import ManifestDb
 from pyiosbackup.manifest_plist import ManifestPlist
 from pymobiledevice3.cli.backup import cli as backup_cli
 from pymobiledevice3.lockdown import get_mobdev2_lockdowns
+from pymobiledevice3.services.mobilebackup2 import Mobilebackup2Service
 from typer.main import get_command
 
 
@@ -72,3 +73,9 @@ def test_runtime_and_test_locks_pin_every_installed_dependency() -> None:
             assert line.count("==") == 1, f"{lock_name} contains an unpinned dependency: {line}"
             package, expected = line.split("==", 1)
             assert version(package) == expected
+
+
+
+def test_pinned_mobilebackup2_restore_api_matches_restore_workflow() -> None:
+    parameters = inspect.signature(Mobilebackup2Service.restore).parameters
+    assert {"copy", "settings", "reboot", "remove", "skip_apps"} <= set(parameters)
