@@ -179,7 +179,10 @@ def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: 
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise StorageOperationError("backup slot must be a real directory")
     try:
-        children = list(slot_root.iterdir())
+        children = [
+            child for child in slot_root.iterdir()
+            if child.name != ".iphone-backup-in-progress.json"
+        ]
     except OSError as exc:
         raise StorageOperationError(f"cannot list backup slot directory: {exc}") from exc
     if not children:
