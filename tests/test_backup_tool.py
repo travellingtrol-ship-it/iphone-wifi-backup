@@ -1,6 +1,7 @@
 import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -349,3 +350,35 @@ def test_backup_tool_refuses_symlinked_log_directory(tmp_path: Path) -> None:
 
     with pytest.raises(BackupToolError, match="diagnostic log directory"):
         tool.run(tmp_path, full=True, storage_mount=tmp_path)
+
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd support is required")
+def test_real_process_group_identity_remains_pinned_until_all_children_exit() -> None:
+    from iphone_backup.backup_tool import (
+        _group_exists,
+        _pin_process_identity,
+        stop_process_group,
+    )
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    identity_fd = _pin_process_identity(process)
+    assert identity_fd is not None
+    try:
+        result = stop_process_group(
+            process,
+            graceful_seconds=1.0,
+            terminate_seconds=1.0,
+            kill_reap_seconds=2.0,
+            identity_fd=identity_fd,
+        )
+        assert result == process.returncode
+        assert not _group_exists(process.pid)
+    finally:
+        os.close(identity_fd)
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=2.0)
