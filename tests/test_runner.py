@@ -412,7 +412,7 @@ def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
     sentinel.write_bytes(b"existing backup data")
 
     runner = make_runner(config)
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime.now(timezone.utc) + timedelta(days=6))
 
     assert result == "needs-operator:state-missing"
     assert sentinel.read_bytes() == b"existing backup data"
@@ -490,7 +490,8 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     assert result == "initialized:full-A-pending"
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.A
-    assert state.scheduler.last_success_at is None
+    assert state.scheduler.last_slot is Slot.B
+    assert state.scheduler.last_success_at is not None
     for slot, (path, payload) in payloads.items():
         marker = read_marker(path)
         assert marker.slot is slot
