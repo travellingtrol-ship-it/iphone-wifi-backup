@@ -340,27 +340,6 @@ class AlertService:
             cooldowns={"full_refresh": timedelta(days=30)},
         )
 
-    def full_refresh_alert(self, now: datetime):
-        """Send a monthly, non-daily warning if a slot's quarterly full materially slipped."""
-        state = self.state_store.load()
-        assessment = assess_full_refresh(
-            state, now, self._full_refresh_baselines(state, now)
-        )
-        if not assessment.alert_due:
-            return []
-        return self._send_classes(
-            {
-                "full_refresh": (
-                    f"Quarterly full refresh: {assessment.reason}. "
-                    "This does not replace the ten-day warning based on any successful backup."
-                )
-            },
-            now,
-            priority=2,
-            title="iPhone backup quarterly full refresh overdue",
-            cooldowns={"full_refresh": timedelta(days=30)},
-        )
-
     def storage_alert(self, free_bytes: int, now: datetime):
         state = self.state_store.load()
         assessment = assess_storage(
