@@ -52,7 +52,6 @@ def sample_state() -> PersistentState:
         revision=7,
         scheduler=SchedulerState(last_success_at=now, pending_slot=Slot.B),
         transaction=tx,
-        last_storage_alert_at=now,
         pending_settings_audit=PendingSettingsAudit(
             generation_uuid=str(uuid4()),
             active_path="/mnt/backup/Backup-A/device-1",
