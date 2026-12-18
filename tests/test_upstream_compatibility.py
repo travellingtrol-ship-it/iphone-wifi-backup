@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import inspect
+import tomllib
 from importlib.metadata import version
+from pathlib import Path
 
 from packaging.version import Version
 from pyiosbackup.backup import Backup
@@ -15,6 +17,11 @@ from pymobiledevice3.lockdown import get_mobdev2_lockdowns
 from typer.main import get_command
 
 
+def _project_metadata() -> dict:
+    project_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    return tomllib.loads(project_path.read_text(encoding="utf-8"))["project"]
+
+
 def test_pinned_pyiosbackup_interfaces_import_and_support_manifest_adapter() -> None:
     assert callable(Backup)
     assert callable(Keybag.from_manifest)
@@ -24,7 +31,11 @@ def test_pinned_pyiosbackup_interfaces_import_and_support_manifest_adapter() -> 
     # explicit and fail CI immediately if the pinned upstream interface changes.
     assert callable(ManifestDbSqlite3)
     assert hasattr(ManifestDbSqlite3, "__new__")
-    assert Version("0.2.4") == Version(version("pyiosbackup"))
+    pyiosbackup_pin = next(
+        requirement for requirement in _project_metadata()["dependencies"]
+        if requirement.startswith("pyiosbackup==")
+    )
+    assert Version(pyiosbackup_pin.split("==", 1)[1]) == Version(version("pyiosbackup"))
 
 
 def test_pymobiledevice3_wifi_discovery_signature_is_compatible() -> None:
@@ -39,3 +50,8 @@ def test_pymobiledevice3_backup_command_exposes_required_options() -> None:
     assert backup_command is not None
     option_names = {parameter.name for parameter in backup_command.params}
     assert {"full", "mobdev2", "mobdev2_host", "udid"} <= option_names
+
+
+
+def test_project_declares_the_test_extra_used_by_ci() -> None:
+    assert "test" in _project_metadata()["optional-dependencies"]
