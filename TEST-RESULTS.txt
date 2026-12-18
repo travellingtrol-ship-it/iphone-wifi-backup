@@ -1,9 +1,10 @@
-Release candidate: 0.2.0-rc2
-Python syntax compilation: PASS
-Unittest suite: 44 tests passed
-OnCalendar expression '*-*-* *:00/15:00': parsed by systemd-analyze calendar
-systemd-analyze unit syntax: PASS with a placeholder executable; target user paths/session still require verification on the ThinkPad
-Execution mode: isolated test environment; no physical iPhone, keyring, or SSD used
-License: GPL-3.0-or-later; full LICENSE file included
-Privacy scan: PASS (no personal device UDID, IP, mount path, home path, or keyring secret)
-
+Release candidate: 0.2.0-rc4
+Python syntax compilation: PASS (GitHub Actions, Python 3.12)
+Unittest suite: 47 tests passed (GitHub Actions)
+CI operating system: Ubuntu 26.04.1
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49020980779
+Execution mode: automated unit/simulation tests; no physical iPhone, keyring, or backup SSD used
+Restore test: NOT RUN
+Payload-level decryption/integrity verification: NOT IMPLEMENTED
+Incremental interruption on physical device: NOT TESTED
+License: GPL-3.0-or-later

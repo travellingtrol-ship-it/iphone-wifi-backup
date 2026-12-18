@@ -1,36 +1,34 @@
-# Technical review report — 0.2.0-rc3
+# Technical review report — 0.2.0-rc4
 
 Updated: 12 December 2026
 
 ## Technical review baseline
 
-The 0.2.0-rc2 candidate was tested in an isolated environment:
-- 44 automated tests passed.
-- Python syntax compilation passed.
-- systemd calendar expression parsed with `systemd-analyze calendar`.
-- systemd unit syntax checked with a placeholder executable.
-- Tests used simulated CLI and filesystem operations; no physical iPhone, keyring or SSD was used.
+The 0.2.0-rc4 candidate was tested by GitHub Actions on Ubuntu 26.04.1 with Python 3.12:
+- Python syntax compilation passed for `iphone-backup.py` and `test_iphone_backup.py`.
+- 47 automated unit tests passed.
+- The CI run exercised the Python unit suite and compilation only; it did not use a physical iPhone, the GNOME Keyring, or the backup SSD.
 
-The 0.2.0-rc3 changes in this commit are legal, attribution and documentation changes. The test results above refer to rc2's technical code, not a newly executed rc3 test run.
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49020980779
 
-## Technical limitations
+## Changes in rc4
 
-- The verifier decrypts and enumerates the manifest; it does not independently decrypt every payload.
-- The timer calendar expression was parsed successfully. Actual `%h` paths and user-session behaviour have not been validated on the target ThinkPad.
-- Wi-Fi discovery, keyring availability under systemd, retry behaviour, and restore remain to be tested on a physical iPhone.
-- Email/iPhone notifications and the dated settings-change log remain planned features, not implemented functionality.
+1. **Safe handling of ambiguous verification failures:** `recover_full_transaction()` no longer treats every verification exception as proof of corruption. If the installed candidate cannot be verified while the previous generation still exists, it preserves both directories, logs a critical error and stops for manual resolution.
+2. **Safer full-swap rollback:** if installing the staged generation fails, the runner attempts to restore the previous generation. If that rollback also fails, it logs a critical error and explicitly preserves the previous and staging paths for manual recovery.
+3. **Dynamic keyring lookup:** the Secret Service command is now built at verification time from the current configured tool, service name and UDID, rather than frozen at module import.
+4. **Slot validation:** transaction path construction rejects slot values other than A or B.
+5. **Expanded regression tests:** tests cover verification exceptions preserving both generations, successful rollback after a failed stage rename, failed rollback preserving the previous directory, dynamic keyring command construction, and a real non-dry-run invocation in the 50–100 GiB warning band.
+6. Added a GitHub Actions workflow to compile the Python files and run the test suite on pushes and pull requests.
 
-## Legal review changes in rc3
+## Remaining technical limitations
 
-1. Removed blanket copyright assertions naming an undefined group of "contributors" from the Python runner and shell launcher.
-2. Clarified that copyright remains with the relevant rights holders and that the repository does not assert ownership of all AI-assisted or contributed material.
-3. Clarified the GPL-3.0-or-later grant and contributor authority without requesting a copyright assignment.
-4. Added legal and regulatory notes covering the EU Cyber Resilience Act, Product Liability Directive, GDPR context, US copyright authorship principles and US encryption export-control issues.
-5. Added primary-source references and corrected dependency attribution for `pymobiledevice3`.
-6. Clarified that the software invokes separately installed cryptographic/backup tools and that no export classification or formal legal opinion has been obtained.
+- The verifier checks required metadata, encryption status, password access and the decrypted manifest. It does **not** independently decrypt or checksum every payload file.
+- Incremental backups modify the selected generation in place. If a transfer is interrupted, that generation may be partially updated; the alternate A/B generation is left untouched. Physical-device testing of this failure mode remains outstanding.
+- The end-to-end A/B test uses a simulated device CLI and mocks the verifier. The unmocked verification path has unit tests with mocked Secret Service and pyiosbackup components, not a real encrypted device backup.
+- The timer, Wi-Fi discovery, keyring availability under the user's systemd session, retry behaviour and restore have not been validated on the physical ThinkPad/iPhone combination.
+- A real restore has not been tested.
+- Email/iPhone notifications and the dated settings/configuration-change log are not implemented.
 
-## Legal status and limits
+## Review conclusion
 
-This is a documentation-level risk reduction, not a legal certification. The actual rights in each copyrightable contribution and the complete export-control classification of the software have not been independently established. The legal note must be revisited if the project becomes monetised, is supplied commercially, or is maintained by a legal entity in a sustained commercial context.
-
-See [LEGAL-NOTICE.md](LEGAL-NOTICE.md), [LICENSING.md](LICENSING.md) and [UPSTREAM-REFERENCES.md](UPSTREAM-REFERENCES.md).
+The rc4 changes address the destructive recovery behaviour identified by the Gemini and source-code reviews. Automated tests pass. The candidate is improved but remains a peer-review build, not production-ready or approved for unattended backups. Continue independent review and physical-device validation before installation.
