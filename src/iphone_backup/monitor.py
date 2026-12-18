@@ -62,6 +62,41 @@ def assess_storage(
     )
 
 
+@dataclass(frozen=True)
+class FullRefreshAssessment:
+    overdue_slots: tuple[str, ...]
+    alert_due: bool
+    reason: str
+
+
+def assess_full_refresh(
+    state: PersistentState,
+    now: datetime,
+    baselines: dict[str, datetime],
+    *,
+    alert_after: timedelta = timedelta(days=101),
+) -> FullRefreshAssessment:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    overdue = []
+    for slot, last_full in (
+        ("A", state.scheduler.last_full_a_at),
+        ("B", state.scheduler.last_full_b_at),
+    ):
+        reference = last_full or baselines.get(slot)
+        if reference is None:
+            continue
+        if reference.tzinfo is None or reference.utcoffset() is None:
+            raise ValueError("full-refresh baseline must be timezone-aware")
+        if now.astimezone(timezone.utc) - reference.astimezone(timezone.utc) > alert_after:
+            overdue.append(slot)
+    if overdue:
+        reason = "quarterly full refresh materially overdue for slot(s): " + ", ".join(overdue)
+    else:
+        reason = "both A/B full-refresh ages are within the 101-day tolerance"
+    return FullRefreshAssessment(tuple(overdue), bool(overdue), reason)
+
+
 def assess_backup_age(
     state: PersistentState,
     now: datetime,
