@@ -22,6 +22,7 @@ from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .inplace import InPlaceBackupUpdater, InPlaceError
+from .retry import RetryStateStore, RetryStateError
 from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
@@ -49,6 +50,7 @@ class BackupRunner:
         self._pending_storage_warning = False
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
+        self.retry_state = RetryStateStore(config.state_directory / "retry-state.json")
         self.lock = ExclusiveRunLock(config.lock_path)
         self.verifier = EncryptedBackupVerifier(VerificationConfig(
             device_udid=config.device_udid,
@@ -519,12 +521,14 @@ class BackupRunner:
                 )
                 return "needs-operator"
             if inplace_recovery == "committed":
+                self.retry_state.clear()
                 self._complete_pending_settings_audit()
                 return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
                 if recovery == "committed":
+                    self.retry_state.clear()
                     self._complete_pending_settings_audit()
                 return f"recovered:{recovery}"
 
@@ -559,6 +563,30 @@ class BackupRunner:
                 self.logger.warning("backup postponed: %s", storage.reason)
                 return "postponed-low-space"
 
+            try:
+                retry_state = self.retry_state.load()
+            except RetryStateError as exc:
+                self.logger.critical("retry state is corrupt or unsafe: %s", exc)
+                self.alerts.operational_alert(
+                    "The backup retry state is corrupt or unsafe. Operator attention is required.",
+                    now,
+                )
+                return "needs-operator:retry-state"
+            if retry_state.next_retry_at is not None and now < retry_state.next_retry_at:
+                if retry_state.attempts >= 3:
+                    self.alerts.operational_alert(
+                        f"Repeated backup failures ({retry_state.attempts} attempts). "
+                        f"Last error: {retry_state.last_error or 'unknown'}. "
+                        f"Next retry is scheduled for {retry_state.next_retry_at.isoformat()}.",
+                        now,
+                    )
+                self.logger.warning(
+                    "backup retry backoff active until %s after %s failed attempts",
+                    retry_state.next_retry_at.isoformat(),
+                    retry_state.attempts,
+                )
+                return "retry-backoff"
+
             plan = plan_next_backup(state.scheduler, now)
             if not plan.due:
                 return "not-due"
@@ -579,6 +607,7 @@ class BackupRunner:
                 full_requested=plan.full,
             )
             if result.startswith("backup-complete:"):
+                self.retry_state.clear()
                 if not self._complete_pending_settings_audit():
                     self.logger.error("backup committed; supplemental settings audit remains pending")
                     try:
@@ -630,6 +659,22 @@ class BackupRunner:
                 except Exception as cleanup_error:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
             self.logger.error("backup attempt failed: %s", exc)
+            if not isinstance(exc, (LowSpaceError, StorageIdentityError)):
+                try:
+                    retry = self.retry_state.record_failure(
+                        now,
+                        str(exc),
+                        failure_class=type(exc).__name__,
+                    )
+                    if retry.attempts >= 3:
+                        self.alerts.operational_alert(
+                            f"Repeated backup failures ({retry.attempts} attempts). "
+                            f"Last error: {retry.last_error or 'unknown'}. "
+                            f"Next retry: {retry.next_retry_at.isoformat() if retry.next_retry_at else 'next timer run'}.",
+                            now,
+                        )
+                except Exception:
+                    self.logger.exception("could not persist backup failure backoff")
             return "failed"
         except Exception:
             if self._committed_transaction_needs_recovery():
@@ -641,6 +686,20 @@ class BackupRunner:
                 except Exception as cleanup_error:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
             self.logger.exception("unexpected backup runner failure")
+            try:
+                retry = self.retry_state.record_failure(
+                    now,
+                    "unexpected runner failure",
+                    failure_class="unexpected-runner-error",
+                )
+                if retry.attempts >= 3:
+                    self.alerts.operational_alert(
+                        f"Repeated unexpected backup runner failures ({retry.attempts} attempts). "
+                        f"Last error: {retry.last_error or 'unknown'}.",
+                        now,
+                    )
+            except Exception:
+                self.logger.exception("could not persist unexpected runner failure backoff")
             return "error"
         finally:
             if writer_stopped and self._pending_storage_warning:
