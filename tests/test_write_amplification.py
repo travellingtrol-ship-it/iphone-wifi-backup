@@ -169,6 +169,12 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
         storage_mountpoint=mount,
         state_directory=state_directory,
         device_udid=DEVICE,
+        pymobiledevice3=Path("/usr/bin/pymobiledevice3"),
+        backup_timeout_seconds=3600,
+        space_check_interval_seconds=30,
+        graceful_stop_seconds=30,
+        terminate_seconds=10,
+        kill_reap_seconds=10,
         min_free_bytes=50 * GIB,
         initial_full_backup_estimate_bytes=350 * GIB,
     )
