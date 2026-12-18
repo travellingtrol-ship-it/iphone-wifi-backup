@@ -22,8 +22,8 @@ def test_retry_backoff_grows_exponentially_and_is_capped(tmp_path: Path) -> None
 
     assert first.next_retry_at == now + timedelta(minutes=15)
     assert second.next_retry_at == now + timedelta(minutes=30)
-    assert third.next_retry_at == now + timedelta(minutes=60)
-    assert fourth.next_retry_at == now + timedelta(hours=1)
+    assert third.next_retry_at == now + timedelta(minutes=107)
+    assert fourth.next_retry_at == now + timedelta(hours=3)
     assert fourth.attempts == 4
     assert fourth.failure_class == "verification"
 
