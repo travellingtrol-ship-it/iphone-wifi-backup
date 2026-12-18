@@ -21,6 +21,7 @@ from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
+from .inplace import InPlaceBackupUpdater, InPlaceError
 from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
@@ -39,7 +40,6 @@ from .storage import (
 )
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager, current_boot_id
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
-from .working_copy import WorkingCopyBuilder, WorkingCopyError
 
 
 class BackupRunner:
@@ -65,12 +65,6 @@ class BackupRunner:
             config.backup_root,
             self.storage_guard,
             self.verifier.verify,
-        )
-        self.working_copy = WorkingCopyBuilder(
-            config.backup_root,
-            config.storage_mountpoint,
-            min_free_bytes=config.min_free_bytes,
-            free_space_probe=self._validated_free_space,
         )
         email = None
         if config.notifications.email_sender and config.notifications.email_recipient:
@@ -105,6 +99,14 @@ class BackupRunner:
             self.state_store,
             self.storage_guard,
             verification_runner=self.verifier.verify,
+        )
+        self.inplace_updater = InPlaceBackupUpdater(
+            config,
+            self.storage_guard,
+            self.state_store,
+            self.verifier,
+            free_space_probe=lambda path: self._validated_free_space(path, datetime.now(timezone.utc)),
+            logger=self.logger,
         )
 
     def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
@@ -507,6 +509,18 @@ class BackupRunner:
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
                 return "writer-still-running"
+            inplace_recovery = self.inplace_updater.recover()
+            if inplace_recovery == "writer-still-running":
+                return "writer-still-running"
+            if inplace_recovery == "needs-operator":
+                self.alerts.operational_alert(
+                    "An in-place A/B backup transaction needs operator resolution. The protected recovery generation has been preserved.",
+                    now,
+                )
+                return "needs-operator"
+            if inplace_recovery == "committed":
+                self._complete_pending_settings_audit()
+                return "recovered:in-place-commit"
             recovery = self.transaction_manager.recover()
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
@@ -558,136 +572,38 @@ class BackupRunner:
                 raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
             device_udid = self.config.device_udid
 
-            slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
-            ensure_directory(self.config.backup_root, slot_root)
-            active_path = resolve_device_backup_path(
-                self.config.backup_root, slot_root, device.udid
+            result = self.inplace_updater.run(
+                slot=plan.slot.value,
+                device=device,
+                now=now,
+                full_requested=plan.full,
             )
-            device_directory_name = active_path.name
-            previous_uuid = None
-            if self._path_exists(active_path):
-                previous_marker = self.adopter.adopt(
-                    active_path,
-                    slot=plan.slot,
-                    device_udid=device_udid,
-                )
-                previous_uuid = previous_marker.generation_uuid
-
-            full = plan.full or previous_uuid is None
-            transaction_id = str(uuid4())
-            candidate_uuid = str(uuid4())
-            candidate_parent = self.config.backup_root / ".staging" / transaction_id
-            candidate_path = candidate_parent / device_directory_name
-            rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
-            rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
-            quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
-
-            tx = TransactionRecord(
-                transaction_id=transaction_id,
-                slot=plan.slot,
-                phase=TransactionPhase.PREPARING,
-                candidate_path=str(candidate_path),
-                active_path=str(active_path),
-                rollback_path=str(rollback_path),
-                rejected_path=str(rejected_path),
-                quarantine_path=str(quarantine_path),
-                candidate_uuid=candidate_uuid,
-                device_udid=device_udid,
-                full_backup=full,
-                previous_uuid=previous_uuid,
-            )
-            self.transaction_manager.begin_preparing(tx)
-            transaction_started = True
-            ensure_directory(self.config.backup_root, candidate_parent)
-
-            if not full:
-                self.working_copy.build(active_path, candidate_path)
-
-            tool_config = BackupToolConfig(
-                executable=self.config.pymobiledevice3,
-                device_udid=device_directory_name,
-                mobdev2_host=device.host,
-                timeout_seconds=self.config.backup_timeout_seconds,
-                space_check_interval_seconds=self.config.space_check_interval_seconds,
-                graceful_stop_seconds=self.config.graceful_stop_seconds,
-                terminate_seconds=self.config.terminate_seconds,
-                kill_reap_seconds=self.config.kill_reap_seconds,
-                min_free_bytes=self.config.min_free_bytes,
-            )
-            backup_tool = PymobiledeviceBackupTool(
-                tool_config,
-                free_space_probe=lambda path: self._validated_free_space(path, now),
-                on_started=lambda pgid: self.transaction_manager.mark_writer_running(
-                    transaction_id, pgid
-                ),
-                on_stopped=lambda: self.transaction_manager.mark_writer_stopped(transaction_id),
-            )
-            info_signature_before = self._info_plist_signature(candidate_path)
-            self.transaction_manager.mark_writer_starting(transaction_id)
-            writer_stopped = False
-            try:
-                backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
-                writer_stopped = True
-                self.storage_guard.validate()
-                info_signature_after = self._info_plist_signature(candidate_path)
-                if info_signature_after is None or info_signature_after == info_signature_before:
-                    raise BackupToolError(
-                        "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
-                    )
-            except ShutdownIncompleteError:
-                writer_stopped = False
-                raise
-            except BackupToolError:
-                writer_stopped = True
-                raise
-
-            if candidate_path.is_symlink() or not candidate_path.is_dir():
-                raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
-
-            evidence = self.verifier.verify(candidate_path, device_udid)
-            marker = GenerationMarker(
-                generation_uuid=candidate_uuid,
-                transaction_id=transaction_id,
-                slot=plan.slot,
-                device_udid=device_udid,
-                backup_format="mobilebackup2",
-                tool_version=self._tool_version(),
-                created_at=now.astimezone(timezone.utc),
-                full_backup=full,
-                parent_uuid=previous_uuid if not full else None,
-                verification=evidence,
-            )
-            write_marker(candidate_path, marker)
-            self.transaction_manager.register_candidate(tx)
-            result = self.transaction_manager.promote()
-            if result == "rolled_back":
-                self.logger.error(
-                    "backup attempt failed; the previous generation was restored: slot=%s device=%s",
-                    plan.slot.value,
-                    device_udid,
-                )
-                return "backup-failed:rolled-back"
-            self.logger.info(
-                "backup committed: slot=%s mode=%s device=%s host=%s",
-                plan.slot.value,
-                "full" if full else "incremental",
-                device_udid,
-                device.host,
-            )
-            if not self._complete_pending_settings_audit():
-                self.logger.error("backup committed; supplemental settings audit remains pending")
-                try:
-                    self.alerts.operational_alert(
-                        "A backup completed, but its supplemental settings audit remains pending.",
-                        now,
-                    )
-                except Exception:
-                    self.logger.exception("could not deliver settings-audit-pending alert")
-            return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
+            if result.startswith("backup-complete:"):
+                if not self._complete_pending_settings_audit():
+                    self.logger.error("backup committed; supplemental settings audit remains pending")
+                    try:
+                        self.alerts.operational_alert(
+                            "A backup completed, but its supplemental settings audit remains pending.",
+                            now,
+                        )
+                    except Exception:
+                        self.logger.exception("could not deliver settings-audit-pending alert")
+            return result
 
         except ShutdownIncompleteError as exc:
-            self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
+            writer_stopped = False
+            self.logger.critical("backup writer shutdown could not be proven; in-place target remains unavailable: %s", exc)
             return "needs-operator:writer-shutdown"
+        except InPlaceError as exc:
+            self.logger.critical("in-place A/B update requires recovery or operator attention: %s", exc)
+            try:
+                self.alerts.operational_alert(
+                    f"In-place A/B backup update requires attention: {exc}",
+                    now,
+                )
+            except Exception:
+                self.logger.exception("could not deliver in-place recovery alert")
+            return "needs-operator"
         except NeedsOperatorError as exc:
             self.logger.critical("transaction requires operator resolution: %s", exc)
             try:
@@ -704,7 +620,7 @@ class BackupRunner:
         except AdoptionError as exc:
             self.logger.error("existing generation could not be adopted: %s", exc)
             return "legacy-adoption-failed"
-        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+        except (BackupToolError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
             if self._committed_transaction_needs_recovery():
                 self.logger.exception("backup committed; transaction retirement/recovery remains pending")
                 return "backup-committed-retirement-pending"
