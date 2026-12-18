@@ -1,0 +1,1 @@
+Please review the supplied code and documentation. The code is supposed to fulfil the requirements described in PROJECT-HANDOVER.txt. Please verify whether the code actually does this, identify any errors or shortcomings you find at any level, and consider whether the code can be simplified. Provide your independent assessment and recommendations. Do not modify the code.
