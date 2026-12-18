@@ -204,8 +204,8 @@ class BackupConfig:
             raise ConfigurationError("notification token service and key must be non-empty")
         email_configured = bool(notification_config.email_sender and notification_config.email_recipient and notification_config.sendmail)
         iphone_configured = bool(notification_config.ntfy_server and notification_config.ntfy_topic)
-        if email_configured != iphone_configured:
-            raise ConfigurationError("email and iPhone push channels must be configured together")
+        # Channels are independent: a missing email or push configuration
+        # must be reported, but must never prevent an otherwise safe backup.
 
         def positive_number(table: dict[str, Any], key: str, default: float) -> float:
             try:
