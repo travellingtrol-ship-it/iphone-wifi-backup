@@ -7,9 +7,12 @@ import subprocess
 import time
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
+from .durability import DurabilityError, ensure_directory_path_nofollow
 from .storage import available_bytes
 
 
@@ -45,6 +48,9 @@ class BackupToolConfig:
     terminate_seconds: float = 10.0
     kill_reap_seconds: float = 10.0
     min_free_bytes: int = 50 * 1024**3
+    log_directory: Path | None = None
+    log_max_bytes: int = 5 * 1024 * 1024
+    log_keep: int = 10
 
     def __post_init__(self) -> None:
         if not self.device_udid:
@@ -57,6 +63,8 @@ class BackupToolConfig:
             raise ValueError("shutdown waits must be positive and bounded")
         if self.min_free_bytes <= 0:
             raise ValueError("minimum free-space reserve must be positive")
+        if self.log_max_bytes <= 0 or self.log_keep < 1:
+            raise ValueError("diagnostic log size and retention must be positive")
 
 
 def build_backup_command(config: BackupToolConfig, destination_parent: Path, *, full: bool) -> list[str]:
@@ -145,6 +153,7 @@ class PymobiledeviceBackupTool:
         sleeper: Callable[[float], None] = time.sleep,
         on_started: Callable[[int], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
+        logger=None,
     ):
         self.config = config
         self.free_space_probe = free_space_probe
@@ -152,6 +161,93 @@ class PymobiledeviceBackupTool:
         self.sleeper = sleeper
         self.on_started = on_started
         self.on_stopped = on_stopped
+        self.logger = logger
+        self.last_log_path: Path | None = None
+        self.log_error: str | None = None
+
+    def _prepare_output_log(self) -> int | None:
+        directory = self.config.log_directory
+        if directory is None:
+            return None
+        try:
+            directory_fd = ensure_directory_path_nofollow(Path(directory))
+        except (OSError, DurabilityError) as exc:
+            raise BackupToolError("cannot safely create pymobiledevice3 diagnostic log directory") from exc
+        try:
+            candidates = []
+            for name in os.listdir(directory_fd):
+                if not (name.startswith("pymobiledevice3-") and name.endswith(".log")):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                except OSError as exc:
+                    raise BackupToolError("cannot inspect an existing pymobiledevice3 log safely") from exc
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise BackupToolError("existing pymobiledevice3 log is not a single-link regular file")
+                candidates.append((info.st_mtime_ns, name))
+            candidates.sort(reverse=True)
+            for _, name in candidates[max(0, self.config.log_keep - 1):]:
+                os.unlink(name, dir_fd=directory_fd)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            name = f"pymobiledevice3-{stamp}-{uuid4().hex[:8]}.log"
+            fd = os.open(
+                name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=directory_fd,
+            )
+            self.last_log_path = Path(directory) / name
+            return fd
+        finally:
+            os.close(directory_fd)
+
+    def _drain_output(self, stream, log_fd: int) -> None:
+        written = 0
+        failed = False
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if failed or written >= self.config.log_max_bytes:
+                    continue
+                remaining = self.config.log_max_bytes - written
+                view = memoryview(chunk[:remaining])
+                while view:
+                    try:
+                        count = os.write(log_fd, view)
+                    except OSError as exc:
+                        self.log_error = type(exc).__name__
+                        failed = True
+                        break
+                    if count <= 0:
+                        self.log_error = "short-write"
+                        failed = True
+                        break
+                    written += count
+                    view = view[count:]
+        except Exception as exc:
+            self.log_error = type(exc).__name__
+            # Keep draining the pipe even if the diagnostic file fails.
+            try:
+                while stream.read(65536):
+                    pass
+            except Exception:
+                pass
+        finally:
+            try:
+                os.fsync(log_fd)
+            except OSError as exc:
+                self.log_error = self.log_error or type(exc).__name__
+            try:
+                os.close(log_fd)
+            except OSError:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
         process = None
