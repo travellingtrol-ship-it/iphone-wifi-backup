@@ -42,7 +42,11 @@ class FakeStorageGuard:
 
 
 class FakeVerifier:
+    def __init__(self):
+        self.verified_paths = []
+
     def verify(self, path: Path, *, allow_in_progress: bool = False):
+        self.verified_paths.append(Path(path))
         return VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
@@ -179,11 +183,12 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
         min_free_bytes=50 * GIB,
         initial_full_backup_estimate_bytes=350 * GIB,
     )
+    verifier = FakeVerifier()
     updater = InPlaceBackupUpdater(
         config,
         FakeStorageGuard(),
         store,
-        FakeVerifier(),
+        verifier,
         free_space_probe=lambda path, timestamp: 500 * GIB,
         logger=logging.getLogger("test-write-amplification"),
     )
@@ -266,6 +271,7 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     monkeypatch.setattr(Path, "open", real_path_open)
     monkeypatch.setattr(builtins, "open", real_builtin_open)
     assert result == "backup-complete:A:incremental:in-place"
+    assert verifier.verified_paths == [anchor, target]
     assert target.stat().st_ino == target_inode_before
     assert anchor.stat().st_ino == anchor_inode_before
     assert _inventory(anchor, real_read_bytes) == protected_before
