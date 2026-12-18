@@ -5,7 +5,6 @@ import argparse
 import json
 import logging
 import os
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .config import BackupConfig, ConfigurationError
@@ -71,29 +70,103 @@ def _parser() -> argparse.ArgumentParser:
 
 
 
-class PinnedRotatingFileHandler(RotatingFileHandler):
-    """Rotating log whose parent directory is held open without following symlinks."""
+class PinnedRotatingFileHandler(logging.Handler):
+    """Size-rotating log using a pinned directory fd and dir_fd-relative renames."""
 
-    def __init__(self, state_directory: Path, **kwargs):
-        self._state_directory_fd = ensure_directory_path_nofollow(state_directory)
+    def __init__(self, state_directory: Path, *, maxBytes: int = 5 * 1024 * 1024,
+                 backupCount: int = 5, encoding: str = "utf-8"):
+        super().__init__()
+        if maxBytes <= 0 or backupCount < 1:
+            raise ValueError("log size and backup count must be positive")
+        self.max_bytes = maxBytes
+        self.backup_count = backupCount
+        self.encoding = encoding
+        self._directory_fd = ensure_directory_path_nofollow(state_directory)
+        self._file_fd = -1
         try:
-            super().__init__(
-                f"/proc/self/fd/{self._state_directory_fd}/runner.log",
-                **kwargs,
-            )
+            self._file_fd = self._open_active()
         except BaseException:
-            os.close(self._state_directory_fd)
-            self._state_directory_fd = -1
+            os.close(self._directory_fd)
+            self._directory_fd = -1
             raise
+
+    def _checked_regular(self, name: str) -> bool:
+        import stat
+        try:
+            info = os.stat(name, dir_fd=self._directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"log rotation entry is not a single-link regular file: {name}")
+        return True
+
+    def _open_active(self) -> int:
+        import stat
+        fd = os.open(
+            "runner.log",
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600, dir_fd=self._directory_fd,
+        )
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise OSError("runner.log is not a single-link regular file")
+        return fd
+
+    def _rotate(self) -> None:
+        if self._file_fd >= 0:
+            os.fsync(self._file_fd)
+            os.close(self._file_fd)
+            self._file_fd = -1
+        oldest = f"runner.log.{self.backup_count}"
+        if self._checked_regular(oldest):
+            os.unlink(oldest, dir_fd=self._directory_fd)
+        for index in range(self.backup_count - 1, 0, -1):
+            source, destination = f"runner.log.{index}", f"runner.log.{index + 1}"
+            if self._checked_regular(source):
+                if self._checked_regular(destination):
+                    os.unlink(destination, dir_fd=self._directory_fd)
+                os.replace(source, destination,
+                           src_dir_fd=self._directory_fd, dst_dir_fd=self._directory_fd)
+        if self._checked_regular("runner.log"):
+            if self._checked_regular("runner.log.1"):
+                os.unlink("runner.log.1", dir_fd=self._directory_fd)
+            os.replace("runner.log", "runner.log.1",
+                       src_dir_fd=self._directory_fd, dst_dir_fd=self._directory_fd)
+        self._file_fd = self._open_active()
+        os.fsync(self._directory_fd)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            data = (self.format(record) + "\n").encode(self.encoding, errors="backslashreplace")
+            info = os.fstat(self._file_fd)
+            if info.st_size > 0 and info.st_size + len(data) > self.max_bytes:
+                self._rotate()
+            view = memoryview(data)
+            while view:
+                written = os.write(self._file_fd, view)
+                if written <= 0:
+                    raise OSError("short write to runner log")
+                view = view[written:]
+        except Exception:
+            self.handleError(record)
 
     def close(self) -> None:
         try:
-            super().close()
-        finally:
-            fd = getattr(self, "_state_directory_fd", -1)
+            fd = getattr(self, "_file_fd", -1)
             if fd >= 0:
-                self._state_directory_fd = -1
-                os.close(fd)
+                self._file_fd = -1
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        finally:
+            directory_fd = getattr(self, "_directory_fd", -1)
+            if directory_fd >= 0:
+                self._directory_fd = -1
+                os.close(directory_fd)
+            super().close()
 
 
 def _configure_logging(config: BackupConfig) -> logging.Logger:
