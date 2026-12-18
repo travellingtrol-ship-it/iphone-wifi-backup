@@ -610,14 +610,10 @@ class BackupRunner:
                 self.storage_guard.validate()
             except Exception:
                 if self.state_store.has_persisted_state():
-                    for alert_method, label in (
-                        (self.alerts.backup_age_alert, "overdue-backup"),
-                        (self.alerts.full_refresh_alert, "quarterly-full-refresh"),
-                    ):
-                        try:
-                            alert_method(now)
-                        except Exception:
-                            self.logger.exception("could not evaluate or deliver the %s warning", label)
+                    try:
+                        self.alerts.backup_age_alert(now)
+                    except Exception:
+                        self.logger.exception("could not evaluate or deliver the overdue-backup warning")
                 raise
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             interrupted = self._recover_interrupted_preparing()
