@@ -1,0 +1,117 @@
+name: Build DeepSeek handoff ZIP
+
+on:
+  push:
+    branches:
+      - export/deepseek-handoff
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: export/deepseek-handoff
+      - name: Build flat, sanitized project handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/deepseek-package
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          root = Path(".")
+          excluded_parts = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules"}
+          excluded_names = {".env", "id_rsa", "id_ed25519", "credentials.json", "secrets.json"}
+          allowed_suffixes = {".py", ".sh", ".md", ".txt", ".toml", ".yml", ".yaml", ".service", ".timer", ".example", ".gitignore"}
+          files = []
+          for raw in __import__("subprocess").check_output(["git", "ls-files", "-z"]).decode().split("\0"):
+              if not raw:
+                  continue
+              p = Path(raw)
+              if any(part in excluded_parts for part in p.parts):
+                  continue
+              if p.name.lower() in excluded_names:
+                  continue
+              low = p.name.lower()
+              if (".env" in low and not low.endswith(".env.example")) or any(x in low for x in ("secret", "credential", "private_key", "id_rsa")):
+                  continue
+              if p.suffix.lower() not in allowed_suffixes and p.name != ".gitignore":
+                  continue
+              if p.is_file():
+                  data = p.read_bytes()
+                  if b"\x00" in data:
+                      continue
+                  files.append((raw, data))
+
+          handoff = """IPHONE WI-FI BACKUP — DEEPSEEK PROJECT HANDOFF
+
+          Repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+          Primary implementation PR: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/14
+          Current engineering follow-up PR: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/pull/22
+          Snapshot included: PR #22 head, commit 814f14b2ea8601b676faa6f508af026f8113f572
+          PR #22 is based on PR #14's implementation branch. It is not merged.
+          GitHub Actions for PR #22: Python tests completed successfully (latest checked run).
+
+          PROJECT GOAL
+          Build a reliable unattended encrypted iPhone Wi-Fi backup system running on an Ubuntu laptop, storing backups on a validated external SSD, with safe A/B generations, recovery, verification, restore, scheduling and notifications.
+
+          ENGINEERING RULES
+          - Preserve existing backup data; never risk destructive changes to active generations.
+          - Treat correctness, crash consistency, durability and recoverability as higher priority than convenience.
+          - Do not claim physical-device validation from unit tests.
+          - Do not merge, install, pair/operate a real device, or mutate real Backup-A/Backup-B data without explicit user approval.
+          - Make changes on a separate branch and PR; do not modify PR #14 in place.
+          - After publishing a replacement review PR, close superseded review PRs. PRs #15–#21 were closed. PR #14 remains the main implementation PR; PR #22 is the current follow-up. Older PRs #1–#13 are historical and are not part of this cleanup.
+          - Qodo is optional. Do not spend engineering time troubleshooting review bots. Use code inspection, regression tests and GitHub Actions.
+          - Do not claim tests were run locally. Report only actual CI results.
+
+          CURRENT IMPLEMENTATION SNAPSHOT
+          - PR #14 is the clean rebuild implementation on branch implementation/clean-rebuild-v1.
+          - PR #22 adds: fstat-based ext4/xfs storage identity check on the opened mount descriptor; strict SnapshotState=finished verification; newline-aware settings snapshot size limits; controlled handling of StorageOperationError in CLI verification; explicit legacy systemd writer shutdown instructions.
+          - PR #22 CI: Python tests successful on commit 814f14b2ea8601b676faa6f508af026f8113f572.
+          - Neither PR #14 nor #22 is merged.
+
+          KNOWN ENGINEERING WORK STILL REQUIRED
+          The PR #22 description identifies remaining review findings:
+          1. Add bounded restore/inactivity deadlines and bounded connection teardown; release locks and private snapshot material reliably on timeout.
+          2. Isolate historical audit-segment recovery so malformed/unreadable old history cannot indefinitely block a new backup; preserve explicit audit integrity reporting.
+          3. Make legacy journal migration restartable across crashes between archiving old state and durable replacement journal creation.
+          4. Keep notification delivery from blocking live-writer monitoring, reserve checks and shutdown escalation; use cancellation-aware/asynchronous handling or stop writer before delivery when required.
+          5. Separate device-reported UDID selection from legacy active-directory spelling used for staging/output mapping.
+          6. Revisit notification priority/allowance so an overdue-full warning cannot suppress a critical storage warning when storage is available.
+          7. Document the first backup behavior after importing legacy scheduler history.
+          8. Recheck all CodeRabbit findings against the current source; do not assume bot review is complete.
+
+          PHYSICAL ACCEPTANCE STILL REQUIRED
+          Full Wi-Fi backup on the actual iPhone; incremental backup; interruption and retry; SSD disconnect/reconnect; unattended keyring behavior; notifications; settings audit; and restore to a compatible device. Unit tests and CI do not prove these.
+
+          SECURITY / PRIVACY SCOPE
+          This archive is built from tracked source, tests, documentation, sample configuration, and systemd/CI definitions only. It excludes .git history, untracked files, live .env files, private keys, credentials, runtime backup data, logs and caches. Review the included sample configuration before using it. Never paste real passwords, tokens, private keys, device identifiers, or backup contents into an AI chat.
+
+          GUIDANCE FOR DEEPSEEK
+          First read README.md, BACKUP-TRANSACTION-DESIGN.md, CLEAN-REBUILD-PLAN.md, REVIEW-REPORT.md, then inspect src/iphone_backup and tests. Establish a concise architecture map and identify safety-critical invariants before proposing changes. For each finding, cite exact file/function and propose a minimal patch plus regression tests. Do not rewrite the whole project or weaken durability/security checks.
+          """
+          (Path("/tmp/deepseek-package") / "PROJECT-HANDOFF-FOR-DEEPSEEK.txt").write_text(handoff, encoding="utf-8")
+          out = Path("/tmp/deepseek-package/iphone-wifi-backup-deepseek-handoff.zip")
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for raw, data in files:
+                  flat = raw.replace("/", "__")
+                  z.writestr(flat, data)
+              z.write(Path("/tmp/deepseek-package/PROJECT-HANDOFF-FOR-DEEPSEEK.txt"), "PROJECT-HANDOFF-FOR-DEEPSEEK.txt")
+              manifest = "\n".join(sorted([raw.replace("/", "__") for raw, _ in files] + ["PROJECT-HANDOFF-FOR-DEEPSEEK.txt"])) + "\n"
+              z.writestr("PACKAGE-MANIFEST.txt", manifest)
+          print(f"Packaged {len(files)} tracked project files plus handoff and manifest.")
+          print(f"Archive size: {out.stat().st_size} bytes")
+          PY
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iphone-wifi-backup-deepseek-handoff
+          path: /tmp/deepseek-package/iphone-wifi-backup-deepseek-handoff.zip
+          if-no-files-found: error
+          retention-days: 30
