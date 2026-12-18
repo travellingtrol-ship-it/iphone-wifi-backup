@@ -50,6 +50,7 @@ class BackupRunner:
         self.config = config
         self.logger = logger or logging.getLogger("iphone_backup")
         self._pending_storage_warning = False
+        self._pending_storage_free_bytes: int | None = None
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
         self.retry_state = RetryStateStore(config.state_directory / "retry-state.json")
@@ -125,7 +126,34 @@ class BackupRunner:
             # Notification I/O is deliberately deferred until the writer has
             # exited. The 30-second storage probe must never wait on SMTP/HTTP.
             self._pending_storage_warning = True
+            self._pending_storage_free_bytes = free
         return free
+
+    def _flush_pending_storage_warning(self, now: datetime, *, writer_stopped: bool) -> None:
+        """Deliver a deferred low-space warning after the probe/writer path has returned."""
+        if not self._pending_storage_warning:
+            return
+        free = self._pending_storage_free_bytes
+        if writer_stopped:
+            try:
+                self.storage_guard.validate()
+                free = available_bytes(self.config.storage_mountpoint)
+            except Exception:
+                # The last observed low-space reading is still useful if the
+                # SSD disappeared during shutdown or cannot be revalidated.
+                self.logger.exception("could not refresh free-space reading before deferred alert")
+        if free is None:
+            self.logger.error("low-space condition was observed but no free-space reading was retained")
+            return
+        try:
+            self.alerts.storage_alert(free, now)
+            if not writer_stopped:
+                self.alerts.operational_alert(
+                    "The low-space stop was requested, but the backup writer's exit could not be confirmed. The target slot remains unavailable pending recovery.",
+                    now,
+                )
+        except Exception:
+            self.logger.exception("could not deliver deferred low-space warning")
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
@@ -619,6 +647,7 @@ class BackupRunner:
         transaction_started = False
         writer_stopped = True
         self._pending_storage_warning = False
+        self._pending_storage_free_bytes = None
         try:
             # Check journal/data consistency before alert bookkeeping: alert
             # delivery must never create a fresh journal over existing backups.
@@ -876,11 +905,5 @@ class BackupRunner:
                 self.logger.exception("could not persist unexpected runner failure backoff")
             return "error"
         finally:
-            if writer_stopped and self._pending_storage_warning:
-                try:
-                    self.storage_guard.validate()
-                    free = available_bytes(self.config.storage_mountpoint)
-                    self.alerts.storage_alert(free, now)
-                except Exception:
-                    self.logger.exception("could not deliver deferred storage warning after writer exit")
+            self._flush_pending_storage_warning(now, writer_stopped=writer_stopped)
             self.lock.release()
