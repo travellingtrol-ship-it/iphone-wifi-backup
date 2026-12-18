@@ -1,4 +1,3 @@
-import shutil
 import json
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -24,6 +23,9 @@ class FakeStorageGuard:
     def validate(self):
         return "ext4"
 
+    def validate_path_on_mount(self, path):
+        return None
+
 
 class FakeDiscovery:
     def __init__(self, device_udid, timeout_seconds):
@@ -42,10 +44,11 @@ class FakeVerifier:
         assert device_udid == self.config.device_udid
         return nullcontext(SimpleNamespace(iter_files=lambda: iter(())))
 
-    def verify(self, path, device_udid=None):
-        assert device_udid == self.config.device_udid
+    def verify(self, path, device_udid=None, *, allow_in_progress=False):
+        if device_udid is not None:
+            assert device_udid == self.config.device_udid
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
@@ -76,23 +79,6 @@ class FakeBackupTool:
             self.on_stopped()
 
 
-class FakeWorkingCopyBuilder:
-    calls = []
-
-    def __init__(self, backup_root, storage_mount, *, min_free_bytes, **kwargs):
-        self.backup_root = backup_root
-        self.free_space_probe = kwargs.get("free_space_probe")
-
-    def build(self, source, destination):
-        self.calls.append((Path(source), Path(destination)))
-        shutil.copytree(
-            source,
-            destination,
-            ignore=shutil.ignore_patterns(".iphone-backup-generation.json"),
-        )
-        return SimpleNamespace(path=destination, regular_files=2, bytes_copied=20)
-
-
 def make_config(tmp_path: Path) -> BackupConfig:
     mount = tmp_path / "external"
     mount.mkdir()
@@ -116,6 +102,7 @@ def make_config(tmp_path: Path) -> BackupConfig:
         min_free_bytes=1,
         alert_free_bytes=100 * 1024**3,
         notifications=NotificationConfig(),
+        initial_full_backup_estimate_bytes=1,
     )
 
 
@@ -128,12 +115,11 @@ def make_runner(config: BackupConfig) -> BackupRunner:
 
 def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeBackupTool.calls = []
-    FakeWorkingCopyBuilder.calls = []
     monkeypatch.setattr("iphone_backup.runner.StorageGuard", FakeStorageGuard)
     monkeypatch.setattr("iphone_backup.runner.BonjourDeviceDiscovery", FakeDiscovery)
     monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
-    monkeypatch.setattr("iphone_backup.runner.PymobiledeviceBackupTool", FakeBackupTool)
-    monkeypatch.setattr("iphone_backup.runner.WorkingCopyBuilder", FakeWorkingCopyBuilder)
+    monkeypatch.setattr("iphone_backup.inplace.PymobiledeviceBackupTool", FakeBackupTool)
+    monkeypatch.setattr("iphone_backup.inplace.InPlaceBackupUpdater._full_preflight", lambda self, anchor: True)
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
     monkeypatch.setattr("iphone_backup.runner.importlib.metadata.version", lambda name: "test-version")
 
@@ -157,7 +143,7 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert second.startswith("backup-complete:B:full")
     assert third.startswith("backup-complete:A:incremental")
     assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
-    assert len(FakeWorkingCopyBuilder.calls) == 1
+    assert not hasattr(runner, "working_copy")
 
     state = runner.state_store.load()
     assert state.scheduler.last_slot is Slot.A
