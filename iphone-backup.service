@@ -1,7 +1,0 @@
-[Unit]
-Description=Run the encrypted iPhone Wi-Fi backup check
-
-[Service]
-Type=oneshot
-EnvironmentFile=%h/.config/iphone-backup/backup.env
-ExecStart=%h/bin/iphone-backup-launcher.sh
