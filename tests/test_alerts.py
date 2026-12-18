@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
@@ -179,3 +179,20 @@ def test_recent_incremental_success_prevents_stale_full_backup_from_triggering_a
 
     assert alerts.backup_age_alert(now) == []
     assert dispatcher.sent == []
+
+
+
+def test_first_successless_run_starts_age_clock_without_immediate_warning(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    assert alerts.backup_age_alert(now) == []
+    assert dispatcher.sent == []
+    assert (tmp_path / "backup-age-baseline.json").is_file()
+
+    overdue = alerts.backup_age_alert(now + timedelta(days=11))
+    assert len(overdue) == 2
+    assert len(dispatcher.sent) == 1
