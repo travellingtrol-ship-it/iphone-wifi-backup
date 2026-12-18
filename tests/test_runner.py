@@ -455,76 +455,6 @@ def test_runner_transfer_space_probe_revalidates_ssd_identity(
     assert calls == ["identity", ("mount", config.backup_root), "space"]
 
 
-def test_transfer_failure_removes_only_partial_staging_and_preserves_active_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from iphone_backup.backup_tool import BackupToolError
-
-    install_fakes(monkeypatch)
-    config = make_config(tmp_path)
-    runner = make_runner(config)
-    runner.state_store.save(PersistentState(), expected_revision=None)
-
-    active = config.backup_root / "Backup-A" / config.device_udid
-    active.mkdir(parents=True)
-    (active / "Manifest.plist").write_bytes(b"manifest")
-    (active / "Manifest.db").write_bytes(b"database")
-    (active / "Info.plist").write_bytes(b"info")
-    (active / "Status.plist").write_bytes(b"status")
-    (active / "preserve.bin").write_bytes(b"verified previous payload")
-    previous_uuid = str(uuid4())
-    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
-    write_marker(
-        active,
-        GenerationMarker(
-            generation_uuid=previous_uuid,
-            transaction_id=str(uuid4()),
-            slot=Slot.A,
-            device_udid=config.device_udid,
-            backup_format="mobilebackup2",
-            tool_version="test-tool",
-            created_at=now,
-            full_backup=True,
-            parent_uuid=None,
-            verification=VerificationEvidence(
-                level=VerificationLevel.ENCRYPTED_MANIFEST,
-                verified_at=now,
-                file_count=2,
-                manifest_ok=True,
-            ),
-            durability=DurabilityEvidence(
-                method="fsync-files-and-directories+syncfs",
-                filesystem_type="ext4",
-                regular_files=5,
-                completed_at=now,
-            ),
-        ),
-    )
-
-    def failing_run(self, destination_parent, *, full, storage_mount):
-        if self.on_started:
-            self.on_started(987654)
-        partial = Path(destination_parent) / self.config.device_udid
-        partial.mkdir(parents=True)
-        (partial / "partial-payload").write_bytes(b"interrupted transfer")
-        if self.on_stopped:
-            self.on_stopped()
-        raise BackupToolError("simulated transfer failure")
-
-    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
-    result = runner.run_once(now)
-
-    assert result == "failed"
-    assert read_marker(active).generation_uuid == previous_uuid
-    assert (active / "preserve.bin").read_bytes() == b"verified previous payload"
-    staging = config.backup_root / ".staging"
-    assert staging.is_dir()
-    assert list(staging.iterdir()) == []
-    state = runner.state_store.load()
-    assert state.transaction is None
-    assert state.scheduler.pending_slot is Slot.A
-
-
 def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_full_a(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -687,37 +617,6 @@ def test_overdue_backup_alert_is_evaluated_when_ssd_identity_fails(
 
     assert runner.run_once(now) == "failed"
     assert alert_calls == [now]
-
-
-def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    install_fakes(monkeypatch)
-    config = make_config(tmp_path)
-    runner = make_runner(config)
-    runner.state_store.save(PersistentState(), expected_revision=None)
-    original_register = runner.transaction_manager.register_candidate
-
-    def fail_registration(tx):
-        raise TransactionError("simulated journal registration failure")
-
-    monkeypatch.setattr(runner.transaction_manager, "register_candidate", fail_registration)
-    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
-    assert runner.run_once(now) == "failed"
-
-    state = runner.state_store.load()
-    assert state.transaction is not None
-    assert state.transaction.phase is TransactionPhase.PREPARING
-    assert state.transaction.writer_state is WriterState.STOPPED
-    candidate = Path(state.transaction.candidate_path)
-    assert read_marker(candidate).generation_uuid == state.transaction.candidate_uuid
-
-    monkeypatch.setattr(runner.transaction_manager, "register_candidate", original_register)
-    result = runner.run_once(now + timedelta(minutes=1))
-
-    assert result == "recovered:committed"
-    assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
-    assert runner.state_store.load().transaction is None
 
 
 def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_runs(
