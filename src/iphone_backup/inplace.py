@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import Slot
+from .backup_tool import BackupToolConfig, PymobiledeviceBackupTool, BackupToolError, ShutdownIncompleteError
 from uuid import UUID
 
 from .durability import DurabilityError, atomic_write_json, open_directory_nofollow
@@ -518,7 +519,6 @@ class InPlaceBackupUpdater:
         return True
 
     def run(self, *, slot: str, device, now: datetime, full_requested: bool) -> str:
-        from .backup_tool import BackupToolConfig, PymobiledeviceBackupTool, BackupToolError, ShutdownIncompleteError
         from .durability import durable_candidate, fsync_tree
         from .generation import GenerationMarker, GenerationError, read_marker, update_marker, write_marker
         from .models import DurabilityEvidence, Slot
