@@ -537,6 +537,12 @@ class InPlaceBackupUpdater:
         self.storage_guard.validate()
         self.storage_guard.validate_path_on_mount(self.config.backup_root)
 
+        slot_root = self._slot_root(slot)
+        ensure_directory(self.config.storage_mountpoint, slot_root)
+        target_path = resolve_device_backup_path(self.config.backup_root, slot_root, self.config.device_udid)
+        marker_path = slot_root / IN_PROGRESS_MARKER_NAME
+        dirty = self._path_exists(marker_path)
+
         anchor_slot = None
         anchor_path = None
         if state.scheduler.last_success_at is not None:
@@ -549,7 +555,7 @@ class InPlaceBackupUpdater:
                 target_slot=slot,
                 anchor_slot=anchor_slot,
                 device_udid=self.config.device_udid,
-                target_path=str(self._device_path(slot)),
+                target_path=str(target_path),
                 anchor_path=str(anchor_path),
                 previous_generation_uuid=str(uuid4()),
                 candidate_generation_uuid=str(uuid4()),
@@ -566,14 +572,16 @@ class InPlaceBackupUpdater:
                 raise InPlaceError("without a committed anchor, only the initial full A backup is permitted")
             for other_slot in ("A", "B"):
                 other_root = self._slot_root(other_slot)
-                if self._path_exists(other_root) and any(other_root.iterdir()):
+                if not self._path_exists(other_root):
+                    continue
+                entries = [
+                    child for child in other_root.iterdir()
+                    if child.name != IN_PROGRESS_MARKER_NAME
+                ]
+                if other_slot == slot and entries and not dirty:
                     raise InPlaceError("backup data exists but scheduler has no committed anchor; explicit initialization is required")
-
-        slot_root = self._slot_root(slot)
-        ensure_directory(self.config.storage_mountpoint, slot_root)
-        target_path = resolve_device_backup_path(self.config.backup_root, slot_root, self.config.device_udid)
-        marker_path = slot_root / IN_PROGRESS_MARKER_NAME
-        dirty = self._path_exists(marker_path)
+                if other_slot != slot and entries:
+                    raise InPlaceError("backup data exists but scheduler has no committed anchor; explicit initialization is required")
         previous_marker = None
         target_valid = False
         if self._path_exists(target_path) and not dirty:
