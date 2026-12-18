@@ -409,15 +409,15 @@ class InPlaceBackupUpdater:
 
         def commit(state):
             scheduler = state.scheduler
-            if record.anchor_slot is None:
-                if scheduler.last_success_at is not None:
-                    raise InPlaceError("scheduler acquired a successful backup during initial A/B bootstrap")
-            elif scheduler.last_slot not in {record.anchor_slot, record.target_slot}:
-                raise InPlaceError("scheduler latest-slot identity conflicts with in-place transaction journal")
             if scheduler.last_slot == record.target_slot and scheduler.last_success_at is not None:
                 if scheduler.last_success_at >= record.started_at:
                     return state
                 raise InPlaceError("scheduler points at target slot with an older commit timestamp")
+            if record.anchor_slot is None:
+                if scheduler.last_success_at is not None:
+                    raise InPlaceError("scheduler acquired a successful backup during initial A/B bootstrap")
+            elif scheduler.last_slot != record.anchor_slot:
+                raise InPlaceError("scheduler latest-slot identity conflicts with in-place transaction journal")
             updated_scheduler = dc_replace(
                 scheduler,
                 last_success_at=now,
