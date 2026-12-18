@@ -294,6 +294,11 @@ class PymobiledeviceBackupTool:
                     terminate_seconds=self.config.terminate_seconds,
                     kill_reap_seconds=self.config.kill_reap_seconds,
                 )
+            if reader_thread is None and output_pipe is not None:
+                try:
+                    output_pipe.close()
+                except Exception:
+                    pass
             notify_stopped()
 
         def log_suffix() -> str:
