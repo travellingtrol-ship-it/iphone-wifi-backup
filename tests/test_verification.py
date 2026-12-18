@@ -24,6 +24,7 @@ def make_backup(path: Path, *, encrypted: bool = True, file_count: int = 3) -> P
         "Version": "3.2",
         "BackupState": "new",
         "IsFullBackup": False,
+        "UUID": "device-1",
     }))
     (path / "Info.plist").write_bytes(plistlib.dumps({
         "Unique Identifier": "device-1",
@@ -335,3 +336,19 @@ def test_verify_with_inventory_reuses_one_open_manifest_and_keeps_audit_suppleme
     assert inventory is None
     assert isinstance(error, RuntimeError)
     assert len(opened) == 2
+
+
+
+def test_verifier_rejects_status_plist_without_device_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    status = plistlib.loads((backup_path / "Status.plist").read_bytes())
+    status.pop("UUID")
+    (backup_path / "Status.plist").write_bytes(plistlib.dumps(status))
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("missing Status.plist UUID must fail before keyring lookup"),
+    )
+    with pytest.raises(VerificationError, match="Status.plist UUID is missing"):
+        verifier().verify(backup_path)
