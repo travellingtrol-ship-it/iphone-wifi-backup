@@ -824,6 +824,7 @@ def test_rollback_checks_full_candidate_identity_before_displacing_source(
         replace(marker, slot=Slot.B),
         expected_generation_uuid=tx.candidate_uuid,
         expected_transaction_id=tx.transaction_id,
+        allow_identity_change=True,
     )
 
     with pytest.raises(NeedsOperatorError):
