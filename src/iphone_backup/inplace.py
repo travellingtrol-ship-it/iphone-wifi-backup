@@ -372,17 +372,17 @@ class InPlaceBackupUpdater:
     def _validate_anchor(self, record: InPlaceRecord) -> None:
         if record.anchor_path is None:
             return
-        from .durability import fsync_tree
-        from .storage import StorageOperationError
+        from .durability import validate_tree
         anchor = Path(record.anchor_path)
         try:
             self.storage_guard.validate()
             self.storage_guard.validate_path_on_mount(anchor)
             self._verify_generation(anchor, record.anchor_slot)
-            # This descriptor-based walk also rejects hardlinks, symlinks,
-            # special files and nested mount boundaries. A hardlink shared
-            # with the target could otherwise mutate the protected anchor.
-            fsync_tree(anchor)
+            # This read-only descriptor walk rejects hardlinks, symlinks,
+            # special files and nested mount boundaries. The anchor's durable
+            # marker was committed with a full fsync+syncfs barrier previously;
+            # re-fsyncing every payload on each run would add needless I/O.
+            validate_tree(anchor)
         except Exception as exc:
             raise InPlaceError(f"protected recovery anchor is unavailable or unsafe: {type(exc).__name__}") from exc
 
@@ -583,7 +583,7 @@ class InPlaceBackupUpdater:
         self.last_settings_inventory_error = None
         self.last_committed_marker = None
         self.last_committed_path = None
-        from .durability import durable_candidate, fsync_tree
+        from .durability import durable_candidate, validate_tree
         from .generation import GenerationMarker, GenerationError, read_marker, update_marker, write_marker
         from .models import DurabilityEvidence, Slot
         from .storage import ensure_directory, resolve_device_backup_path, safe_remove_tree
@@ -661,7 +661,7 @@ class InPlaceBackupUpdater:
                 # and the updated target receives a fresh full payload audit
                 # after the writer exits. This avoids decrypting the same
                 # inactive manifest twice on every incremental run.
-                fsync_tree(target_path)
+                validate_tree(target_path)
                 target_valid = True
         full = bool(full_requested or dirty or not target_valid)
         if not full and previous_marker is None:
