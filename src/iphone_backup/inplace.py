@@ -278,6 +278,7 @@ class InPlaceBackupUpdater:
         self.logger = logger
         self.journal = InPlaceJournalStore(config.state_directory / IN_PLACE_JOURNAL_NAME)
         self.last_committed_marker = None
+        self.last_committed_path = None
 
     def _slot_root(self, slot: str) -> Path:
         return self.config.backup_root / f"Backup-{slot}"
@@ -481,6 +482,7 @@ class InPlaceBackupUpdater:
         self.journal.save(replace(record, phase="MARKER_COMMITTED", writer_pgid=None, writer_boot_id=None))
         self._commit_scheduler(record, updated_marker)
         self.last_committed_marker = updated_marker
+        self.last_committed_path = record.target_path
         self.journal.save(replace(record, phase="STATE_COMMITTED", writer_pgid=None, writer_boot_id=None))
         remove_in_progress_marker(self._slot_root(record.target_slot))
         self.journal.clear()
