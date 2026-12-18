@@ -578,6 +578,10 @@ class InPlaceBackupUpdater:
         return True
 
     def run(self, *, slot: str, device, now: datetime, full_requested: bool) -> str:
+        self.last_settings_inventory = None
+        self.last_settings_inventory_error = None
+        self.last_committed_marker = None
+        self.last_committed_path = None
         from .durability import durable_candidate, fsync_tree
         from .generation import GenerationMarker, GenerationError, read_marker, update_marker, write_marker
         from .models import DurabilityEvidence, Slot
