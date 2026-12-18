@@ -211,7 +211,7 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
 
 
-def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
+def test_runner_continues_backup_when_alert_channels_are_unconfigured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
@@ -219,8 +219,8 @@ def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
     runner = BackupRunner(config)
     now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
 
-    assert runner.run_once(now) == "notifications-not-configured"
-    assert FakeBackupTool.calls == []
+    assert runner.run_once(now).startswith("backup-complete:A:full")
+    assert len(FakeBackupTool.calls) == 1
 
 
 def test_runner_recovers_markerless_preparing_transaction_after_writer_exit(
