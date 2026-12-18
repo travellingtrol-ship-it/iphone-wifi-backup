@@ -1,12 +1,10 @@
-"""Storage thresholds and stale-full-backup alert decisions."""
+"""Storage thresholds and stale-successful-backup alert decisions."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 
 from .models import PersistentState
-from .scheduler import full_backup_overdue
 
 
 GIB = 1024**3
@@ -22,7 +20,7 @@ class StorageAssessment:
 
 
 @dataclass(frozen=True)
-class FullBackupAssessment:
+class BackupAgeAssessment:
     overdue: bool
     alert_due: bool
     reason: str
@@ -64,15 +62,22 @@ def assess_storage(
     )
 
 
-def assess_full_backup_age(
+def assess_backup_age(
     state: PersistentState,
     now: datetime,
-    timezone_name: str,
-) -> FullBackupAssessment:
-    overdue = full_backup_overdue(state.scheduler, now)
-    due = overdue
-    return FullBackupAssessment(
-        overdue=overdue,
-        alert_due=due,
-        reason="more than ten days since the last successful full backup" if overdue else "full backup age is within policy",
-    )
+    *,
+    alert_after: timedelta = timedelta(days=10),
+) -> BackupAgeAssessment:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    last_success = state.scheduler.last_success_at
+    if last_success is None:
+        overdue = True
+        reason = "no successful backup has been recorded"
+    else:
+        overdue = now.astimezone(timezone.utc) - last_success.astimezone(timezone.utc) > alert_after
+        reason = (
+            "more than ten days since the last successful backup"
+            if overdue else "last successful backup is within the ten-day limit"
+        )
+    return BackupAgeAssessment(overdue=overdue, alert_due=overdue, reason=reason)
