@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from iphone_backup.models import PersistentState
+from iphone_backup.models import PendingSettingsAudit, PersistentState
 from iphone_backup.state_store import (
     StateConflictError,
     StateCorruptError,
@@ -119,7 +119,12 @@ def test_state_store_rejects_oversized_update_without_replacing_existing_documen
         store.update(
             lambda state: replace(
                 state,
-                last_storage_alert_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+                pending_settings_audit=PendingSettingsAudit(
+                    generation_uuid="11111111-1111-4111-8111-111111111111",
+                    active_path="/" + ("x" * 10000),
+                    device_udid="device-1",
+                    captured_at=datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc),
+                ),
             )
         )
 
