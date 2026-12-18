@@ -5544,3 +5544,2878 @@ class StateStore:
             except (OSError, DurabilityError) as exc:
                 raise StateStoreError(f"durable state write failed: {exc}") from exc
             return updated
+
+
+================================================================================
+FILE: src/iphone_backup/storage.py
+================================================================================
+"""External SSD identity, safe path handling and durable namespace operations."""
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Iterable
+
+from .durability import DurabilityError, fsync_directory, mount_id_for_fd, preflight_tree_mounts
+
+
+
+def _decode_mountinfo_path(value: str) -> str:
+    """Decode mountinfo octal byte escapes while preserving UTF-8 path names."""
+    raw = value.encode("utf-8")
+    decoded = re.sub(
+        rb"\\([0-7]{3})",
+        lambda match: bytes((int(match.group(1), 8),)),
+        raw,
+    )
+    return os.fsdecode(decoded)
+
+
+class StorageIdentityError(RuntimeError):
+    """The configured external filesystem is absent or not the expected device."""
+
+
+class StorageOperationError(RuntimeError):
+    """A safe filesystem operation could not be completed."""
+
+
+class StorageGuard:
+    """Require the configured mountpoint to be backed by the expected UUID."""
+
+    def __init__(self, mountpoint: Path, filesystem_uuid: str):
+        self.mountpoint = Path(mountpoint)
+        self.filesystem_uuid = filesystem_uuid.lower()
+        self.device_path = Path("/dev/disk/by-uuid") / filesystem_uuid
+        self.supported_filesystems = {"ext4", "btrfs", "xfs"}
+        self._validated_mount_id: int | None = None
+
+    def validate(self) -> str:
+        self._validated_mount_id = None
+        try:
+            mount_info = self.mountpoint.lstat()
+            if stat.S_ISLNK(mount_info.st_mode) or not stat.S_ISDIR(mount_info.st_mode):
+                raise StorageIdentityError("backup mountpoint must be a real directory")
+            if not os.path.ismount(self.mountpoint):
+                raise StorageIdentityError("configured backup path is not a mountpoint")
+            device_info = self.device_path.stat()
+            if not stat.S_ISBLK(device_info.st_mode):
+                raise StorageIdentityError("configured UUID does not resolve to a block device")
+            mounted = self.mountpoint.stat()
+        except StorageIdentityError:
+            raise
+        except OSError as exc:
+            raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
+        mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
+        expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
+        mountpoint = str(self.mountpoint.resolve())
+        filesystem_type = None
+        mounted_source = None
+        mount_fd = -1
+        opened_mount_device = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            mount_fd = os.open(self.mountpoint, flags)
+            opened_device = os.fstat(mount_fd).st_dev
+            opened_mount_device = (os.major(opened_device), os.minor(opened_device))
+            visible_mount_id = mount_id_for_fd(mount_fd)
+            with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+                for line in stream:
+                    fields = line.split()
+                    if len(fields) < 10 or "-" not in fields:
+                        continue
+                    try:
+                        record_mount_id = int(fields[0])
+                    except ValueError:
+                        continue
+                    mounted_path = _decode_mountinfo_path(fields[4])
+                    # A mountpoint can have hidden overmount records. Trust
+                    # only the record belonging to the mount actually opened.
+                    if mounted_path == mountpoint and record_mount_id == visible_mount_id:
+                        separator = fields.index("-")
+                        filesystem_type = fields[separator + 1]
+                        mounted_source = _decode_mountinfo_path(fields[separator + 2])
+                        break
+        except (OSError, DurabilityError) as exc:
+            raise StorageIdentityError(f"cannot inspect visible mount filesystem type: {exc}") from exc
+        finally:
+            if mount_fd >= 0:
+                os.close(mount_fd)
+        if filesystem_type not in self.supported_filesystems:
+            raise StorageIdentityError(
+                f"unsupported or unidentified backup filesystem: {filesystem_type!r}"
+            )
+        if filesystem_type == "btrfs":
+            # Btrfs may expose an anonymous st_dev rather than the backing
+            # block-device major/minor. Validate the mountinfo source instead.
+            try:
+                source_info = Path(mounted_source or "").stat()
+            except OSError as exc:
+                raise StorageIdentityError(
+                    f"cannot identify the mounted Btrfs source {mounted_source!r}"
+                ) from exc
+            if not stat.S_ISBLK(source_info.st_mode) or source_info.st_rdev != device_info.st_rdev:
+                raise StorageIdentityError(
+                    f"wrong Btrfs source mounted: expected {self.device_path}, found {mounted_source}"
+                )
+        elif opened_mount_device != expected_device:
+            raise StorageIdentityError(
+                f"wrong filesystem mounted: expected device {expected_device}, found {opened_mount_device}"
+            )
+        self._validated_mount_id = visible_mount_id
+        return filesystem_type
+
+    def validate_path_on_mount(self, path: Path) -> None:
+        """Require a directory to remain beneath the exact mount validated above."""
+        expected_mount_id = self._validated_mount_id
+        if expected_mount_id is None:
+            raise StorageIdentityError("storage mount must be validated before checking backup paths")
+        fd = -1
+        try:
+            fd = _open_directory_beneath(self.mountpoint, Path(path))
+            if mount_id_for_fd(fd) != expected_mount_id:
+                raise StorageIdentityError("backup path is not on the validated SSD mount")
+        except StorageIdentityError:
+            raise
+        except (OSError, DurabilityError, StorageOperationError) as exc:
+            raise StorageIdentityError(f"backup path is missing, unsafe, or crosses a mount boundary: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+
+def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Path:
+    """Return a lexical absolute path beneath root, rejecting symlink components."""
+    root = Path(os.path.abspath(root))
+    path = Path(os.path.abspath(path))
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise StorageOperationError(f"path escapes backup root: {path}") from exc
+
+    current = root
+    try:
+        root_info = current.lstat()
+    except OSError as exc:
+        raise StorageOperationError(f"cannot inspect backup root: {exc}") from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise StorageOperationError("backup root must be a real directory")
+
+    for part in relative.parts:
+        if part in ("", ".", ".."):
+            raise StorageOperationError("unsafe path component")
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise StorageOperationError(f"required path does not exist: {current}")
+        except OSError as exc:
+            raise StorageOperationError(f"cannot inspect path {current}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise StorageOperationError(f"symlink in backup path: {current}")
+    return path
+
+
+def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: str) -> Path:
+    """Resolve one safe case-insensitive device directory, preserving its on-disk spelling."""
+    backup_root = Path(os.path.abspath(backup_root))
+    slot_root = path_under_root(backup_root, Path(slot_root))
+    try:
+        info = slot_root.lstat()
+    except FileNotFoundError:
+        return slot_root / device_udid
+    except OSError as exc:
+        raise StorageOperationError(f"cannot inspect backup slot directory: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise StorageOperationError("backup slot must be a real directory")
+    try:
+        children = list(slot_root.iterdir())
+    except OSError as exc:
+        raise StorageOperationError(f"cannot list backup slot directory: {exc}") from exc
+    if not children:
+        return slot_root / device_udid
+    matches = [child for child in children if child.name.casefold() == device_udid.casefold()]
+    if len(children) != 1 or len(matches) != 1:
+        raise StorageOperationError(
+            "backup slot must contain exactly one directory matching the configured iPhone UDID"
+        )
+    child = matches[0]
+    child_info = child.lstat()
+    if stat.S_ISLNK(child_info.st_mode) or not stat.S_ISDIR(child_info.st_mode):
+        raise StorageOperationError("iPhone backup directory must be a real directory")
+    return child
+
+
+def ensure_directory(root: Path, path: Path, *, mode: int = 0o700) -> Path:
+    """Create directories relative to pinned descriptors and fsync each parent."""
+    root = Path(os.path.abspath(root))
+    target = path_under_root(root, path)
+    relative = target.relative_to(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    current_fd = _open_directory_beneath(root, root)
+    root_dev = os.fstat(current_fd).st_dev
+    root_mount_id = mount_id_for_fd(current_fd)
+    current_path = root
+    try:
+        for part in relative.parts:
+            current_path = current_path / part
+            try:
+                os.mkdir(part, mode=mode, dir_fd=current_fd)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise StorageOperationError(f"cannot create directory {current_path}: {exc}") from exc
+            next_fd = -1
+            try:
+                try:
+                    next_fd = os.open(part, flags, dir_fd=current_fd)
+                except OSError as exc:
+                    raise StorageOperationError(f"directory component is not safely openable: {current_path}: {exc}") from exc
+                opened = os.fstat(next_fd)
+                if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_dev:
+                    raise StorageOperationError(f"directory component is not a real directory on the backup filesystem: {current_path}")
+                if mount_id_for_fd(next_fd) != root_mount_id:
+                    raise StorageOperationError(f"directory component crosses a mount boundary: {current_path}")
+                # Always repeat the parent barrier, including when mkdir reported
+                # EEXIST: a prior attempt may have created the entry but failed fsync.
+                os.fsync(current_fd)
+                os.close(current_fd)
+                current_fd = next_fd
+                next_fd = -1
+            except OSError as exc:
+                raise StorageOperationError(f"cannot durably open directory component {current_path}: {exc}") from exc
+            finally:
+                if next_fd >= 0:
+                    os.close(next_fd)
+        return target
+    finally:
+        os.close(current_fd)
+
+
+def _open_directory_beneath(root: Path, directory: Path) -> int:
+    """Open a directory beneath root using pinned descriptors and O_NOFOLLOW."""
+    root = Path(os.path.abspath(root))
+    directory = Path(os.path.abspath(directory))
+    try:
+        relative = directory.relative_to(root)
+    except ValueError as exc:
+        raise StorageOperationError("directory escapes backup root") from exc
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    current_fd = -1
+    try:
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+            raise StorageOperationError("backup root must be a real directory")
+        current_fd = os.open(root, flags)
+        opened_root = os.fstat(current_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise StorageOperationError("backup root changed while opening")
+        root_mount_id = mount_id_for_fd(current_fd)
+        for part in relative.parts:
+            next_fd = -1
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+                opened = os.fstat(next_fd)
+                if not stat.S_ISDIR(opened.st_mode) or opened.st_dev != root_info.st_dev:
+                    raise StorageOperationError("directory component is not on the backup filesystem")
+                if mount_id_for_fd(next_fd) != root_mount_id:
+                    raise StorageOperationError("directory component crosses a mount boundary")
+                os.close(current_fd)
+                current_fd = next_fd
+                next_fd = -1
+            finally:
+                if next_fd >= 0:
+                    os.close(next_fd)
+        result = current_fd
+        current_fd = -1
+        return result
+    except StorageOperationError:
+        raise
+    except (OSError, DurabilityError) as exc:
+        raise StorageOperationError(f"cannot securely open directory beneath backup root: {exc}") from exc
+    finally:
+        if current_fd >= 0:
+            os.close(current_fd)
+
+
+
+def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, destination_name: str) -> None:
+    """Linux renameat2(RENAME_NOREPLACE): never replace a concurrently-created destination."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise StorageOperationError("renameat2 is unavailable; refusing a race-prone rename")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        source_fd,
+        os.fsencode(source_name),
+        destination_fd,
+        os.fsencode(destination_name),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), source_name, destination_name)
+
+
+def durable_rename(root: Path, source: Path, destination: Path) -> None:
+    """Rename through pinned parent descriptors and fsync both namespace parents."""
+    source = path_under_root(root, source, allow_missing=False)
+    destination = path_under_root(root, destination)
+    if source == destination:
+        raise StorageOperationError("source and destination paths are identical")
+    source_fd = destination_fd = -1
+    try:
+        source_fd = _open_directory_beneath(root, source.parent)
+        destination_fd = _open_directory_beneath(root, destination.parent)
+        src_info = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+        if stat.S_ISLNK(src_info.st_mode):
+            raise StorageOperationError("rename source cannot be a symlink")
+        try:
+            os.stat(destination.name, dir_fd=destination_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise StorageOperationError(f"rename destination already exists: {destination}")
+        parent_info = os.fstat(destination_fd)
+        if src_info.st_dev != parent_info.st_dev:
+            raise StorageOperationError("rename would cross filesystem boundaries")
+        if mount_id_for_fd(source_fd) != mount_id_for_fd(destination_fd):
+            raise StorageOperationError("rename parents cross mount boundaries")
+        if stat.S_ISDIR(src_info.st_mode):
+            source_entry_fd = os.open(
+                source.name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=source_fd,
+            )
+            try:
+                if mount_id_for_fd(source_entry_fd) != mount_id_for_fd(source_fd):
+                    raise StorageOperationError("rename source is a nested mountpoint")
+            finally:
+                os.close(source_entry_fd)
+        _rename_noreplace(source_fd, source.name, destination_fd, destination.name)
+        moved_info = os.stat(destination.name, dir_fd=destination_fd, follow_symlinks=False)
+        if (moved_info.st_dev, moved_info.st_ino) != (src_info.st_dev, src_info.st_ino):
+            # The source name was exchanged after inspection. Return the moved
+            # entry only if the original source name is still vacant; otherwise
+            # preserve both paths and require operator reconciliation.
+            try:
+                _rename_noreplace(destination_fd, destination.name, source_fd, source.name)
+            except OSError as exc:
+                raise StorageOperationError(
+                    "rename source identity changed; moved entry preserved at destination for operator recovery"
+                ) from exc
+            raise StorageOperationError("rename source identity changed during operation; moved entry restored")
+        os.fsync(source_fd)
+        if destination.parent != source.parent:
+            os.fsync(destination_fd)
+    except StorageOperationError:
+        raise
+    except (OSError, DurabilityError) as exc:
+        raise StorageOperationError(f"durable rename failed: {exc}") from exc
+    finally:
+        if destination_fd >= 0:
+            os.close(destination_fd)
+        if source_fd >= 0:
+            os.close(source_fd)
+
+
+def available_bytes(path: Path) -> int:
+    try:
+        info = os.statvfs(path)
+    except OSError as exc:
+        raise StorageOperationError(f"cannot read free space: {exc}") from exc
+    return info.f_bavail * info.f_frsize
+
+
+def safe_remove_tree(root: Path, path: Path) -> None:
+    """Remove a staging tree through pinned descriptors without following swapped paths."""
+    root = Path(os.path.abspath(root))
+    path = path_under_root(root, path, allow_missing=True)
+    if path == root:
+        raise StorageOperationError("refusing to remove the backup root")
+    try:
+        parent_fd = _open_directory_beneath(root, path.parent)
+    except StorageOperationError:
+        if not path.parent.exists():
+            # The transaction may have crashed before staging creation, or a
+            # prior cleanup may have removed the parent but failed its barrier.
+            # Flush the nearest existing ancestor before treating absence as final.
+            ancestor = path.parent
+            while ancestor != root and not ancestor.exists():
+                ancestor = ancestor.parent
+            ancestor_fd = _open_directory_beneath(root, ancestor)
+            try:
+                os.fsync(ancestor_fd)
+            except OSError as exc:
+                raise StorageOperationError(
+                    f"cannot confirm absent staging parent is durable: {exc}"
+                ) from exc
+            finally:
+                os.close(ancestor_fd)
+            return
+        raise
+    root_fd = -1
+    try:
+        root_fd = _open_directory_beneath(root, root)
+        root_dev = os.fstat(root_fd).st_dev
+        root_mount_id = mount_id_for_fd(root_fd)
+        if mount_id_for_fd(parent_fd) != root_mount_id:
+            raise StorageOperationError("staging parent crosses a mount boundary")
+        try:
+            path_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            # Retry the parent-directory barrier after an interrupted removal.
+            os.fsync(parent_fd)
+            return
+        if not stat.S_ISDIR(path_info.st_mode) or stat.S_ISLNK(path_info.st_mode):
+            raise StorageOperationError("staging path must be a real directory")
+        if path_info.st_dev != root_dev:
+            raise StorageOperationError("staging tree is on a different filesystem")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        tree_fd = os.open(path.name, flags, dir_fd=parent_fd)
+        try:
+            opened_root = os.fstat(tree_fd)
+            if (opened_root.st_dev, opened_root.st_ino) != (path_info.st_dev, path_info.st_ino):
+                raise StorageOperationError("staging tree changed while opening")
+            if mount_id_for_fd(tree_fd) != root_mount_id:
+                raise StorageOperationError("staging tree root is a nested mountpoint")
+            try:
+                preflight_tree_mounts(tree_fd, root_mount_id, path)
+            except DurabilityError as exc:
+                raise StorageOperationError(f"staging tree failed mount preflight: {exc}") from exc
+
+            def remove_contents(directory_fd: int, display_path: Path) -> None:
+                with os.scandir(directory_fd) as iterator:
+                    names = sorted(entry.name for entry in iterator)
+                for name in names:
+                    child_path = display_path / name
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if info.st_dev != root_dev or stat.S_ISLNK(info.st_mode):
+                        raise StorageOperationError(f"unsafe entry in staging tree: {child_path}")
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags, dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise StorageOperationError(f"staging directory changed: {child_path}")
+                            if mount_id_for_fd(child_fd) != root_mount_id:
+                                raise StorageOperationError(f"nested mountpoint in staging tree: {child_path}")
+                            remove_contents(child_fd, child_path)
+                            os.fsync(child_fd)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(name, dir_fd=directory_fd)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(file_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise StorageOperationError(f"staging file changed: {child_path}")
+                            if mount_id_for_fd(file_fd) != root_mount_id:
+                                raise StorageOperationError(f"nested mountpoint in staging tree: {child_path}")
+                        finally:
+                            os.close(file_fd)
+                        os.unlink(name, dir_fd=directory_fd)
+                    else:
+                        raise StorageOperationError(f"unsupported entry in staging tree: {child_path}")
+                    os.fsync(directory_fd)
+
+            remove_contents(tree_fd, path)
+            os.fsync(tree_fd)
+        finally:
+            os.close(tree_fd)
+        final_info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (final_info.st_dev, final_info.st_ino) != (path_info.st_dev, path_info.st_ino):
+            raise StorageOperationError("staging tree identity changed before final removal")
+        os.rmdir(path.name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except StorageOperationError:
+        raise
+    except (OSError, DurabilityError) as exc:
+        raise StorageOperationError(f"cannot safely remove staging tree: {exc}") from exc
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
+        os.close(parent_fd)
+
+
+================================================================================
+FILE: src/iphone_backup/transaction.py
+================================================================================
+"""Restartable filesystem generation promotion, rollback and retirement engine.
+
+The caller must hold the one ExclusiveRunLock for the entire backup/recovery
+workflow. The engine revalidates the external SSD identity before every public
+operation and before each destructive namespace step.
+"""
+from __future__ import annotations
+
+import os
+import stat
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from .durability import DurabilityError, durable_candidate, fsync_directory, mount_id_for_fd, preflight_tree_mounts
+from .generation import MARKER_NAME, GenerationError, GenerationMarker, read_marker, update_marker
+from .models import (
+    DurabilityEvidence,
+    PersistentState,
+    PendingSettingsAudit,
+    SchedulerState,
+    Slot,
+    TransactionPhase,
+    TransactionRecord,
+    VerificationEvidence,
+    VerificationLevel,
+    WriterState,
+)
+from .state_store import StateStore, StateStoreError
+from .storage import (
+    StorageGuard,
+    StorageIdentityError,
+    StorageOperationError,
+    durable_rename,
+    ensure_directory,
+    path_under_root,
+    safe_remove_tree,
+)
+
+
+class TransactionError(RuntimeError):
+    """A transaction could not safely advance."""
+
+
+class NeedsOperatorError(TransactionError):
+    """Observed filesystem identities do not permit an unambiguous recovery."""
+
+
+def current_boot_id() -> str | None:
+    """Return Linux's current boot UUID, or None when it cannot be established."""
+    try:
+        from uuid import UUID
+        return str(UUID(Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()))
+    except (OSError, ValueError):
+        return None
+
+
+_VERIFIED_LEVELS = {
+    VerificationLevel.ENCRYPTED_MANIFEST,
+    VerificationLevel.PAYLOAD_AUDIT,
+    VerificationLevel.PHYSICAL_RESTORE,
+}
+
+
+class TransactionManager:
+    """Filesystem transaction engine driven by persisted phase and UUID evidence."""
+
+    def __init__(
+        self,
+        root: Path,
+        state_store: StateStore,
+        storage_guard: StorageGuard,
+        verification_runner: Callable[[Path, str], object],
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
+        self.root = Path(root)
+        self.state_store = state_store
+        self.storage_guard = storage_guard
+        self.verification_runner = verification_runner
+        self.clock = clock
+
+    def _validate_storage(self) -> str:
+        filesystem_type = self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.root)
+        if not isinstance(filesystem_type, str) or not filesystem_type:
+            raise StorageIdentityError("storage guard did not identify the mounted filesystem type")
+        try:
+            root_info = self.root.lstat()
+        except OSError as exc:
+            raise StorageIdentityError(f"backup root is unavailable: {exc}") from exc
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise StorageIdentityError("backup root must be a real directory")
+        mountpoint = Path(self.storage_guard.mountpoint)
+        try:
+            self.root.absolute().relative_to(mountpoint.absolute())
+            path_under_root(mountpoint, self.root, allow_missing=False)
+            mount_info = mountpoint.stat()
+        except (ValueError, OSError, StorageOperationError) as exc:
+            raise StorageIdentityError("backup root is not beneath the validated SSD mountpoint") from exc
+        if root_info.st_dev != mount_info.st_dev:
+            raise StorageIdentityError("backup root is not on the validated SSD filesystem")
+        return filesystem_type
+
+    def _tx(self) -> TransactionRecord:
+        tx = self.state_store.load().transaction
+        if tx is None:
+            raise TransactionError("there is no active transaction")
+        return tx
+
+    def _path(self, value: str, *, must_exist: bool = False) -> Path:
+        return path_under_root(self.root, Path(value), allow_missing=not must_exist)
+
+    def _staging_root(self, tx: TransactionRecord) -> Path:
+        """Return this transaction's private staging directory and enforce its layout."""
+        candidate = self._path(tx.candidate_path)
+        relative = candidate.relative_to(self.root)
+        parts = relative.parts
+        if (
+            len(parts) not in (2, 3)
+            or parts[0] != ".staging"
+            or parts[1] != tx.transaction_id
+        ):
+            raise TransactionError(
+                "candidate must be inside its transaction-private .staging/<transaction_id> directory"
+            )
+        return candidate if len(parts) == 2 else candidate.parent
+
+    def _exists(self, value: str) -> bool:
+        path = self._path(value)
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise TransactionError(f"cannot inspect transaction path {path}: {exc}") from exc
+
+    def _marker(self, path_value: str) -> GenerationMarker:
+        path = self._path(path_value, must_exist=True)
+        try:
+            return read_marker(path)
+        except GenerationError as exc:
+            raise NeedsOperatorError(f"generation identity cannot be verified at {path}: {exc}") from exc
+
+    def _assert_candidate(
+        self, tx: TransactionRecord, path_value: str, *, require_durability: bool = True
+    ) -> GenerationMarker:
+        try:
+            marker = self._marker(path_value)
+        except NeedsOperatorError as exc:
+            self._operator(tx, str(exc))
+        if marker.generation_uuid != tx.candidate_uuid:
+            self._operator(tx, f"candidate UUID mismatch at {path_value}")
+        if marker.transaction_id != tx.transaction_id or marker.slot is not tx.slot:
+            self._operator(tx, f"candidate transaction or slot mismatch at {path_value}")
+        if marker.device_udid.casefold() != tx.device_udid.casefold() or marker.full_backup != tx.full_backup:
+            self._operator(tx, f"candidate device identity or backup mode mismatch at {path_value}")
+        if tx.full_backup and marker.parent_uuid is not None:
+            self._operator(tx, f"full candidate unexpectedly declares an incremental parent at {path_value}")
+        if not tx.full_backup and marker.parent_uuid != tx.previous_uuid:
+            self._operator(tx, f"incremental candidate lineage does not match previous generation at {path_value}")
+        if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
+            self._operator(tx, f"candidate verification evidence changed at {path_value}")
+        evidence = marker.verification
+        if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
+            self._operator(tx, f"candidate lacks encrypted-manifest verification at {path_value}")
+        if require_durability and marker.durability is None:
+            self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
+        if tx.durability is not None and marker.durability != tx.durability:
+            self._operator(tx, f"candidate durability evidence changed at {path_value}")
+        return marker
+
+    def _verify_candidate(self, tx: TransactionRecord, path_value: str) -> None:
+        marker = self._assert_candidate(tx, path_value)
+        try:
+            actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
+        if not isinstance(actual, VerificationEvidence):
+            self._operator(tx, "verification runner returned an invalid evidence object")
+        if actual.level not in _VERIFIED_LEVELS or not actual.manifest_ok:
+            self._operator(tx, "fresh encrypted-manifest verification failed")
+        if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
+            self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
+        if actual.level != marker.verification.level:
+            self._operator(tx, "fresh verification assurance level differs from recorded candidate evidence")
+
+    def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
+        if tx.previous_uuid is None:
+            self._operator(tx, "transaction has no previous generation identity")
+        try:
+            marker = self._marker(path_value)
+        except NeedsOperatorError as exc:
+            self._operator(tx, str(exc))
+        if marker.generation_uuid != tx.previous_uuid or marker.slot is not tx.slot:
+            self._operator(tx, f"previous generation identity mismatch at {path_value}")
+        if marker.device_udid != tx.device_udid:
+            self._operator(tx, f"previous generation belongs to a different device at {path_value}")
+        if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
+            self._operator(tx, f"previous generation lacks required verification at {path_value}")
+        if marker.durability is None:
+            self._operator(tx, f"previous generation has no recorded durability barrier at {path_value}")
+        return marker
+
+    def _verify_previous_generation(self, tx: TransactionRecord, path_value: str) -> None:
+        """Independently decrypt and verify the previous generation before restoration."""
+        marker = self._assert_previous(tx, path_value)
+        try:
+            actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            self._operator(tx, f"previous generation verification could not be completed at {path_value}: {exc}")
+        if (
+            not isinstance(actual, VerificationEvidence)
+            or actual.level not in _VERIFIED_LEVELS
+            or not actual.manifest_ok
+            or actual.file_count != marker.verification.file_count
+            or actual.level != marker.verification.level
+        ):
+            self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
+
+    def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
+        def transform(state: PersistentState) -> PersistentState:
+            if state.transaction is None or state.transaction.transaction_id != tx.transaction_id:
+                raise TransactionError("persisted transaction identity changed unexpectedly")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=scheduler if scheduler is not None else state.scheduler,
+                transaction=tx,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            )
+        try:
+            self.state_store.update(transform)
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot persist transaction phase {tx.phase.value}: {exc}") from exc
+
+    def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
+        updated = replace(
+            tx, phase=phase, recovery_note=None, operator_resume_phase=None
+        )
+        self._persist(updated)
+        return updated
+
+    def _sync_visible_rename(self, *paths: str) -> None:
+        """Repeat both namespace durability barriers for a rename found during recovery.
+
+        A visible rename is not proof that its parent-directory entries survived
+        a crash. Flush the parents of every possible source and destination
+        before the journal is allowed to acknowledge the recovered move.
+        """
+        self._validate_storage()
+        parents = sorted({str(Path(value).parent) for value in paths})
+        for value in parents:
+            parent_fd = self._open_parent_for_generation(Path(value))
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                raise TransactionError(
+                    f"cannot durably reconcile recovered rename parent {value}: {exc}"
+                ) from exc
+            finally:
+                os.close(parent_fd)
+        self._validate_storage()
+
+    def _operator(self, tx: TransactionRecord, reason: str) -> None:
+        resume_phase = tx.operator_resume_phase or tx.phase
+        updated = replace(
+            tx,
+            phase=TransactionPhase.NEEDS_OPERATOR,
+            recovery_note=reason[:1000],
+            operator_resume_phase=(
+                resume_phase if resume_phase is not TransactionPhase.NEEDS_OPERATOR else None
+            ),
+        )
+        try:
+            self._persist(updated)
+        except TransactionError as exc:
+            # Never hide failure to persist the operator-required state. Keep the
+            # NeedsOperatorError type so callers preserve all transaction paths
+            # instead of treating this as an ordinary retryable backup failure.
+            raise NeedsOperatorError(
+                f"{reason}; additionally, could not persist NEEDS_OPERATOR state: {exc}"
+            ) from exc
+        raise NeedsOperatorError(reason)
+
+
+    def begin_preparing(self, tx: TransactionRecord) -> None:
+        """Persist transaction intent before creating or modifying a working candidate."""
+        self._validate_storage()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("new transaction must begin in PREPARING")
+        if tx.writer_state is not WriterState.NOT_STARTED or tx.writer_pgid is not None:
+            raise TransactionError("new transactions must begin before the backup writer starts")
+        self._staging_root(tx)
+        if self.state_store.load().transaction is not None:
+            raise TransactionError("another transaction is already active")
+        for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
+                      tx.rejected_path, tx.quarantine_path):
+            self._path(value)
+        if self._exists(tx.candidate_path):
+            raise TransactionError("candidate path already exists before PREPARING")
+        if self._exists(tx.active_path):
+            if tx.previous_uuid is None:
+                raise TransactionError("active generation exists but transaction has no previous UUID")
+            self._assert_previous(tx, tx.active_path)
+        elif tx.previous_uuid is not None:
+            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
+            if self._exists(value):
+                raise TransactionError(f"transaction destination already exists: {value}")
+        try:
+            self.state_store.update(
+                lambda state: PersistentState(
+                    revision=state.revision,
+                    scheduler=state.scheduler,
+                    transaction=tx,
+                    last_storage_alert_at=state.last_storage_alert_at,
+                    last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    pending_settings_audit=state.pending_settings_audit,
+                )
+            )
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot persist PREPARING intent: {exc}") from exc
+
+    def mark_writer_starting(self, transaction_id: str) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer start requires its persisted PREPARING transaction")
+        if tx.writer_state is not WriterState.NOT_STARTED:
+            raise TransactionError("writer lifecycle is not in NOT_STARTED state")
+        self._persist(replace(
+            tx, writer_state=WriterState.STARTING, writer_pgid=None, writer_boot_id=None
+        ))
+
+    def confirm_writer_stopped(self, transaction_id: str) -> None:
+        """Accept explicit operator attestation for a crash during unrecorded startup."""
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase not in (
+            TransactionPhase.PREPARING, TransactionPhase.NEEDS_OPERATOR
+        ):
+            raise TransactionError("writer-stop confirmation requires its active transaction")
+        if (
+            tx.phase is TransactionPhase.NEEDS_OPERATOR
+            and tx.operator_resume_phase is not TransactionPhase.PREPARING
+        ):
+            raise TransactionError("manual writer-stop confirmation is not valid for this transaction phase")
+        if tx.writer_state is not WriterState.STARTING or tx.writer_pgid is not None:
+            raise TransactionError(
+                "manual writer-stop confirmation is only valid when startup began but no process group was persisted"
+            )
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            tx = replace(
+                tx,
+                phase=TransactionPhase.PREPARING,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
+        self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
+
+    def mark_writer_running(self, transaction_id: str, process_group_id: int) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("writer start confirmation requires its PREPARING transaction")
+        if tx.writer_state is not WriterState.STARTING:
+            raise TransactionError("writer process group arrived outside STARTING state")
+        self._persist(replace(
+            tx,
+            writer_state=WriterState.RUNNING,
+            writer_pgid=process_group_id,
+            writer_boot_id=current_boot_id(),
+        ))
+
+    def mark_writer_stopped(self, transaction_id: str) -> None:
+        tx = self._tx()
+        if tx.transaction_id != transaction_id or tx.phase not in (
+            TransactionPhase.PREPARING, TransactionPhase.NEEDS_OPERATOR
+        ):
+            raise TransactionError("writer stop confirmation requires its active transaction")
+        if tx.writer_state not in (WriterState.STARTING, WriterState.RUNNING):
+            if tx.writer_state is WriterState.STOPPED:
+                return
+            raise TransactionError("writer stop confirmation arrived outside an active writer lifecycle")
+        self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
+
+    def abort_preparing(self, *, writer_stopped: bool) -> str:
+        """Remove only this transaction's incomplete staging tree after writer exit is proven."""
+        if not writer_stopped:
+            raise TransactionError("staging cleanup requires confirmed writer exit and reaping")
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("only a PREPARING transaction can be aborted this way")
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise TransactionError("staging cleanup requires a persisted STOPPED writer state")
+        staging_root = self._staging_root(tx)
+        marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
+        try:
+            marker_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise TransactionError(
+                f"cannot establish marker absence before staging cleanup: {exc}"
+            ) from exc
+        else:
+            raise TransactionError(
+                "marked candidate must be preserved for restartable registration recovery"
+            )
+        # Remove only this transaction's private staging directory. Never infer
+        # the cleanup target from an arbitrary candidate parent supplied in state.
+        safe_remove_tree(self.root, staging_root)
+
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.transaction
+            if current is None or current.transaction_id != tx.transaction_id:
+                raise TransactionError("transaction changed while aborting PREPARING")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=replace(state.scheduler, pending_slot=tx.slot),
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            )
+        self.state_store.update(clear)
+        return "aborted"
+
+    def register_candidate(self, tx: TransactionRecord) -> None:
+        """Register a closed, marked and verified candidate before any slot rename."""
+        self._validate_storage()
+        if tx.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("new candidate must enter as PREPARING")
+        current = self.state_store.load().transaction
+        if current is None or current.transaction_id != tx.transaction_id or current.phase is not TransactionPhase.PREPARING:
+            raise TransactionError("candidate registration requires its persisted PREPARING transaction")
+        if current.writer_state is not WriterState.STOPPED:
+            raise TransactionError("candidate registration requires a persisted STOPPED writer state")
+        tx = current
+        for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
+                      tx.rejected_path, tx.quarantine_path):
+            self._path(value)
+        candidate_marker = self._assert_candidate(
+            tx, tx.candidate_path, require_durability=False
+        )
+        if self._exists(tx.active_path):
+            if tx.previous_uuid is None:
+                raise TransactionError("active generation exists but transaction has no previous UUID")
+            previous_marker = self._assert_previous(tx, tx.active_path)
+            if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
+                raise TransactionError("candidate and previous generation device identities differ")
+        elif tx.previous_uuid is not None:
+            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
+            if self._exists(value):
+                raise TransactionError(f"transaction destination already exists: {value}")
+        filesystem_type = self._validate_storage()
+        barrier = durable_candidate(self._path(tx.candidate_path, must_exist=True), filesystem_type=filesystem_type)
+        self._validate_storage()
+        durability = DurabilityEvidence(
+            method=str(barrier["method"]),
+            filesystem_type=str(barrier["filesystem_type"]),
+            regular_files=int(barrier["regular_files"]),
+            completed_at=datetime.fromtimestamp(int(barrier["completed_unix_ns"]) / 1_000_000_000, timezone.utc),
+        )
+        updated_marker = replace(candidate_marker, durability=durability)
+        update_marker(
+            self._path(tx.candidate_path, must_exist=True),
+            updated_marker,
+            expected_generation_uuid=tx.candidate_uuid,
+            expected_transaction_id=tx.transaction_id,
+        )
+        self._validate_storage()
+        candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
+        self._verify_candidate(tx, tx.candidate_path)
+        ready = replace(
+            tx,
+            phase=TransactionPhase.CANDIDATE_READY,
+            recovery_note=None,
+            verification=candidate_marker.verification,
+            durability=durability,
+        )
+        try:
+            self.state_store.update(
+                lambda state: PersistentState(
+                    revision=state.revision,
+                    scheduler=state.scheduler,
+                    transaction=ready,
+                    last_storage_alert_at=state.last_storage_alert_at,
+                    last_full_backup_alert_at=state.last_full_backup_alert_at,
+                    pending_settings_audit=state.pending_settings_audit,
+                )
+            )
+        except StateStoreError as exc:
+            raise TransactionError(f"cannot register candidate: {exc}") from exc
+
+    def promote(self) -> str:
+        """Promote a registered candidate, commit scheduler credit, then retire old data."""
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is TransactionPhase.CANDIDATE_READY:
+            tx = self._phase(tx, TransactionPhase.SWAP_INTENT)
+        return self._continue_forward(tx)
+
+    def resolve_operator_state(self, transaction_id: str, action: str) -> str:
+        """Explicitly resume a committed transaction or roll back a pre-commit one.
+
+        The operator must supply the exact transaction ID. Post-commit state can
+        only resume forward; pre-commit state can only roll back to a freshly
+        verified previous generation.
+        """
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase is not TransactionPhase.NEEDS_OPERATOR:
+            raise TransactionError("there is no NEEDS_OPERATOR transaction to resolve")
+        if transaction_id != tx.transaction_id:
+            raise TransactionError("transaction ID confirmation does not match persisted state")
+        resume_phase = tx.operator_resume_phase
+        if resume_phase is None:
+            raise NeedsOperatorError(
+                "original transaction phase is unavailable; manual reconciliation is required"
+            )
+
+        post_commit_phases = {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise NeedsOperatorError("writer process-group exit is not confirmed")
+        if action == "resume":
+            if resume_phase not in post_commit_phases:
+                raise TransactionError("forward resume is only permitted for a committed transaction")
+            self._verify_candidate(tx, tx.active_path)
+            resumed = replace(
+                tx,
+                phase=resume_phase,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
+            self._persist(resumed)
+            return self._continue_retirement(resumed)
+
+        if action == "rollback":
+            if resume_phase in post_commit_phases:
+                raise TransactionError("a committed generation cannot be rolled back")
+            if tx.previous_uuid is None:
+                raise NeedsOperatorError("no previous generation exists to restore safely")
+            previous_locations = []
+            for value in (tx.active_path, tx.rollback_path):
+                if self._exists(value):
+                    try:
+                        marker = self._marker(value)
+                    except NeedsOperatorError:
+                        continue
+                    if marker.generation_uuid == tx.previous_uuid:
+                        previous_locations.append(value)
+            if len(previous_locations) != 1:
+                raise NeedsOperatorError(
+                    "previous generation is missing or duplicated; no automatic rollback is safe"
+                )
+            self._verify_previous_generation(tx, previous_locations[0])
+            resumed = replace(
+                tx,
+                phase=TransactionPhase.ROLLBACK_INTENT,
+                recovery_note=None,
+                operator_resume_phase=None,
+            )
+            self._persist(resumed)
+            return self._continue_rollback(resumed)
+
+        raise TransactionError("resolution action must be 'resume' or 'rollback'")
+
+    def recover(self) -> str:
+        """Resume the one persisted transaction from observed UUIDs and its phase."""
+        self._validate_storage()
+        tx = self.state_store.load().transaction
+        if tx is None:
+            return "idle"
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+        if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            raise NeedsOperatorError("writer process-group exit is not confirmed")
+        if tx.phase in {
+            TransactionPhase.CANDIDATE_READY,
+            TransactionPhase.SWAP_INTENT,
+            TransactionPhase.OLD_PARKED,
+            TransactionPhase.NEW_INSTALLED,
+            TransactionPhase.INSTALLED_VERIFIED,
+        }:
+            if tx.phase is TransactionPhase.CANDIDATE_READY:
+                tx = self._phase(tx, TransactionPhase.SWAP_INTENT)
+            return self._continue_forward(tx)
+        if tx.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+        }:
+            return self._continue_retirement(tx)
+        if tx.phase in {
+            TransactionPhase.ROLLBACK_INTENT,
+            TransactionPhase.CANDIDATE_REJECT_INTENT,
+            TransactionPhase.CANDIDATE_REJECTED,
+            TransactionPhase.PREVIOUS_RESTORE_INTENT,
+            TransactionPhase.PREVIOUS_RESTORED,
+            TransactionPhase.ROLLED_BACK,
+        }:
+            return self._continue_rollback(tx)
+        if tx.phase is TransactionPhase.PREPARING:
+            marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
+            try:
+                marker_path.lstat()
+                marker_exists = True
+            except FileNotFoundError:
+                marker_exists = False
+            except OSError as exc:
+                self._operator(tx, f"candidate marker presence is ambiguous: {exc}")
+            if marker_exists:
+                if tx.writer_state is not WriterState.STOPPED:
+                    self._operator(tx, "candidate marker exists without persisted writer-stop confirmation")
+                self._assert_candidate(tx, tx.candidate_path, require_durability=False)
+                self.register_candidate(tx)
+                return self.promote()
+            if tx.writer_state in (WriterState.STARTING, WriterState.RUNNING):
+                self._operator(tx, "PREPARING transaction cannot establish that its backup writer has stopped")
+            self.abort_preparing(writer_stopped=True)
+            return "aborted"
+        if tx.phase is TransactionPhase.DONE:
+            return self._clear_done(tx)
+        raise TransactionError(f"unsupported transaction phase: {tx.phase.value}")
+
+    def rollback(self) -> str:
+        """Begin explicit pre-commit rollback; committed transactions cannot roll back."""
+        self._validate_storage()
+        tx = self._tx()
+        if tx.phase in {
+            TransactionPhase.COMMITTED,
+            TransactionPhase.RETIRE_INTENT,
+            TransactionPhase.RETIRING,
+            TransactionPhase.DONE,
+        }:
+            raise TransactionError("a committed transaction cannot be rolled back")
+        if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+            raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+        if tx.phase is not TransactionPhase.ROLLBACK_INTENT:
+            tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+        return self._continue_rollback(tx)
+
+    def _continue_forward(self, tx: TransactionRecord) -> str:
+        while True:
+            if tx.phase is TransactionPhase.SWAP_INTENT:
+                active = self._exists(tx.active_path)
+                staged = self._exists(tx.candidate_path)
+                parked = self._exists(tx.rollback_path)
+                if tx.previous_uuid is not None:
+                    if active and not parked and staged:
+                        self._assert_previous(tx, tx.active_path)
+                        # Validate the staged candidate before moving the only
+                        # active generation out of its slot.
+                        self._verify_candidate(tx, tx.candidate_path)
+                        ensure_directory(self.root, Path(tx.rollback_path).parent)
+                        durable_rename(self.root, Path(tx.active_path), Path(tx.rollback_path))
+                        self._assert_previous(tx, tx.rollback_path)
+                        parked = True
+                    elif not active and parked and staged:
+                        self._assert_previous(tx, tx.rollback_path)
+                        self._sync_visible_rename(tx.active_path, tx.rollback_path)
+                    elif active and parked and not staged:
+                        self._assert_candidate(tx, tx.active_path)
+                        self._assert_previous(tx, tx.rollback_path)
+                        self._sync_visible_rename(
+                            tx.active_path, tx.rollback_path, tx.candidate_path
+                        )
+                        tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                        continue
+                    else:
+                        self._operator(tx, "ambiguous paths at SWAP_INTENT")
+                elif active or parked:
+                    if active and not staged:
+                        self._assert_candidate(tx, tx.active_path)
+                        self._sync_visible_rename(tx.candidate_path, tx.active_path)
+                        tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                        continue
+                    self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
+                tx = self._phase(tx, TransactionPhase.OLD_PARKED)
+                continue
+
+            if tx.phase is TransactionPhase.OLD_PARKED:
+                active = self._exists(tx.active_path)
+                staged = self._exists(tx.candidate_path)
+                if active and not staged:
+                    self._assert_candidate(tx, tx.active_path)
+                    self._sync_visible_rename(tx.candidate_path, tx.active_path)
+                elif not active and staged:
+                    self._assert_candidate(tx, tx.candidate_path)
+                    ensure_directory(self.root, Path(tx.active_path).parent)
+                    durable_rename(self.root, Path(tx.candidate_path), Path(tx.active_path))
+                else:
+                    self._operator(tx, "ambiguous paths at OLD_PARKED")
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
+
+            if tx.phase is TransactionPhase.NEW_INSTALLED:
+                self._assert_candidate(tx, tx.active_path)
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                elif self._exists(tx.rollback_path):
+                    self._operator(tx, "unexpected rollback generation for first backup")
+                tx = self._phase(tx, TransactionPhase.INSTALLED_VERIFIED)
+                continue
+
+            if tx.phase is TransactionPhase.INSTALLED_VERIFIED:
+                if tx.durability is None:
+                    self._operator(tx, "candidate has no recorded filesystem durability barrier")
+                try:
+                    self._verify_candidate(tx, tx.active_path)
+                except TransactionError as candidate_error:
+                    if tx.previous_uuid is None:
+                        self._operator(
+                            tx,
+                            f"first-generation candidate cannot be verified; no previous generation exists: {candidate_error}",
+                        )
+                    try:
+                        self._verify_previous_generation(tx, tx.rollback_path)
+                    except NeedsOperatorError as previous_error:
+                        self._operator(
+                            tx,
+                            f"candidate verification failed ({candidate_error}); previous generation also failed independent verification ({previous_error})",
+                        )
+                    # No scheduler credit has been written yet. Restore only a
+                    # previous generation that has just passed fresh verification.
+                    tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+                    return self._continue_rollback(tx)
+                if tx.previous_uuid is not None:
+                    self._verify_previous_generation(tx, tx.rollback_path)
+                now = self.clock()
+                if now.tzinfo is None or now.utcoffset() is None:
+                    raise TransactionError("transaction clock must return a timezone-aware timestamp")
+
+                def commit(state: PersistentState) -> PersistentState:
+                    current = state.transaction
+                    if current is None or current.transaction_id != tx.transaction_id:
+                        raise TransactionError("transaction changed before logical commit")
+                    if current.phase is not TransactionPhase.INSTALLED_VERIFIED:
+                        raise TransactionError("transaction phase changed before logical commit")
+                    if state.pending_settings_audit is not None:
+                        raise TransactionError("a previous committed generation still has a pending settings audit")
+                    scheduler = state.scheduler
+                    # Wall clocks can step backwards while a backup is running.
+                    # Scheduler timestamps are monotonic so a verified, installed
+                    # generation cannot become permanently uncommittable.
+                    scheduler_time = max(
+                        value for value in (
+                            now,
+                            scheduler.last_success_at,
+                            scheduler.last_full_a_at,
+                            scheduler.last_full_b_at,
+                        ) if value is not None
+                    )
+                    scheduler = replace(
+                        scheduler,
+                        last_success_at=scheduler_time,
+                        last_slot=tx.slot,
+                        last_full_a_at=(
+                            max(value for value in (now, scheduler.last_full_a_at) if value is not None)
+                            if tx.full_backup and tx.slot is Slot.A
+                            else scheduler.last_full_a_at
+                        ),
+                        last_full_b_at=(
+                            max(value for value in (now, scheduler.last_full_b_at) if value is not None)
+                            if tx.full_backup and tx.slot is Slot.B
+                            else scheduler.last_full_b_at
+                        ),
+                        pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
+                    )
+                    return PersistentState(
+                        revision=state.revision,
+                        scheduler=scheduler,
+                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
+                        last_storage_alert_at=state.last_storage_alert_at,
+                        last_full_backup_alert_at=state.last_full_backup_alert_at,
+                        pending_settings_audit=PendingSettingsAudit(
+                            generation_uuid=tx.candidate_uuid,
+                            active_path=tx.active_path,
+                            device_udid=tx.device_udid,
+                            captured_at=now,
+                        ),
+                    )
+                self.state_store.update(commit)
+                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None)
+                return self._continue_retirement(tx)
+
+            if tx.phase in {
+                TransactionPhase.COMMITTED,
+                TransactionPhase.RETIRE_INTENT,
+                TransactionPhase.RETIRING,
+            }:
+                return self._continue_retirement(tx)
+            if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+                raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+            raise TransactionError(f"cannot advance forward from {tx.phase.value}")
+
+    def _continue_retirement(self, tx: TransactionRecord) -> str:
+        self._validate_storage()
+        try:
+            self._verify_candidate(tx, tx.active_path)
+        except NeedsOperatorError:
+            raise
+        except StorageOperationError as exc:
+            self._operator(
+                tx,
+                f"committed active generation path is missing or unsafe; previous generation is preserved: {exc}",
+            )
+        except TransactionError as exc:
+            self._operator(
+                tx,
+                f"committed active generation cannot be freshly verified; previous generation is preserved: {exc}",
+            )
+        while True:
+            self._validate_storage()
+            self._assert_candidate(tx, tx.active_path)
+            if tx.phase is TransactionPhase.COMMITTED:
+                if tx.previous_uuid is not None:
+                    self._assert_previous(tx, tx.rollback_path)
+                tx = self._phase(tx, TransactionPhase.RETIRE_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.RETIRE_INTENT:
+                if tx.previous_uuid is None:
+                    tx = self._phase(tx, TransactionPhase.DONE)
+                    continue
+                quarantine_exists = self._exists(tx.quarantine_path)
+                rollback_exists = self._exists(tx.rollback_path)
+                if quarantine_exists and not rollback_exists:
+                    self._assert_previous(tx, tx.quarantine_path)
+                    self._sync_visible_rename(tx.rollback_path, tx.quarantine_path)
+                elif rollback_exists and not quarantine_exists:
+                    self._assert_previous(tx, tx.rollback_path)
+                    ensure_directory(self.root, Path(tx.quarantine_path).parent)
+                    durable_rename(self.root, Path(tx.rollback_path), Path(tx.quarantine_path))
+                    self._assert_previous(tx, tx.quarantine_path)
+                else:
+                    self._operator(tx, "ambiguous rollback/quarantine paths at RETIRE_INTENT")
+                tx = self._phase(tx, TransactionPhase.RETIRING)
+                continue
+
+            if tx.phase is TransactionPhase.RETIRING:
+                if tx.previous_uuid is not None:
+                    self._retire_quarantine(tx)
+                tx = self._phase(tx, TransactionPhase.DONE)
+                continue
+
+            if tx.phase is TransactionPhase.DONE:
+                return self._clear_done(tx)
+            raise TransactionError(f"cannot retire from {tx.phase.value}")
+
+    def _retire_quarantine(self, tx: TransactionRecord) -> None:
+        path = self._path(tx.quarantine_path)
+        if not self._exists(tx.quarantine_path):
+            fsync_directory(path.parent)
+            return
+        if self._exists(tx.rollback_path):
+            self._operator(tx, "both rollback and quarantine paths exist during retirement")
+        marker_path = path / ".iphone-backup-generation.json"
+        if marker_path.exists() or marker_path.is_symlink():
+            self._assert_previous(tx, tx.quarantine_path)
+        self._delete_generation_tree(path, tx.previous_uuid or "", tx.slot)
+
+    def _delete_generation_tree(self, root: Path, expected_uuid: str, slot: Slot) -> None:
+        """Delete a retired generation resumably through pinned directory descriptors."""
+        root = self._path(str(root), must_exist=True)
+        parent_fd = -1
+        root_fd = -1
+        backup_root_fd = -1
+        try:
+            parent_fd = self._open_parent_for_generation(root.parent)
+            root_info = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+                raise NeedsOperatorError("quarantine is not a real directory")
+            root_fd = os.open(
+                root.name,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent_fd,
+            )
+            opened_root = os.fstat(root_fd)
+            if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                raise NeedsOperatorError("quarantine changed while opening")
+            backup_root_fd = self._open_parent_for_generation(self.root)
+            backup_mount_id = mount_id_for_fd(backup_root_fd)
+            if mount_id_for_fd(root_fd) != backup_mount_id:
+                raise NeedsOperatorError("quarantine root is a nested mountpoint")
+            if opened_root.st_dev != self.root.stat().st_dev:
+                raise NeedsOperatorError("quarantine is not on the backup filesystem")
+
+            marker_name = ".iphone-backup-generation.json"
+            try:
+                marker_info = os.stat(marker_name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                with os.scandir(root_fd) as iterator:
+                    remaining = next(iterator, None)
+                if remaining is not None:
+                    raise NeedsOperatorError("quarantine marker is missing but data remains")
+                os.rmdir(root.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                return
+            if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_nlink != 1:
+                raise NeedsOperatorError("quarantine marker is not a single-link regular file")
+            marker = self._marker(str(root))
+            if marker.generation_uuid != expected_uuid or marker.slot is not slot:
+                raise NeedsOperatorError("quarantine generation identity does not match retirement intent")
+            try:
+                preflight_tree_mounts(root_fd, backup_mount_id, root)
+            except DurabilityError as exc:
+                raise NeedsOperatorError(f"quarantine tree failed mount preflight: {exc}") from exc
+
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+            def remove_contents(directory_fd: int, display_path: Path) -> None:
+                with os.scandir(directory_fd) as iterator:
+                    names = sorted(entry.name for entry in iterator)
+                for name in names:
+                    if display_path == root and name == marker_name:
+                        continue
+                    child_path = display_path / name
+                    info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if info.st_dev != opened_root.st_dev or stat.S_ISLNK(info.st_mode):
+                        raise NeedsOperatorError(f"unsafe entry in quarantine: {child_path}")
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags, dir_fd=directory_fd)
+                        try:
+                            opened = os.fstat(child_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise NeedsOperatorError(f"quarantine directory changed: {child_path}")
+                            if mount_id_for_fd(child_fd) != backup_mount_id:
+                                raise NeedsOperatorError(f"nested mountpoint in quarantine: {child_path}")
+                            remove_contents(child_fd, child_path)
+                            os.fsync(child_fd)
+                        finally:
+                            os.close(child_fd)
+                        os.rmdir(name, dir_fd=directory_fd)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        file_fd = os.open(
+                            name,
+                            getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            opened = os.fstat(file_fd)
+                            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                raise NeedsOperatorError(f"quarantine file changed: {child_path}")
+                            if mount_id_for_fd(file_fd) != backup_mount_id:
+                                raise NeedsOperatorError(f"nested mountpoint in quarantine: {child_path}")
+                        finally:
+                            os.close(file_fd)
+                        os.unlink(name, dir_fd=directory_fd)
+                    else:
+                        raise NeedsOperatorError(f"unsupported entry in quarantine: {child_path}")
+                    os.fsync(directory_fd)
+
+            remove_contents(root_fd, root)
+            final_marker = os.stat(marker_name, dir_fd=root_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(final_marker.st_mode)
+                or final_marker.st_nlink != 1
+                or (final_marker.st_dev, final_marker.st_ino) != (marker_info.st_dev, marker_info.st_ino)
+            ):
+                raise NeedsOperatorError("quarantine marker changed before final removal")
+            os.unlink(marker_name, dir_fd=root_fd)
+            os.fsync(root_fd)
+            final_root = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (final_root.st_dev, final_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                raise NeedsOperatorError("quarantine directory identity changed before removal")
+            os.rmdir(root.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        except NeedsOperatorError:
+            raise
+        except (OSError, DurabilityError) as exc:
+            raise NeedsOperatorError(f"cannot safely retire quarantine generation: {exc}") from exc
+        finally:
+            if root_fd >= 0:
+                os.close(root_fd)
+            if backup_root_fd >= 0:
+                os.close(backup_root_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def _open_parent_for_generation(self, parent: Path) -> int:
+        """Open a generation's parent under the backup root using pinned descriptors."""
+        parent = self._path(str(parent), must_exist=True)
+        from .storage import _open_directory_beneath
+        return _open_directory_beneath(self.root, parent)
+
+    def _continue_rollback(self, tx: TransactionRecord) -> str:
+        while True:
+            self._validate_storage()
+            if tx.phase is TransactionPhase.PREPARING:
+                tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
+                continue
+            if tx.phase is TransactionPhase.ROLLBACK_INTENT:
+                tx = self._phase(tx, TransactionPhase.CANDIDATE_REJECT_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.CANDIDATE_REJECT_INTENT:
+                rejected = self._exists(tx.rejected_path)
+                sources: list[str] = []
+                for value in (tx.active_path, tx.candidate_path):
+                    if self._exists(value):
+                        try:
+                            marker = self._marker(value)
+                        except NeedsOperatorError:
+                            if value == tx.active_path and tx.previous_uuid is not None:
+                                continue
+                            raise
+                        if marker.generation_uuid == tx.candidate_uuid and marker.transaction_id == tx.transaction_id:
+                            # A PREPARING candidate may have a valid identity
+                            # marker but no promotion durability barrier yet.
+                            # Rollback must still be able to reject that exact
+                            # unregistered candidate after validating identity.
+                            self._assert_candidate(tx, value, require_durability=False)
+                            sources.append(value)
+                if rejected:
+                    self._assert_candidate(tx, tx.rejected_path, require_durability=False)
+                    if not sources:
+                        self._sync_visible_rename(
+                            tx.active_path, tx.candidate_path, tx.rejected_path
+                        )
+                    if sources:
+                        self._operator(tx, "candidate exists at both rejected and source paths")
+                else:
+                    if len(sources) != 1:
+                        self._operator(tx, "candidate is missing or duplicated during rollback")
+                    ensure_directory(self.root, Path(tx.rejected_path).parent)
+                    durable_rename(self.root, Path(sources[0]), Path(tx.rejected_path))
+                    self._assert_candidate(tx, tx.rejected_path, require_durability=False)
+                tx = self._phase(tx, TransactionPhase.CANDIDATE_REJECTED)
+                continue
+
+            if tx.phase is TransactionPhase.CANDIDATE_REJECTED:
+                tx = self._phase(tx, TransactionPhase.PREVIOUS_RESTORE_INTENT)
+                continue
+
+            if tx.phase is TransactionPhase.PREVIOUS_RESTORE_INTENT:
+                if tx.previous_uuid is not None:
+                    active = self._exists(tx.active_path)
+                    parked = self._exists(tx.rollback_path)
+                    if active and not parked:
+                        self._verify_previous_generation(tx, tx.active_path)
+                        if Path(tx.rollback_path).parent.exists():
+                            self._sync_visible_rename(tx.rollback_path, tx.active_path)
+                        else:
+                            # No parking directory means the previous generation
+                            # was never moved; only confirm the active namespace.
+                            self._sync_visible_rename(tx.active_path)
+                    elif not active and parked:
+                        self._verify_previous_generation(tx, tx.rollback_path)
+                        ensure_directory(self.root, Path(tx.active_path).parent)
+                        durable_rename(self.root, Path(tx.rollback_path), Path(tx.active_path))
+                        self._assert_previous(tx, tx.active_path)
+                    else:
+                        self._operator(tx, "ambiguous paths while restoring previous generation")
+                elif self._exists(tx.active_path) or self._exists(tx.rollback_path):
+                    self._operator(tx, "unexpected generation path during first-backup rollback")
+                tx = self._phase(tx, TransactionPhase.PREVIOUS_RESTORED)
+                continue
+
+            if tx.phase is TransactionPhase.PREVIOUS_RESTORED:
+                def finish_rollback(state: PersistentState) -> PersistentState:
+                    current = state.transaction
+                    if current is None or current.transaction_id != tx.transaction_id:
+                        raise TransactionError("transaction changed during rollback")
+                    return PersistentState(
+                        revision=state.revision,
+                        scheduler=replace(state.scheduler, pending_slot=tx.slot),
+                        transaction=replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None),
+                        last_storage_alert_at=state.last_storage_alert_at,
+                        last_full_backup_alert_at=state.last_full_backup_alert_at,
+                        pending_settings_audit=state.pending_settings_audit,
+                    )
+                self.state_store.update(finish_rollback)
+                tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
+                continue
+
+            if tx.phase is TransactionPhase.ROLLED_BACK:
+                return self._clear_done(tx)
+            if tx.phase is TransactionPhase.NEEDS_OPERATOR:
+                raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
+            raise TransactionError(f"cannot continue rollback from {tx.phase.value}")
+
+    def _clear_done(self, tx: TransactionRecord) -> str:
+        def clear(state: PersistentState) -> PersistentState:
+            current = state.transaction
+            if current is not None and current.transaction_id != tx.transaction_id:
+                raise TransactionError("refusing to clear a different transaction")
+            return PersistentState(
+                revision=state.revision,
+                scheduler=state.scheduler,
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            )
+        self.state_store.update(clear)
+        return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"
+
+
+================================================================================
+FILE: src/iphone_backup/verification.py
+================================================================================
+"""Offline encrypted-backup verification using the GNOME Secret Service keyring."""
+from __future__ import annotations
+
+import plistlib
+import shutil
+import sqlite3
+import stat
+import subprocess
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator
+
+from .models import VerificationEvidence, VerificationLevel
+
+
+class VerificationError(RuntimeError):
+    """Encrypted backup verification could not be completed."""
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    device_udid: str
+    keyring_service: str = "iphone-backup"
+    secret_tool: str | None = None
+    keyring_timeout_seconds: int = 15
+
+    def __post_init__(self) -> None:
+        if not self.device_udid or not self.device_udid.strip():
+            raise ValueError("device_udid is required")
+        if not self.keyring_service or not self.keyring_service.strip():
+            raise ValueError("keyring_service is required")
+        if self.keyring_timeout_seconds < 1:
+            raise ValueError("keyring timeout must be positive")
+
+
+class EncryptedBackupVerifier:
+    """Verify backup metadata and decrypt/iterate its manifest without exposing secrets."""
+
+    REQUIRED_FILES = ("Status.plist", "Info.plist", "Manifest.plist", "Manifest.db")
+
+    def __init__(self, config: VerificationConfig):
+        self.config = config
+
+    def _secret_tool_path(self) -> str:
+        path = self.config.secret_tool or shutil.which("secret-tool")
+        if not path:
+            raise VerificationError("secret-tool is unavailable")
+        return path
+
+    def backup_password(self) -> str:
+        """Return the encryption secret from Secret Service, never from config or argv."""
+        return self._password()
+
+    @staticmethod
+    def _new_manifest_connection() -> sqlite3.Connection:
+        """Keep SQLite sort/temp pages in RAM; never spill decrypted manifest data to disk."""
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("PRAGMA temp_store=MEMORY")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    def _password(self) -> str:
+        command = [
+            self._secret_tool_path(),
+            "lookup",
+            "service",
+            self.config.keyring_service,
+            "device",
+            self.config.device_udid,
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=self.config.keyring_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VerificationError("keyring lookup timed out") from exc
+        except subprocess.CalledProcessError as exc:
+            raise VerificationError(f"keyring lookup failed with exit status {exc.returncode}") from exc
+        except OSError as exc:
+            raise VerificationError(f"cannot execute secret-tool: {exc}") from exc
+        except UnicodeError as exc:
+            raise VerificationError("keyring returned invalid text") from exc
+        password = result.stdout.rstrip("\r\n")
+        if not password:
+            raise VerificationError("keyring returned an empty backup password")
+        return password
+
+    @staticmethod
+    def _load_plist(path: Path) -> dict:
+        try:
+            with path.open("rb") as stream:
+                value = plistlib.load(stream)
+        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+            raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
+        if not isinstance(value, dict):
+            raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
+        return value
+
+    @contextmanager
+    def open_backup(
+        self, backup_directory: Path, device_udid: str | None = None
+    ) -> Iterator[object]:
+        """Yield a decrypted backup whose plaintext manifest exists only in memory.
+
+        pyiosbackup 0.2.4 writes decrypted Manifest.db to a delete=False
+        temporary file. This adapter uses SQLite's in-memory deserialize API
+        instead, and closes the database connection on every exit path.
+        """
+        backup_directory = Path(backup_directory)
+        expected_udid = device_udid or self.config.device_udid
+        if expected_udid.casefold() != self.config.device_udid.casefold():
+            raise VerificationError("requested device identity differs from verifier configuration")
+        if not backup_directory.is_dir() or backup_directory.is_symlink():
+            raise VerificationError("backup directory is missing or is not a real directory")
+
+        missing: list[str] = []
+        for name in self.REQUIRED_FILES:
+            path = backup_directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                missing.append(name)
+                continue
+            except OSError as exc:
+                raise VerificationError(f"cannot inspect backup metadata: {name}") from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationError(f"backup metadata is not a regular file: {name}")
+        if missing:
+            raise VerificationError(f"backup is missing required files: {', '.join(missing)}")
+
+        manifest = self._load_plist(backup_directory / "Manifest.plist")
+        if manifest.get("IsEncrypted") is not True:
+            raise VerificationError("backup manifest does not declare encryption enabled")
+        info = self._load_plist(backup_directory / "Info.plist")
+        backup_udid = info.get("Unique Identifier") or info.get("Target Identifier")
+        if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
+            raise VerificationError("backup Info.plist does not identify the expected iPhone")
+        status = self._load_plist(backup_directory / "Status.plist")
+        if status.get("SnapshotState") != "finished":
+            raise VerificationError("backup snapshot is not marked finished")
+
+        password = self._password()
+        manifest_db = None
+        try:
+            from packaging.version import Version
+            from pyiosbackup.backup import Backup
+            from pyiosbackup.keybag import Keybag
+            from pyiosbackup.manifest_dbs.mbdb import ManifestDbMbdb
+            from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
+            from pyiosbackup.manifest_plist import ManifestPlist
+
+            parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
+            keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
+            if parsed_manifest.product_version > Version("10.2"):
+                decrypted = (backup_directory / "Manifest.db").read_bytes()
+                if parsed_manifest.is_encrypted:
+                    decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
+                connection = self._new_manifest_connection()
+                connection.row_factory = sqlite3.Row
+                try:
+                    if not hasattr(connection, "deserialize"):
+                        raise VerificationError(
+                            "Python SQLite lacks in-memory database deserialization; refusing plaintext disk fallback"
+                        )
+                    connection.deserialize(decrypted)
+                    manifest_db = ManifestDbSqlite3.__new__(ManifestDbSqlite3)
+                    manifest_db.path = backup_directory / "Manifest.db"
+                    manifest_db._conn = connection
+                except BaseException:
+                    connection.close()
+                    raise
+            else:
+                manifest_db = ManifestDbMbdb.from_path(
+                    backup_directory / ManifestDbMbdb.NAME, parsed_manifest, keybag
+                )
+
+            backup = Backup(backup_directory, manifest_db, parsed_manifest, status, info, keybag)
+            if backup.target_identifier.casefold() != expected_udid.casefold():
+                raise VerificationError("decrypted backup manifest identifies a different iPhone")
+        except VerificationError:
+            connection = getattr(manifest_db, "_conn", None)
+            if connection is not None:
+                connection.close()
+            raise
+        except Exception as exc:
+            connection = getattr(manifest_db, "_conn", None)
+            if connection is not None:
+                connection.close()
+            # Avoid propagating library exception text that might include sensitive metadata.
+            raise VerificationError(
+                f"encrypted manifest could not be decrypted ({type(exc).__name__})"
+            ) from exc
+
+        try:
+            yield backup
+        finally:
+            connection = getattr(manifest_db, "_conn", None)
+            if connection is not None:
+                connection.close()
+
+    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
+        """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""
+        try:
+            with self.open_backup(backup_directory, device_udid) as backup:
+                file_count = sum(1 for _ in backup.iter_files())
+        except VerificationError:
+            raise
+        except Exception as exc:
+            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
+        if file_count <= 0:
+            raise VerificationError("decrypted backup manifest contains no files")
+
+        from datetime import datetime, timezone
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=file_count,
+            manifest_ok=True,
+            details="Encrypted Manifest.db decrypted and iterated; payload contents not fully audited.",
+        )
+
+
+================================================================================
+FILE: src/iphone_backup/working_copy.py
+================================================================================
+"""Independent ordinary-copy working generations for incremental backups.
+
+Reflinks are deliberately not used until pymobiledevice3 write semantics are
+proven safe. The active generation is never the incremental writer's destination.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+from .durability import DurabilityError, fsync_directory, fsync_tree, mount_id_for_fd
+from .generation import MARKER_NAME
+from .storage import _open_directory_beneath, available_bytes, path_under_root, safe_remove_tree
+
+
+class WorkingCopyError(RuntimeError):
+    """An independent incremental working copy could not be created safely."""
+
+
+class WorkingCopyLowSpaceError(WorkingCopyError):
+    """Free space crossed the 50 GiB reserve during working-copy creation."""
+
+
+@dataclass(frozen=True)
+class WorkingCopyResult:
+    path: Path
+    regular_files: int
+    bytes_copied: int
+    method: str = "ordinary-independent-copy"
+
+
+class WorkingCopyBuilder:
+    def __init__(
+        self,
+        backup_root: Path,
+        storage_mount: Path,
+        *,
+        min_free_bytes: int = 50 * 1024**3,
+        free_space_probe=available_bytes,
+    ):
+        self.backup_root = Path(backup_root)
+        self.storage_mount = Path(storage_mount)
+        self.min_free_bytes = min_free_bytes
+        self.free_space_probe = free_space_probe
+
+    def _check_space(self, *, required_bytes: int = 0) -> None:
+        free = self.free_space_probe(self.storage_mount)
+        if required_bytes < 0 or free - required_bytes < self.min_free_bytes:
+            raise WorkingCopyLowSpaceError(
+                f"working-copy operation would breach configured minimum reserve "
+                f"({free} bytes free, {required_bytes} bytes required)"
+            )
+
+    def _measure_source(self, source: Path) -> tuple[int, int]:
+        source = path_under_root(self.backup_root, source, allow_missing=False)
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_info = source.lstat()
+            if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+                raise WorkingCopyError("incremental source must be a real directory")
+            root_fd = os.open(source, directory_flags)
+            backup_root_fd = -1
+            try:
+                backup_root_fd = os.open(self.backup_root, directory_flags)
+                opened_root = os.fstat(root_fd)
+                if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+                    raise WorkingCopyError("incremental source changed while measuring")
+                root_mount_id = mount_id_for_fd(root_fd)
+                if mount_id_for_fd(backup_root_fd) != root_mount_id:
+                    raise WorkingCopyError("incremental source root is a nested mountpoint")
+                total = 0
+                regular_files = 0
+
+                def walk(directory_fd: int, display_path: Path) -> None:
+                    nonlocal total, regular_files
+                    with os.scandir(directory_fd) as iterator:
+                        names = sorted(entry.name for entry in iterator)
+                    for name in names:
+                        path = display_path / name
+                        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        if info.st_dev != root_info.st_dev or stat.S_ISLNK(info.st_mode):
+                            raise WorkingCopyError(f"unsafe entry in incremental source: {path}")
+                        if stat.S_ISDIR(info.st_mode):
+                            child_fd = os.open(name, directory_flags, dir_fd=directory_fd)
+                            try:
+                                opened = os.fstat(child_fd)
+                                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                    raise WorkingCopyError(f"source directory changed while measuring: {path}")
+                                if mount_id_for_fd(child_fd) != root_mount_id:
+                                    raise WorkingCopyError(f"nested mountpoint in incremental source: {path}")
+                                walk(child_fd, path)
+                            finally:
+                                os.close(child_fd)
+                        elif stat.S_ISREG(info.st_mode):
+                            if info.st_nlink != 1:
+                                raise WorkingCopyError(f"hard-linked source file: {path}")
+                            file_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+                            try:
+                                opened = os.fstat(file_fd)
+                                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                                    raise WorkingCopyError(f"source file changed while measuring: {path}")
+                                if mount_id_for_fd(file_fd) != root_mount_id:
+                                    raise WorkingCopyError(f"nested mountpoint in incremental source: {path}")
+                            finally:
+                                os.close(file_fd)
+                            if name != MARKER_NAME:
+                                total += info.st_size
+                                regular_files += 1
+                        else:
+                            raise WorkingCopyError(f"unsupported source file type: {path}")
+
+                walk(root_fd, source)
+                return total, regular_files
+            finally:
+                if backup_root_fd >= 0:
+                    os.close(backup_root_fd)
+                os.close(root_fd)
+        except WorkingCopyError:
+            raise
+        except (OSError, DurabilityError) as exc:
+            raise WorkingCopyError(f"cannot estimate incremental source size safely: {exc}") from exc
+
+    def estimate_bytes(self, source: Path) -> int:
+        return self._measure_source(source)[0]
+
+    def build(self, source: Path, destination: Path) -> WorkingCopyResult:
+        source = path_under_root(self.backup_root, source, allow_missing=False)
+        destination = path_under_root(self.backup_root, destination)
+        if destination.exists() or destination.is_symlink():
+            raise WorkingCopyError(f"working-copy destination already exists: {destination}")
+        try:
+            source_info = source.lstat()
+            if not stat.S_ISDIR(source_info.st_mode):
+                raise WorkingCopyError("incremental source must be a real directory")
+            parent_info = destination.parent.stat()
+            if parent_info.st_dev != source_info.st_dev:
+                raise WorkingCopyError("working copy must be created on the source filesystem")
+        except OSError as exc:
+            raise WorkingCopyError(f"cannot inspect working-copy paths: {exc}") from exc
+
+        estimated, expected_files = self._measure_source(source)
+        self._check_space()
+        free = self.free_space_probe(self.storage_mount)
+        if free - estimated < self.min_free_bytes:
+            raise WorkingCopyLowSpaceError(
+                f"insufficient reserve for independent copy: {estimated} bytes required plus {self.min_free_bytes / 1024**3:g} GiB"
+            )
+
+        try:
+            # Open and validate the destination parent against the backup-root
+            # mount ID before creating anything beneath it. Create/open the new
+            # directory relative to this pinned descriptor.
+            destination_parent_fd = _open_directory_beneath(self.backup_root, destination.parent)
+            try:
+                os.mkdir(destination.name, mode=0o700, dir_fd=destination_parent_fd)
+                os.fsync(destination_parent_fd)
+                src_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                dst_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                src_fd = -1
+                dst_fd = -1
+                try:
+                    src_fd = os.open(source, src_flags)
+                    dst_fd = os.open(destination.name, dst_flags, dir_fd=destination_parent_fd)
+                    src_opened = os.fstat(src_fd)
+                    if (src_opened.st_dev, src_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
+                        raise WorkingCopyError("incremental source changed while opening")
+                    root_mount_id = mount_id_for_fd(src_fd)
+                    backup_root_fd = os.open(self.backup_root, src_flags)
+                    try:
+                        if mount_id_for_fd(backup_root_fd) != root_mount_id:
+                            raise WorkingCopyError("incremental source root is a nested mountpoint")
+                    finally:
+                        os.close(backup_root_fd)
+                    if os.listxattr(src_fd):
+                        raise WorkingCopyError("extended attributes in incremental source are not supported")
+                    count, copied = self._copy_directory(src_fd, dst_fd, source_info.st_dev, root_mount_id)
+                    source_after = os.fstat(src_fd)
+                    if (
+                        source_after.st_mtime_ns != src_opened.st_mtime_ns
+                        or source_after.st_ctime_ns != src_opened.st_ctime_ns
+                    ):
+                        raise WorkingCopyError("incremental source directory changed during copy")
+                    os.fchmod(dst_fd, stat.S_IMODE(source_info.st_mode) | 0o300)
+                    os.utime(dst_fd, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                    os.fsync(dst_fd)
+                finally:
+                    if dst_fd >= 0:
+                        os.close(dst_fd)
+                    if src_fd >= 0:
+                        os.close(src_fd)
+            finally:
+                os.close(destination_parent_fd)
+            final_size, final_files = self._measure_source(source)
+            if copied != estimated or count != expected_files or (final_size, final_files) != (estimated, expected_files):
+                raise WorkingCopyError(
+                    "incremental source inventory changed during copy "
+                    f"(expected {expected_files} files/{estimated} bytes, copied {count} files/{copied} bytes, "
+                    f"final {final_files} files/{final_size} bytes)"
+                )
+            self._check_space()
+            fsync_tree(destination)
+            return WorkingCopyResult(destination, count, copied)
+        except BaseException:
+            try:
+                self._remove_partial(destination)
+            except Exception as cleanup_error:
+                raise WorkingCopyError(
+                    f"working-copy creation failed and partial cleanup also failed: {cleanup_error}"
+                )
+            raise
+
+    def _copy_directory(self, source_fd: int, destination_fd: int, root_device: int, root_mount_id: int) -> tuple[int, int]:
+        file_count = 0
+        byte_count = 0
+        with os.scandir(source_fd) as iterator:
+            names = sorted(entry.name for entry in iterator)
+        for name in names:
+            self._check_space()
+            source_info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+            if source_info.st_dev != root_device or stat.S_ISLNK(source_info.st_mode):
+                raise WorkingCopyError(f"unsafe source entry during copy: {name}")
+            if name == MARKER_NAME:
+                if not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1:
+                    raise WorkingCopyError("generation marker is not a single-link regular file")
+                marker_fd = os.open(
+                    name,
+                    getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=source_fd,
+                )
+                try:
+                    marker_opened = os.fstat(marker_fd)
+                    if (marker_opened.st_dev, marker_opened.st_ino) != (source_info.st_dev, source_info.st_ino):
+                        raise WorkingCopyError("generation marker changed during copy")
+                    if mount_id_for_fd(marker_fd) != root_mount_id:
+                        raise WorkingCopyError("generation marker is on a nested mount")
+                finally:
+                    os.close(marker_fd)
+                continue
+            if stat.S_ISDIR(source_info.st_mode):
+                os.mkdir(name, mode=stat.S_IMODE(source_info.st_mode) | 0o300, dir_fd=destination_fd)
+                child_source = -1
+                child_destination = -1
+                try:
+                    child_source = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=source_fd,
+                    )
+                    child_destination = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                        dir_fd=destination_fd,
+                    )
+                    opened = os.fstat(child_source)
+                    if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino):
+                        raise WorkingCopyError(f"source directory changed during copy: {name}")
+                    if mount_id_for_fd(child_source) != root_mount_id:
+                        raise WorkingCopyError(f"nested mountpoint in incremental source: {name}")
+                    if os.listxattr(child_source):
+                        raise WorkingCopyError(f"extended attributes are unsupported: {name}")
+                    sub_count, sub_bytes = self._copy_directory(child_source, child_destination, root_device, root_mount_id)
+                    source_after = os.fstat(child_source)
+                    if (
+                        source_after.st_mtime_ns != opened.st_mtime_ns
+                        or source_after.st_ctime_ns != opened.st_ctime_ns
+                    ):
+                        raise WorkingCopyError(f"source directory changed during copy: {name}")
+                    os.fchmod(child_destination, stat.S_IMODE(source_info.st_mode) | 0o300)
+                    os.utime(child_destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                    os.fsync(child_destination)
+                finally:
+                    if child_destination >= 0:
+                        os.close(child_destination)
+                    if child_source >= 0:
+                        os.close(child_source)
+                file_count += sub_count
+                byte_count += sub_bytes
+            elif stat.S_ISREG(source_info.st_mode):
+                if source_info.st_nlink != 1:
+                    raise WorkingCopyError(f"hard-linked source file: {name}")
+                src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                src_file = -1
+                dst_file = -1
+                digest = hashlib.sha256()
+                copied_file = 0
+                try:
+                    src_file = os.open(name, src_flags, dir_fd=source_fd)
+                    dst_file = os.open(
+                        name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        stat.S_IMODE(source_info.st_mode),
+                        dir_fd=destination_fd,
+                    )
+                    opened = os.fstat(src_file)
+                    if (opened.st_dev, opened.st_ino) != (source_info.st_dev, source_info.st_ino) or opened.st_nlink != 1:
+                        raise WorkingCopyError(f"source file changed during copy: {name}")
+                    if mount_id_for_fd(src_file) != root_mount_id:
+                        raise WorkingCopyError(f"nested mountpoint in incremental source: {name}")
+                    if os.listxattr(src_file):
+                        raise WorkingCopyError(f"extended attributes are unsupported: {name}")
+                    while True:
+                        block = os.read(src_file, 1024 * 1024)
+                        if not block:
+                            break
+                        self._check_space(required_bytes=len(block))
+                        digest.update(block)
+                        view = memoryview(block)
+                        while view:
+                            written = os.write(dst_file, view)
+                            view = view[written:]
+                        copied_file += len(block)
+                    after = os.fstat(src_file)
+                    if (
+                        after.st_size != source_info.st_size
+                        or after.st_mtime_ns != source_info.st_mtime_ns
+                        or after.st_ctime_ns != source_info.st_ctime_ns
+                        or copied_file != source_info.st_size
+                    ):
+                        raise WorkingCopyError(f"source file changed while copying: {name}")
+                    os.fchmod(dst_file, stat.S_IMODE(source_info.st_mode))
+                    os.utime(dst_file, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                    os.fsync(dst_file)
+                finally:
+                    if dst_file >= 0:
+                        os.close(dst_file)
+                    if src_file >= 0:
+                        os.close(src_file)
+                verify_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=destination_fd)
+                try:
+                    copied_digest = hashlib.sha256()
+                    while True:
+                        block = os.read(verify_fd, 1024 * 1024)
+                        if not block:
+                            break
+                        copied_digest.update(block)
+                finally:
+                    os.close(verify_fd)
+                if copied_digest.digest() != digest.digest():
+                    raise WorkingCopyError(f"destination content hash mismatch: {name}")
+                file_count += 1
+                byte_count += copied_file
+            else:
+                raise WorkingCopyError(f"unsupported source file type: {name}")
+        os.fsync(destination_fd)
+        return file_count, byte_count
+
+    def _remove_partial(self, root: Path) -> None:
+        try:
+            safe_remove_tree(self.backup_root, root)
+        except Exception as exc:
+            raise WorkingCopyError(f"cannot safely remove partial working copy: {exc}") from exc
+
+
+================================================================================
+FILE: systemd/iphone-backup.service
+================================================================================
+[Unit]
+Description=Encrypted local iPhone Wi-Fi backup
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/iphone-backup --config %h/.config/iphone-backup/config.toml run
+WorkingDirectory=%h
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+UMask=0077
+KillMode=mixed
+TimeoutStartSec=infinity
+TimeoutStopSec=65s
+SendSIGKILL=yes
+
+
+================================================================================
+FILE: systemd/iphone-backup.timer
+================================================================================
+[Unit]
+Description=Check for a due iPhone backup every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=iphone-backup.service
+
+[Install]
+WantedBy=timers.target
+
+
+================================================================================
+FILE: test_iphone_backup.py
+================================================================================
+# SPDX-License-Identifier: GPL-3.0-or-later
+import importlib.util
+import json
+import plistlib
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch, MagicMock
+from zoneinfo import ZoneInfo
+
+SCRIPT = Path(__file__).with_name("iphone-backup.py")
+spec = importlib.util.spec_from_file_location("iphone_backup", SCRIPT)
+app = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(app)
+ZONE = ZoneInfo("Europe/Brussels")
+
+
+def dt(value):
+    return datetime.fromisoformat(value).astimezone(ZONE)
+
+
+class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {
+            "schema": 1,
+            "last_success": "2026-12-10T21:20:00+01:00",
+            "last_slot": "B",
+            "last_full_A": None,
+            "last_full_B": "2026-12-10T21:20:00+01:00",
+        }
+
+    def test_first_a_replacement_is_full(self):
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-15T21:21:00+01:00")), ("A", True))
+
+    def test_b_full_five_days_after_a(self):
+        self.state.update(last_slot="A", last_full_A="2026-12-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-20T22:01:00+01:00")), ("B", True))
+
+    def test_regular_a_is_incremental(self):
+        self.state.update(last_slot="B", last_full_A="2026-12-15T22:00:00+01:00",
+                          last_full_B="2026-12-20T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2026-12-25T22:01:00+01:00")), ("A", False))
+
+    def test_quarterly_a_refresh(self):
+        self.state.update(last_slot="B", last_full_A="2026-12-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-15T22:01:00+01:00")), ("A", True))
+
+    def test_quarterly_b_five_days_after_a(self):
+        self.state.update(last_slot="A", last_full_A="2027-03-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-20T22:01:00+01:00")), ("B", True))
+
+    def test_b_not_full_before_five_day_stagger(self):
+        self.state.update(last_slot="A", last_full_A="2027-03-15T22:00:00+01:00")
+        self.assertEqual(app.choose_run(self.state, dt("2027-03-19T22:00:00+01:00")), ("B", False))
+
+    def test_calendar_month_end_clamps(self):
+        jan31 = dt("2027-01-31T12:00:00+01:00")
+        self.assertEqual(app.add_calendar_months(jan31, 1).date().isoformat(), "2027-02-28")
+
+    def test_leap_year_month_end(self):
+        nov30 = dt("2027-11-30T12:00:00+01:00")
+        self.assertEqual(app.add_calendar_months(nov30, 3).date().isoformat(), "2028-02-29")
+
+
+class StateTests(unittest.TestCase):
+    def test_state_roundtrip_atomic(self):
+        with tempfile.TemporaryDirectory() as td:
+            app.STATE_DIR = Path(td)
+            app.STATE_FILE = Path(td) / "state.json"
+            state = app.initial_state()
+            app.save_state(state)
+            self.assertEqual(json.loads(app.STATE_FILE.read_text()), state)
+            self.assertEqual(app.STATE_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_invalid_state_rejected(self):
+        with self.assertRaises(RuntimeError):
+            app.validate_state({"schema": 1, "last_slot": "C"})
+
+    def test_naive_timestamp_rejected(self):
+        with self.assertRaises(ValueError):
+            app.parse_time("2026-12-10T21:20:00")
+
+    def test_full_backup_timestamp_cannot_be_later_than_last_success(self):
+        state = app.initial_state()
+        state["last_full_A"] = "2026-12-11T00:00:00+00:00"
+        state["last_success"] = "2026-12-10T21:20:00+00:00"
+        with self.assertRaisesRegex(RuntimeError, "later than last_success"):
+            app.validate_state(state)
+
+
+class InitializeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.configure_logging = lambda: None
+
+    @patch.object(app, "verify_backup", return_value=15794)
+    @patch.object(app, "check_storage", return_value=500 * 1024**3)
+    def test_initialize_checks_mounted_disk_and_verified_b_before_state(self, storage_mock, verify_mock):
+        with patch.object(Path, "is_mount", return_value=True):
+            self.assertEqual(app.main(["--initialize"]), 0)
+        storage_mock.assert_called_once_with()
+        verify_mock.assert_called_once_with(app.BACKUP_ROOT / "Backup-B" / app.UDID)
+        self.assertEqual(json.loads(app.STATE_FILE.read_text()), app.initial_state())
+
+    @patch.object(app, "check_storage")
+    @patch.object(app, "verify_backup")
+    def test_initialize_refuses_unmounted_disk(self, verify_mock, storage_mock):
+        with patch.object(Path, "is_mount", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "not mounted"):
+                app.main(["--initialize"])
+        storage_mock.assert_not_called()
+        verify_mock.assert_not_called()
+        self.assertFalse(app.STATE_FILE.exists())
+
+    @patch.object(app, "verify_backup")
+    def test_initialize_refuses_to_overwrite_existing_state(self, verify_mock):
+        app.save_state(app.initial_state())
+        with self.assertRaisesRegex(RuntimeError, "already exists"):
+            app.main(["--initialize"])
+        verify_mock.assert_not_called()
+
+
+class VerificationTests(unittest.TestCase):
+    def _make_backup(self, root):
+        root.mkdir(exist_ok=True)
+        (root / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+        (root / "Info.plist").write_bytes(plistlib.dumps({"Device Name": "Test iPhone"}))
+        (root / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))
+        (root / "Manifest.db").write_bytes(b"fake manifest db")
+
+    @patch("subprocess.run")
+    def test_valid_encrypted_backup(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / "device"
+            self._make_backup(folder)
+            run_mock.return_value = MagicMock(stdout="test-secret\n")
+            fake_backup = MagicMock()
+            fake_backup.iter_files.return_value = iter([1, 2, 3])
+            with patch.dict("sys.modules", {"pyiosbackup": MagicMock(Backup=MagicMock(from_path=MagicMock(return_value=fake_backup)))}):
+                self.assertEqual(app.verify_backup(folder), 3)
+
+    def test_missing_manifest_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+            with self.assertRaises(RuntimeError):
+                app.verify_backup(folder)
+
+    @patch("subprocess.run")
+    def test_unencrypted_backup_rejected(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._make_backup(folder)
+            (folder / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": False}))
+            with self.assertRaises(RuntimeError):
+                app.verify_backup(folder)
+            run_mock.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_empty_manifest_file_list_rejected(self, run_mock):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            self._make_backup(folder)
+            run_mock.return_value = MagicMock(stdout="test-secret\n")
+            fake_backup = MagicMock()
+            fake_backup.iter_files.return_value = iter([])
+            with patch.dict("sys.modules", {"pyiosbackup": MagicMock(Backup=MagicMock(from_path=MagicMock(return_value=fake_backup)))}):
+                with self.assertRaises(RuntimeError):
+                    app.verify_backup(folder)
+
+
+class CommandTests(unittest.TestCase):
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_incremental_command_has_no_full_or_password(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            untouched_a = Path(td) / "Backup-A"
+            untouched_a.mkdir()
+            (untouched_a / "fallback-marker").write_text("keep")
+            (Path(td) / "Backup-B").mkdir()
+            app.run_backup("B", False)
+            command = run_mock.call_args.args[0]
+            self.assertTrue((untouched_a / "fallback-marker").exists())
+            self.assertIn("--mobdev2", command)
+            self.assertIn("--udid", command)
+            self.assertNotIn("--full", command)
+            self.assertNotIn("--password", command)
+            self.assertEqual(verify_mock.call_args.args[0], Path(td) / "Backup-B" / app.UDID)
+
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_incremental_command_uses_configured_mobdev2_host(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            (Path(td) / "Backup-A").mkdir()
+            (Path(td) / "Backup-B").mkdir()
+            with patch.object(app, "MOBDEV2_HOST", "192.0.2.20"):
+                app.run_backup("B", False)
+            command = run_mock.call_args.args[0]
+            self.assertIn("--mobdev2-host", command)
+            self.assertIn("192.0.2.20", command)
+            self.assertNotIn("--mobdev2", command)
+
+    @patch.object(app, "verify_backup", return_value=42)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_full_command_stages_and_replaces_old_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old-usb-backup-marker").write_text("old")
+            other = Path(td) / "Backup-B"
+            other.mkdir()
+            (other / "fallback-marker").write_text("preserve")
+
+            def fake_backup(command):
+                staged_device = Path(command[-1]) / app.UDID
+                staged_device.mkdir(parents=True)
+                (staged_device / "new-full-marker").write_text("new")
+
+            run_mock.side_effect = fake_backup
+            app.run_backup("A", True)
+            command = run_mock.call_args.args[0]
+            self.assertIn("--full", command)
+            self.assertFalse((target / "old-usb-backup-marker").exists())
+            self.assertFalse((Path(td) / ".Backup-A.full-staging").exists())
+            self.assertFalse((Path(td) / ".Backup-A.previous").exists())
+            self.assertTrue((other / "fallback-marker").exists())
+            self.assertTrue((target / app.UDID / "new-full-marker").exists())
+            self.assertEqual(verify_mock.call_args.args[0],
+                             Path(td) / ".Backup-A.full-staging" / app.UDID)
+
+
+class MainFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        app.STATE_DIR = base / "state"
+        app.STATE_FILE = app.STATE_DIR / "state.json"
+        app.LOG_FILE = app.STATE_DIR / "backup.log"
+        app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+        app.configure_logging = lambda: None
+        mount_patcher = patch.object(Path, "is_mount", return_value=True)
+        mount_patcher.start()
+        self.addCleanup(mount_patcher.stop)
+        app.PMD = base / "fake-pmd"
+        app.PMD.write_text("#!/bin/sh\nexit 0\n")
+        app.PMD.chmod(0o755)
+        self.state = app.initial_state()
+        self.state["last_success"] = "2026-12-10T21:20:00+01:00"
+        app.save_state(self.state)
+        self.now = dt("2026-12-15T22:00:00+01:00")
+
+    @patch.object(app, "now_local")
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", return_value=10)
+    def test_success_advances_to_a_and_sets_full_date(self, backup_mock, storage_mock, now_mock):
+        now_mock.side_effect = [self.now, dt("2026-12-15T22:05:00+01:00")]
+        self.assertEqual(app.main([]), 0)
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "A")
+        self.assertEqual(state["last_full_A"], "2026-12-15T22:05:00+01:00")
+        backup_mock.assert_called_once_with("A", True)
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", side_effect=subprocess.CalledProcessError(1, ["fake"]))
+    def test_failure_does_not_advance_state(self, backup_mock, storage_mock, now_mock):
+        with self.assertRaises(subprocess.CalledProcessError):
+            app.main([])
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "B")
+        self.assertIsNone(state["last_full_A"])
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-14T21:20:00+01:00"))
+    @patch.object(app, "check_storage")
+    def test_not_due_does_not_check_disk_or_run_backup(self, storage_mock, now_mock):
+        self.assertEqual(app.main([]), 0)
+        storage_mock.assert_not_called()
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", side_effect=RuntimeError("below 50 GiB"))
+    @patch.object(app, "run_backup")
+    def test_low_disk_postpones_without_state_change(self, backup_mock, storage_mock, now_mock):
+        with self.assertRaises(RuntimeError):
+            app.main([])
+        state = json.loads(app.STATE_FILE.read_text())
+        self.assertEqual(state["last_slot"], "B")
+        backup_mock.assert_not_called()
+
+
+    @patch.object(app, "now_local")
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup", side_effect=[subprocess.CalledProcessError(1, ["fake"]), 20])
+    def test_retry_after_failure_retries_same_slot(self, backup_mock, storage_mock, now_mock):
+        now_mock.side_effect = [
+            dt("2026-12-15T22:00:00+01:00"),
+            dt("2026-12-15T22:10:00+01:00"),
+            dt("2026-12-15T22:11:00+01:00"),
+        ]
+        with self.assertRaises(subprocess.CalledProcessError):
+            app.main([])
+        self.assertEqual(app.main([]), 0)
+        self.assertEqual(backup_mock.call_args_list[0].args, ("A", True))
+        self.assertEqual(backup_mock.call_args_list[1].args, ("A", True))
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", return_value=80 * 1024**3)
+    @patch.object(app, "run_backup", return_value=100)
+    def test_warning_band_still_allows_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main(["--dry-run"]), 0)
+        backup_mock.assert_not_called()
+
+    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "check_storage", return_value=200 * 1024**3)
+    @patch.object(app, "run_backup")
+    def test_dry_run_never_starts_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main(["--dry-run"]), 0)
+        backup_mock.assert_not_called()
+
+
+class FullRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        app.BACKUP_ROOT = Path(self.temp.name)
+        self.target, self.staging, self.previous = app.full_transaction_paths("A")
+
+    def test_interrupted_before_stage_install_restores_old_generation(self):
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        self.staging.mkdir()
+        (self.staging / "partial").write_text("partial")
+        result = app.recover_full_transaction("A")
+        self.assertIsNone(result)
+        self.assertTrue((self.target / "old").exists())
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.previous.exists())
+
+    @patch.object(app, "verify_backup", return_value=17)
+    def test_interrupted_after_stage_install_finishes_commit(self, verify_mock):
+        self.target.mkdir()
+        (self.target / app.UDID).mkdir()
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        result = app.recover_full_transaction("A")
+        self.assertEqual(result, 17)
+        self.assertFalse(self.previous.exists())
+        verify_mock.assert_called_once()
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("bad manifest"))
+    def test_unverified_new_generation_rolls_back(self, verify_mock):
+        self.target.mkdir()
+        (self.target / "partial-new").write_text("new")
+        self.previous.mkdir()
+        (self.previous / "old").write_text("old")
+        result = app.recover_full_transaction("A")
+        self.assertIsNone(result)
+        self.assertTrue((self.target / "old").exists())
+        self.assertFalse((self.target / "partial-new").exists())
+
+
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("bad staged manifest"))
+    @patch.object(app, "run_command_with_monitoring")
+    def test_failed_staged_full_preserves_old_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            marker = target / "old-usb-generation"
+            marker.write_text("old remains safe")
+
+            def create_incomplete_stage(command):
+                staged = Path(command[-1]) / app.UDID
+                staged.mkdir(parents=True)
+                (staged / "partial").write_text("partial")
+
+            run_mock.side_effect = create_incomplete_stage
+            with self.assertRaisesRegex(RuntimeError, "bad staged manifest"):
+                app.run_backup("A", True)
+            self.assertTrue(marker.exists())
+            self.assertTrue((Path(td) / ".Backup-A.full-staging").exists())
+            self.assertFalse((Path(td) / ".Backup-A.previous").exists())
+            # Next retry discards only the failed stage and keeps the old generation.
+            self.assertIsNone(app.recover_full_transaction("A"))
+            self.assertTrue(marker.exists())
+            self.assertFalse((Path(td) / ".Backup-A.full-staging").exists())
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        app.SSD_MOUNT = Path(self.temp.name)
+        app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+        app.BACKUP_ROOT.mkdir()
+        for slot in ("A", "B"):
+            (app.BACKUP_ROOT / f"Backup-{slot}").mkdir()
+        self.mount_patcher = patch.object(Path, "is_mount", return_value=True)
+        self.mount_patcher.start()
+        self.addCleanup(self.mount_patcher.stop)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_below_50_gib_postpones(self, disk_mock):
+        disk_mock.return_value = type("Usage", (), {"free": 49 * 1024**3})()
+        with self.assertRaisesRegex(RuntimeError, "below 50 GiB"):
+            app.check_storage()
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_50_to_100_gib_is_warning_band_not_postponed(self, disk_mock):
+        disk_mock.return_value = type("Usage", (), {"free": 75 * 1024**3})()
+        self.assertEqual(app.check_storage(), 75 * 1024**3)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_full_backup_requires_existing_generation_size_plus_reserve(self, disk_mock):
+        target = app.BACKUP_ROOT / "Backup-A"
+        (target / "old.data").write_bytes(b"x" * (2 * 1024**2))
+        disk_mock.return_value = type("Usage", (), {"free": 50 * 1024**3 + 1024})()
+        with self.assertRaisesRegex(RuntimeError, "staging space"):
+            app.check_storage(slot="A", full=True)
+
+    @patch.object(app.shutil, "disk_usage")
+    def test_full_backup_passes_when_staging_reserve_is_available(self, disk_mock):
+        target = app.BACKUP_ROOT / "Backup-A"
+        (target / "old.data").write_bytes(b"x" * (2 * 1024**2))
+        disk_mock.return_value = type("Usage", (), {"free": 60 * 1024**3})()
+        self.assertEqual(app.check_storage(slot="A", full=True), 60 * 1024**3)
+
+
+class ProcessSimulationTests(unittest.TestCase):
+    def _executable(self, directory, body):
+        path = Path(directory) / "fake-device-command"
+        path.write_text("#!/usr/bin/python3 -S\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def test_device_unavailable_or_transfer_interrupted_returns_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import sys; sys.exit(7)\n")
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                app.run_command_with_monitoring([str(fake)])
+            self.assertEqual(caught.exception.returncode, 7)
+
+    def test_backup_timeout_terminates_process(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(5)\n")
+            old_timeout = app.BACKUP_TIMEOUT_SECONDS
+            app.BACKUP_TIMEOUT_SECONDS = 0.05
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                app.BACKUP_TIMEOUT_SECONDS = old_timeout
+
+    def test_full_staging_stops_if_free_space_falls_below_50_gib(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(2)\n")
+            old_mount = app.SSD_MOUNT
+            old_poll = app.PROCESS_POLL_SECONDS
+            app.SSD_MOUNT = Path(td)
+            app.PROCESS_POLL_SECONDS = 0.01
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 49 * 1024**3})()
+            )
+            mount_patcher.start()
+            usage_patcher.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "stopped below"):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                usage_patcher.stop()
+                mount_patcher.stop()
+                app.SSD_MOUNT = old_mount
+                app.PROCESS_POLL_SECONDS = old_poll
+
+    def test_incremental_process_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import sys; sys.exit(3)\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                app.run_command_with_monitoring([str(fake)])
+
+    def test_incremental_backup_also_stops_below_50_gib(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = self._executable(td, "import time; time.sleep(2)\n")
+            old_mount = app.SSD_MOUNT
+            old_poll = app.PROCESS_POLL_SECONDS
+            app.SSD_MOUNT = Path(td)
+            app.PROCESS_POLL_SECONDS = 0.01
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 49 * 1024**3})()
+            )
+            mount_patcher.start()
+            usage_patcher.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "stopped below"):
+                    app.run_command_with_monitoring([str(fake)])
+            finally:
+                usage_patcher.stop()
+                mount_patcher.stop()
+                app.SSD_MOUNT = old_mount
+                app.PROCESS_POLL_SECONDS = old_poll
+
+
+class LockTests(unittest.TestCase):
+    def test_second_invocation_skips_when_lock_is_held(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as td:
+            app.STATE_DIR = Path(td)
+            app.STATE_FILE = Path(td) / "state.json"
+            app.LOCK_FILE = Path(td) / "backup.lock"
+            app.configure_logging = lambda: None
+            app.save_state(app.initial_state())
+            with app.LOCK_FILE.open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(app.main([]), 0)
+
+class EndToEndSimulationTests(unittest.TestCase):
+    def test_three_run_ab_cycle_with_fake_device_cli(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app.STATE_DIR = base / "state"
+            app.STATE_FILE = app.STATE_DIR / "state.json"
+            app.LOG_FILE = app.STATE_DIR / "backup.log"
+            app.LOCK_FILE = app.STATE_DIR / "backup.lock"
+            app.SSD_MOUNT = base / "ssd"
+            app.SSD_MOUNT.mkdir()
+            app.BACKUP_ROOT = app.SSD_MOUNT / "iPhone-Backups"
+            app.BACKUP_ROOT.mkdir()
+            a = app.BACKUP_ROOT / "Backup-A"
+            b = app.BACKUP_ROOT / "Backup-B"
+            a.mkdir()
+            b.mkdir()
+            (a / "old-usb-generation").write_text("old A")
+            (b / "existing-b-generation").write_text("old B")
+            app.configure_logging = lambda: None
+
+            call_log = base / "fake-device-calls.jsonl"
+            fake_pmd = base / "pymobiledevice3"
+            fake_pmd.write_text(
+                "#!/usr/bin/python3 -S\n"
+                "import json, os, pathlib, plistlib, sys\n"
+                f"udid = {app.UDID!r}\n"
+                "args = sys.argv[1:]\n"
+                "destination = pathlib.Path(args[-1])\n"
+                "device = destination / udid\n"
+                "device.mkdir(parents=True, exist_ok=True)\n"
+                "for name, data in {\n"
+                " 'Status.plist': {'SnapshotState': 'finished'},\n"
+                " 'Info.plist': {'Device Name': 'SIMULATED iPhone'},\n"
+                " 'Manifest.plist': {'IsEncrypted': True},\n"
+                "}.items():\n"
+                " (device / name).write_bytes(plistlib.dumps(data))\n"
+                " (device / 'Manifest.db').write_bytes(b'simulated')\n"
+                " (device / 'fake-payload').write_text('simulated payload')\n"
+                "with open(os.environ['FAKE_CALL_LOG'], 'a') as f:\n"
+                " f.write(json.dumps(args) + '\\n')\n"
+            )
+            fake_pmd.chmod(0o755)
+            app.PMD = fake_pmd
+
+            mount_patcher = patch.object(Path, "is_mount", return_value=True)
+            usage_patcher = patch.object(
+                app.shutil, "disk_usage",
+                return_value=type("Usage", (), {"free": 500 * 1024**3})()
+            )
+            verify_patcher = patch.object(app, "verify_backup", return_value=123)
+            mount_patcher.start()
+            usage_patcher.start()
+            verify_patcher.start()
+            self.addCleanup(mount_patcher.stop)
+            self.addCleanup(usage_patcher.stop)
+            self.addCleanup(verify_patcher.stop)
+
+            with patch.dict(os.environ, {"FAKE_CALL_LOG": str(call_log)}):
+                # Dec 15: first Wi-Fi replacement of A must be full.
+                app.save_state(app.initial_state())
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-15T22:00:00+01:00"),
+                    dt("2026-12-15T22:04:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+                self.assertFalse((a / "old-usb-generation").exists())
+                self.assertTrue((b / "existing-b-generation").exists())
+
+                # Dec 20: B gets its staggered quarterly full refresh.
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-20T22:05:00+01:00"),
+                    dt("2026-12-20T22:09:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+                self.assertFalse((b / "existing-b-generation").exists())
+
+                # Dec 25: A is incremental; the full flag must be absent.
+                with patch.object(app, "now_local", side_effect=[
+                    dt("2026-12-25T22:10:00+01:00"),
+                    dt("2026-12-25T22:13:00+01:00"),
+                ]):
+                    self.assertEqual(app.main([]), 0)
+
+            calls = [json.loads(line) for line in call_log.read_text().splitlines()]
+            self.assertEqual(len(calls), 3)
+            self.assertIn("--full", calls[0])
+            self.assertIn("--full", calls[1])
+            self.assertNotIn("--full", calls[2])
+            self.assertIn(".Backup-A.full-staging", calls[0][-1])
+            self.assertIn(".Backup-B.full-staging", calls[1][-1])
+            self.assertTrue((a / app.UDID / "fake-payload").exists())
+            self.assertTrue((b / app.UDID / "fake-payload").exists())
+            state = json.loads(app.STATE_FILE.read_text())
+            self.assertEqual(state["last_slot"], "A")
+            self.assertEqual(state["last_full_A"], "2026-12-15T22:04:00+01:00")
+            self.assertEqual(state["last_full_B"], "2026-12-20T22:09:00+01:00")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
