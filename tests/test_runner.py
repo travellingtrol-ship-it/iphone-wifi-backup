@@ -941,3 +941,60 @@ def test_low_space_during_transfer_sends_throttled_storage_warning(
     assert runner.run_once(now) == "failed"
     assert alerts == [(free, now)]
     assert runner.retry_state.load().attempts == 0
+
+
+
+def test_deferred_storage_warning_is_not_dropped_when_writer_exit_is_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from iphone_backup.runner import BackupRunner
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    sent = []
+    runner = object.__new__(BackupRunner)
+    runner._pending_storage_warning = True
+    runner._pending_storage_free_bytes = 40 * 1024**3
+    runner.config = SimpleNamespace(storage_mountpoint=tmp_path)
+    runner.storage_guard = SimpleNamespace(validate=lambda: None)
+    runner.alerts = SimpleNamespace(
+        storage_alert=lambda free, at: sent.append(("storage", free, at)),
+        operational_alert=lambda message, at: sent.append(("operational", message, at)),
+    )
+    runner.logger = logging.getLogger("test-deferred-low-space-warning")
+
+    runner._flush_pending_storage_warning(now, writer_stopped=False)
+
+    assert sent[0] == ("storage", 40 * 1024**3, now)
+    assert sent[1][0] == "operational"
+    assert "exit could not be confirmed" in sent[1][1]
+
+
+def test_deferred_storage_warning_uses_last_reading_if_ssd_disappears(
+    tmp_path: Path,
+) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from iphone_backup.runner import BackupRunner
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    sent = []
+    def unavailable() -> None:
+        raise OSError("SSD disappeared")
+    runner = object.__new__(BackupRunner)
+    runner._pending_storage_warning = True
+    runner._pending_storage_free_bytes = 70 * 1024**3
+    runner.config = SimpleNamespace(storage_mountpoint=tmp_path)
+    runner.storage_guard = SimpleNamespace(validate=unavailable)
+    runner.alerts = SimpleNamespace(
+        storage_alert=lambda free, at: sent.append((free, at)),
+        operational_alert=lambda message, at: None,
+    )
+    runner.logger = logging.getLogger("test-deferred-low-space-ssd-gone")
+
+    runner._flush_pending_storage_warning(now, writer_stopped=True)
+
+    assert sent == [(70 * 1024**3, now)]
