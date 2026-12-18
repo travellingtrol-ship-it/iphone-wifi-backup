@@ -93,3 +93,39 @@ def test_in_progress_marker_rejects_symlink_on_removal(tmp_path: Path) -> None:
     (slot_root / IN_PROGRESS_MARKER_NAME).symlink_to(outside)
     with pytest.raises(InPlaceError, match="single-link regular file"):
         remove_in_progress_marker(slot_root)
+
+
+
+def test_full_preflight_counts_reclaimable_older_slot_space(tmp_path: Path) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from iphone_backup.inplace import InPlaceBackupUpdater
+
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    with (anchor / "anchor-payload").open("wb") as stream:
+        stream.truncate(1024**3)
+    target = tmp_path / "older-target"
+    target.mkdir()
+    with (target / "old-payload").open("wb") as stream:
+        stream.truncate(3 * 1024**3)
+
+    gib = 1024**3
+    config = SimpleNamespace(
+        state_directory=tmp_path / "state",
+        initial_full_backup_estimate_bytes=350 * gib,
+        min_free_bytes=1 * gib,
+        storage_mountpoint=tmp_path,
+    )
+    updater = InPlaceBackupUpdater(
+        config,
+        storage_guard=SimpleNamespace(),
+        state_store=SimpleNamespace(),
+        verifier=SimpleNamespace(),
+        free_space_probe=lambda path: 19 * gib,
+        logger=logging.getLogger("test-in-place-preflight"),
+    )
+
+    assert updater._full_preflight(anchor, target)
+    assert not updater._full_preflight(anchor, tmp_path / "missing-target")
