@@ -202,7 +202,13 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     real_path_open = Path.open
     real_builtin_open = builtins.open
     real_os_read = os.read
+    real_os_open = os.open
     real_os_pread = getattr(os, "pread", None)
+    real_os_pwrite = getattr(os, "pwrite", None)
+    real_os_writev = getattr(os, "writev", None)
+    real_os_pwritev = getattr(os, "pwritev", None)
+    real_os_ftruncate = os.ftruncate
+    real_os_truncate = os.truncate
 
     # Count bytes written by the writer and the runner, attributed to the
     # actual file descriptor target. Metadata/journal writes are measured too.
@@ -267,10 +273,39 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
             raise AssertionError("incremental path read the entire existing payload through os.read")
         return real_os_read(fd, size)
 
+    def descriptor_path(fd: int) -> str:
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return ""
+
+    def no_large_os_open(file, flags, *args, **kwargs):
+        try:
+            candidate = Path(file)
+        except TypeError:
+            candidate = None
+        if candidate is not None and candidate.name == "large-existing-payload.bin":
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_CREAT):
+                raise AssertionError("incremental path opened the existing payload for writing")
+        return real_os_open(file, flags, *args, **kwargs)
+
+    def no_large_ftruncate(fd: int, length: int):
+        if descriptor_path(fd).endswith("large-existing-payload.bin"):
+            raise AssertionError("incremental path truncated the existing payload")
+        return real_os_ftruncate(fd, length)
+
+    def no_large_truncate(path, length: int, *args, **kwargs):
+        if Path(path).name == "large-existing-payload.bin":
+            raise AssertionError("incremental path truncated the existing payload")
+        return real_os_truncate(path, length, *args, **kwargs)
+
     monkeypatch.setattr(Path, "read_bytes", no_large_payload_read)
     monkeypatch.setattr(Path, "open", no_large_payload_open)
     monkeypatch.setattr(builtins, "open", no_large_builtin_open)
     monkeypatch.setattr(os, "read", no_large_os_read)
+    monkeypatch.setattr(os, "open", no_large_os_open)
+    monkeypatch.setattr(os, "ftruncate", no_large_ftruncate)
+    monkeypatch.setattr(os, "truncate", no_large_truncate)
     if real_os_pread is not None:
         def no_large_os_pread(fd: int, size: int, offset: int):
             try:
@@ -281,6 +316,24 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
                 raise AssertionError("incremental path read the entire existing payload through os.pread")
             return real_os_pread(fd, size, offset)
         monkeypatch.setattr(os, "pread", no_large_os_pread)
+    if real_os_pwrite is not None:
+        def no_large_os_pwrite(fd: int, data, offset: int):
+            if descriptor_path(fd).endswith("large-existing-payload.bin"):
+                raise AssertionError("incremental path wrote into the existing payload through os.pwrite")
+            return real_os_pwrite(fd, data, offset)
+        monkeypatch.setattr(os, "pwrite", no_large_os_pwrite)
+    if real_os_writev is not None:
+        def no_large_os_writev(fd: int, buffers):
+            if descriptor_path(fd).endswith("large-existing-payload.bin"):
+                raise AssertionError("incremental path wrote into the existing payload through os.writev")
+            return real_os_writev(fd, buffers)
+        monkeypatch.setattr(os, "writev", no_large_os_writev)
+    if real_os_pwritev is not None:
+        def no_large_os_pwritev(fd: int, buffers, offset: int):
+            if descriptor_path(fd).endswith("large-existing-payload.bin"):
+                raise AssertionError("incremental path wrote into the existing payload through os.pwritev")
+            return real_os_pwritev(fd, buffers, offset)
+        monkeypatch.setattr(os, "pwritev", no_large_os_pwritev)
 
     result = updater.run(
         slot="A",
