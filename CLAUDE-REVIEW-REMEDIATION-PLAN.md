@@ -147,3 +147,39 @@ Qodo agreed that the A/B in-place direction removes the systematic whole-generat
 - The write-amplification test must instrument copy/clone calls, count bytes written, and prove the protected slot's inode/size/content inventory is unchanged. The guarantee is about removing the recurring whole-generation copy, not claiming zero full-backup writes.
 
 Qodo also noted that a CLI compatibility check should not accidentally execute a different global installation, that the pyiosbackup version should have one source of truth, and that the test extra must be confirmed. The compatibility test now introspects the command object imported from the installed pymobiledevice3 package (rather than a PATH-resolved executable), reads the pyiosbackup pin from pyproject.toml, and asserts that the CI test extra exists.
+
+
+
+## 11. Gemini independent review findings
+
+Gemini reviewed baseline commit `10c1bdd8e2741ab91edbf5b99809e886535b3336`. The following dispositions apply to the remediation branch, not retroactively to that older reviewed commit.
+
+### Alert state and ordering
+- Removed the obsolete `last_storage_alert_at` and `last_full_backup_alert_at` fields from `PersistentState`, all state reconstruction paths and their tests. Legacy JSON keys remain harmlessly ignored when reading older state.
+- `alert-delivery.json` is now the sole durable source for per-alert-class/per-channel delivery dates. Storage, any-backup-age, quarterly-full-refresh and operational notices have distinct throttles.
+- Normal SSD-available runs perform one combined maintenance assessment. If SSD identity validation fails, the runner can still issue the any-successful-backup age warning without trying to access SSD data.
+- The any-backup-age warning is based on `last_success_at`, so a successful incremental or full backup resets it. Quarterly full-refresh reminders have a separate 30-day cooldown and do not replace the ten-day warning.
+- Email and iPhone delivery are attempted independently. Missing one channel is reported, but does not stop encrypted backup scheduling. A failed channel does not consume that channel's daily delivery allowance.
+
+### Exception handling and process lifecycle
+- The copy-based `WorkingCopyBuilder` was removed from the current package when the in-place A/B design replaced full-generation copies. Its broad `BaseException` cleanup path is therefore no longer in the active implementation.
+- Replaced the `RotatingFileHandler` implementation that used a `/proc/self/fd/.../runner.log` pathname with a custom size-rotating handler. It holds a pinned state-directory descriptor and performs all opens, stats, unlinks and renames relative to that descriptor, rejecting symlinks and non-regular log entries.
+- The backup writer is started in its own session. The runner now pins the leader's process identity with a Linux pidfd before polling/reaping it, preventing the numeric PID/PGID from being reused while shutdown signals are sent. SIGINT, SIGTERM and SIGKILL escalation and all waits remain bounded. If safe identity pinning fails, the child is stopped before backup proceeds.
+- Diagnostic stdout/stderr is captured to bounded private logs; the reader continues draining the pipe if log writing fails, and notifications are deferred outside the 30-second storage probe.
+
+### Configuration and device identity
+- Removed the duplicate second absolute-path validation loop after canonicalization.
+- The discovered iPhone UDID is checked against the configured UDID case-insensitively. For the MobileBackup2 `--udid` argument, the existing target directory's spelling is deliberately preserved so an older lower/upper-case directory is reused rather than creating a duplicate directory. This is a storage-layout choice, not a second source of device identity; a regression test covers it.
+
+### Repository and packaging
+- The current remediation tree contains no root-level `iphone-backup.py`, `test_iphone_backup.py`, or duplicate root service/timer files. The supported package entry points and the `systemd/` unit pair are the active implementation.
+- Runtime dependencies are pinned and CI installs the pinned runtime dependency closure and test dependencies. The compatibility tests exercise the pinned upstream APIs.
+- The earlier external review bundle was incomplete: its consolidated source document ended part-way through `tests/test_alerts.py`. That bundle must be regenerated from the exact final remediation commit, with all source, tests, configuration and systemd documents included in the flat package, and its extracted file list and end-of-file integrity checked before it is sent for another review.
+
+### Simplification opportunities
+- The recurring full-generation copy-and-swap implementation has been removed from the incremental path. A normal incremental updates only the older slot; the latest verified slot is protected. The automated 300 GiB sparse-generation regression fixture rejects copy/clone operations, forbids reads of the existing large payload, checks the protected slot's inventory and identity, and measures the bounded test-writer delta.
+- The normal incremental path verifies the protected anchor once and the updated candidate once. The candidate's open decrypted manifest is reused for the supplemental settings inventory rather than decrypted again.
+- Shared low-level descriptor and mount-identity helpers remain a candidate refactor. Their call sites currently enforce different invariants (directory traversal, mount-boundary checks, file type/link-count checks and durable rename identity). They should only be consolidated where the preconditions and failure semantics are genuinely identical; a mechanical merge would weaken the fail-closed checks. This is recorded as a code-simplification review item, not silently treated as a correctness defect.
+
+### Remaining acceptance boundary
+Automated CI is necessary but does not prove SSD power-loss durability, real iPhone Wi-Fi unattended operation, physical SSD write-sector totals, or a successful restore. Those remain explicit physical acceptance gates after independent review and user approval. No merge, installation, service activation, real-device pairing, restore, or modification of the user's existing backups is authorized.
