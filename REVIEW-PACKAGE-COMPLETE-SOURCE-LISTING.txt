@@ -1145,3 +1145,2161 @@ class AlertService:
             storage_due=False,
             full_due=True,
         )
+
+========================================================================================
+FILE: src/iphone_backup/backup_tool.py
+BLOB SHA: 81aa7b219fea2120532c906a4c5d9c4b019037ee
+========================================================================================
+"""pymobiledevice3 adapter with bounded process-group shutdown and space monitoring."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import time
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .storage import available_bytes
+
+
+class BackupToolError(RuntimeError):
+    """The backup tool failed or could not be started."""
+
+
+class LowSpaceError(BackupToolError):
+    """The SSD crossed the non-negotiable 50 GiB reserve during transfer."""
+
+
+class BackupTimeoutError(BackupToolError):
+    """The backup exceeded its configured wall-clock timeout."""
+
+
+class ShutdownIncompleteError(BackupToolError):
+    """The backup process group could not be proven stopped and reaped."""
+
+
+class BackupInterruptedError(BackupToolError):
+    """The backup was interrupted by a controlled service or operator signal."""
+
+
+@dataclass(frozen=True)
+class BackupToolConfig:
+    executable: Path
+    device_udid: str
+    mobdev2_host: str | None = None
+    timeout_seconds: int = 8 * 60 * 60
+    poll_interval_seconds: float = 2.0
+    space_check_interval_seconds: float = 30.0
+    graceful_stop_seconds: float = 30.0
+    terminate_seconds: float = 10.0
+    kill_reap_seconds: float = 10.0
+    min_free_bytes: int = 50 * 1024**3
+
+    def __post_init__(self) -> None:
+        if not self.device_udid:
+            raise ValueError("device_udid is required")
+        if self.timeout_seconds <= 0 or self.poll_interval_seconds <= 0:
+            raise ValueError("backup timeout and polling interval must be positive")
+        if self.space_check_interval_seconds <= 0:
+            raise ValueError("space check interval must be positive")
+        if min(self.graceful_stop_seconds, self.terminate_seconds, self.kill_reap_seconds) <= 0:
+            raise ValueError("shutdown waits must be positive and bounded")
+        if self.min_free_bytes <= 0:
+            raise ValueError("minimum free-space reserve must be positive")
+
+
+def build_backup_command(config: BackupToolConfig, destination_parent: Path, *, full: bool) -> list[str]:
+    """Build argv without shell interpolation or credentials."""
+    command = [str(config.executable), "backup2", "backup"]
+    if config.mobdev2_host:
+        command.extend(["--mobdev2-host", config.mobdev2_host])
+    else:
+        command.append("--mobdev2")
+    command.extend(["--udid", config.device_udid])
+    if full:
+        command.append("--full")
+    command.append(str(destination_parent))
+    return command
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_for_exit(process: subprocess.Popen, pgid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        process.poll()
+        if process.returncode is not None and not _group_exists(pgid):
+            return True
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    process.poll()
+    return process.returncode is not None and not _group_exists(pgid)
+
+
+def stop_process_group(
+    process: subprocess.Popen,
+    *,
+    graceful_seconds: float,
+    terminate_seconds: float,
+    kill_reap_seconds: float,
+) -> int:
+    """Escalate SIGINT -> SIGTERM -> SIGKILL with a finite wait at every stage."""
+    pgid = process.pid
+    if process.poll() is not None and not _group_exists(pgid):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGINT)
+    if _wait_for_exit(process, pgid, graceful_seconds):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGTERM)
+    if _wait_for_exit(process, pgid, terminate_seconds):
+        return process.wait()
+
+    _signal_group(pgid, signal.SIGKILL)
+    try:
+        process.wait(timeout=kill_reap_seconds)
+    except subprocess.TimeoutExpired as exc:
+        raise ShutdownIncompleteError("backup process leader did not exit after SIGKILL") from exc
+    if _group_exists(pgid):
+        deadline = time.monotonic() + kill_reap_seconds
+        while time.monotonic() < deadline and _group_exists(pgid):
+            time.sleep(0.1)
+    if _group_exists(pgid):
+        raise ShutdownIncompleteError("backup process group still exists after SIGKILL")
+    return process.returncode
+
+
+class PymobiledeviceBackupTool:
+    def __init__(
+        self,
+        config: BackupToolConfig,
+        *,
+        free_space_probe: Callable[[Path], int] = available_bytes,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        on_started: Callable[[int], None] | None = None,
+        on_stopped: Callable[[], None] | None = None,
+    ):
+        self.config = config
+        self.free_space_probe = free_space_probe
+        self.monotonic = monotonic
+        self.sleeper = sleeper
+        self.on_started = on_started
+        self.on_stopped = on_stopped
+
+    def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
+        process = None
+        previous_handlers: dict[int, object] = {}
+        pending_signal: int | None = None
+        stopped_notified = False
+
+        def notify_stopped() -> None:
+            nonlocal stopped_notified
+            if stopped_notified:
+                return
+            if self.on_stopped is not None:
+                self.on_stopped()
+            stopped_notified = True
+
+        def stop_and_notify() -> None:
+            if process is not None and (process.poll() is None or _group_exists(process.pid)):
+                stop_process_group(
+                    process,
+                    graceful_seconds=self.config.graceful_stop_seconds,
+                    terminate_seconds=self.config.terminate_seconds,
+                    kill_reap_seconds=self.config.kill_reap_seconds,
+                )
+            notify_stopped()
+
+        try:
+            executable = self.config.executable
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                notify_stopped()
+                raise BackupToolError(f"pymobiledevice3 executable is unavailable: {executable}")
+            command = build_backup_command(self.config, destination_parent, full=full)
+
+            def handle_signal(signum, frame):
+                # Signal handlers must not re-enter journal callbacks: SIGTERM
+                # may interrupt on_started/on_stopped while either holds the
+                # state-file flock. Record intent only; the main control flow
+                # performs shutdown after the callback releases its lock.
+                nonlocal pending_signal
+                if pending_signal is None:
+                    pending_signal = signum
+
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGTERM, signal.SIGINT):
+                    previous_handlers[signum] = signal.getsignal(signum)
+                    signal.signal(signum, handle_signal)
+
+            try:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                notify_stopped()
+                raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
+
+            try:
+                if self.on_started is not None:
+                    self.on_started(process.pid)
+            except Exception as exc:
+                stop_and_notify()
+                raise BackupToolError("cannot persist backup writer process-group identity") from exc
+
+            if pending_signal is not None:
+                stop_and_notify()
+                raise BackupInterruptedError(
+                    f"backup interrupted by signal {pending_signal} during process startup"
+                )
+
+            started = self.monotonic()
+            next_space_check = started
+            while True:
+                if pending_signal is not None:
+                    stop_and_notify()
+                    raise BackupInterruptedError(
+                        f"backup interrupted by signal {pending_signal}"
+                    )
+                now = self.monotonic()
+                if now - started >= self.config.timeout_seconds:
+                    stop_and_notify()
+                    raise BackupTimeoutError(
+                        f"backup exceeded {self.config.timeout_seconds} seconds"
+                    )
+                return_code = process.poll()
+                if return_code is not None:
+                    if _group_exists(process.pid):
+                        stop_process_group(
+                            process,
+                            graceful_seconds=self.config.graceful_stop_seconds,
+                            terminate_seconds=self.config.terminate_seconds,
+                            kill_reap_seconds=self.config.kill_reap_seconds,
+                        )
+                    notify_stopped()
+                    if pending_signal is not None:
+                        raise BackupInterruptedError(
+                            f"backup interrupted by signal {pending_signal}"
+                        )
+                    if return_code != 0:
+                        raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
+                    return return_code
+
+                if now >= next_space_check:
+                    try:
+                        free = self.free_space_probe(storage_mount)
+                    except Exception as exc:
+                        stop_and_notify()
+                        raise BackupToolError(f"cannot monitor SSD identity/free space: {exc}") from exc
+                    if free < self.config.min_free_bytes:
+                        stop_and_notify()
+                        raise LowSpaceError(
+                            f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
+                        )
+                    next_space_check = now + self.config.space_check_interval_seconds
+                remaining = max(0.0, self.config.timeout_seconds - (now - started))
+                self.sleeper(min(self.config.poll_interval_seconds, remaining))
+        except BaseException:
+            # Even on exceptional paths, persist STOPPED only after the process
+            # leader is reaped and the complete session process group is gone.
+            stop_and_notify()
+            raise
+        finally:
+            for signum, previous_handler in previous_handlers.items():
+                signal.signal(signum, previous_handler)
+
+========================================================================================
+FILE: src/iphone_backup/cli.py
+BLOB SHA: 58af9d019153e2cb261fc569ef77c425b2dde3f5
+========================================================================================
+"""Command-line entry point for the clean iPhone backup runner."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from .config import BackupConfig, ConfigurationError
+from .durability import ensure_directory_path_nofollow
+from .generation import GenerationError, read_marker
+from .models import Slot
+from .runner import BackupRunner
+from .transaction import NeedsOperatorError, TransactionError
+from .restore import BackupRestorer, RestoreError
+from .state_store import StateStore
+from .storage import (
+    StorageIdentityError, StorageGuard, StorageOperationError, available_bytes,
+    resolve_device_backup_path,
+)
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="iphone-backup")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("~/.config/iphone-backup/config.toml").expanduser(),
+        help="TOML configuration file",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("run", help="run one scheduled backup/recovery cycle")
+    subparsers.add_parser("status", help="show scheduler and storage status")
+    verify = subparsers.add_parser("verify", help="verify the active encrypted backup")
+    verify.add_argument("--slot", choices=("A", "B"), required=True)
+    restore = subparsers.add_parser("restore", help="restore a verified backup to a paired iPhone")
+    restore.add_argument("--slot", choices=("A", "B"), required=True)
+    restore.add_argument("--target-udid", required=True, help="UDID of the destination iPhone")
+    restore.add_argument(
+        "--confirm-target-udid",
+        required=True,
+        help="repeat the exact destination UDID to authorize the destructive restore",
+    )
+    resolve = subparsers.add_parser(
+        "resolve", help="explicitly resolve a transaction requiring operator intervention"
+    )
+    resolve.add_argument("--transaction-id", required=True)
+    resolve.add_argument("--confirm-transaction-id", required=True)
+    resolve.add_argument("--action", choices=("resume", "rollback", "confirm-writer-stopped"), required=True)
+    initialize = subparsers.add_parser(
+        "initialize", help="verify existing A/B generations and create the first state journal"
+    )
+    initialize.add_argument("--confirm-device-udid", required=True)
+    initialize.add_argument("--confirm-backup-root", required=True)
+    initialize.add_argument(
+        "--confirm-writer-stopped",
+        action="store_true",
+        help="confirm that all legacy backup writers have stopped before cutover",
+    )
+    initialize.add_argument(
+        "--archive-legacy-state",
+        action="store_true",
+        help="archive and import the stopped legacy schema-1 scheduler journal",
+    )
+    return parser
+
+
+
+class PinnedRotatingFileHandler(RotatingFileHandler):
+    """Rotating log whose parent directory is held open without following symlinks."""
+
+    def __init__(self, state_directory: Path, **kwargs):
+        self._state_directory_fd = ensure_directory_path_nofollow(state_directory)
+        try:
+            super().__init__(
+                f"/proc/self/fd/{self._state_directory_fd}/runner.log",
+                **kwargs,
+            )
+        except BaseException:
+            os.close(self._state_directory_fd)
+            self._state_directory_fd = -1
+            raise
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            fd = getattr(self, "_state_directory_fd", -1)
+            if fd >= 0:
+                self._state_directory_fd = -1
+                os.close(fd)
+
+
+def _configure_logging(config: BackupConfig) -> logging.Logger:
+    logger = logging.getLogger("iphone_backup")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    file_handler = PinnedRotatingFileHandler(
+        config.state_directory,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(file_handler)
+    logger.addHandler(console)
+    return logger
+
+
+def _status(config: BackupConfig) -> int:
+    state = StateStore(config.state_directory / "state.json").load()
+    result = {
+        "revision": state.revision,
+        "last_success_at": state.scheduler.last_success_at.isoformat() if state.scheduler.last_success_at else None,
+        "last_full_a_at": state.scheduler.last_full_a_at.isoformat() if state.scheduler.last_full_a_at else None,
+        "last_full_b_at": state.scheduler.last_full_b_at.isoformat() if state.scheduler.last_full_b_at else None,
+        "last_slot": state.scheduler.last_slot.value,
+        "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
+        "transaction_phase": state.transaction.phase.value if state.transaction else None,
+        "recovery_note": state.transaction.recovery_note if state.transaction else None,
+        "transaction_id": state.transaction.transaction_id if state.transaction else None,
+        "operator_resume_phase": (
+            state.transaction.operator_resume_phase.value
+            if state.transaction and state.transaction.operator_resume_phase else None
+        ),
+        "storage_mounted": False,
+        "free_bytes": None,
+    }
+    try:
+        StorageGuard(config.storage_mountpoint, config.filesystem_uuid).validate()
+        free_bytes = available_bytes(config.storage_mountpoint)
+    except (StorageIdentityError, StorageOperationError, OSError):
+        result["storage_mounted"] = False
+        result["free_bytes"] = None
+    else:
+        result["storage_mounted"] = True
+        result["free_bytes"] = free_bytes
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _verify(config: BackupConfig, slot: Slot) -> int:
+    guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+    guard.validate()
+    guard.validate_path_on_mount(config.backup_root)
+    backup_path = resolve_device_backup_path(
+        config.backup_root,
+        config.backup_root / f"Backup-{slot.value}",
+        config.device_udid,
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid=config.device_udid,
+        keyring_service=config.keyring_service,
+        secret_tool=config.secret_tool,
+    ))
+    evidence = verifier.verify(backup_path, config.device_udid)
+    marker_data = None
+    try:
+        marker = read_marker(backup_path)
+        if marker.slot is not slot or marker.device_udid.casefold() != config.device_udid.casefold():
+            raise VerificationError("generation marker does not match the requested slot/device")
+        marker_data = {
+            "generation_uuid": marker.generation_uuid,
+            "durability_recorded": marker.durability is not None,
+            "full_backup": marker.full_backup,
+            "parent_uuid": marker.parent_uuid,
+        }
+    except GenerationError:
+        marker_data = {"legacy_marker": "missing_or_invalid"}
+    print(json.dumps({
+        "slot": slot.value,
+        "device_udid": config.device_udid,
+        "verification_level": evidence.level.value,
+        "manifest_ok": evidence.manifest_ok,
+        "file_count": evidence.file_count,
+        "verified_at": evidence.verified_at.isoformat() if evidence.verified_at else None,
+        "generation": marker_data,
+    }, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_exit_code(result: str) -> int:
+    """Map every runner outcome explicitly; unresolved states must fail the service."""
+    if result.startswith("needs-operator"):
+        return 2
+    if result in {
+        "idle",
+        "busy",
+        "not-due",
+        "device-unavailable",
+        "postponed-low-space",
+        "recovered:committed",
+        "recovered:rolled_back",
+    }:
+        return 0
+    if result.startswith("backup-complete:") and "settings-audit-pending" not in result:
+        return 0
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        config = BackupConfig.load(args.config)
+    except ConfigurationError as exc:
+        print(f"Configuration error: {exc}")
+        return 2
+
+    if args.command == "status":
+        return _status(config)
+    if args.command == "initialize":
+        try:
+            result = BackupRunner(config).initialize_state(
+                confirm_device_udid=args.confirm_device_udid,
+                confirm_backup_root=args.confirm_backup_root,
+                confirm_writer_stopped=args.confirm_writer_stopped,
+                archive_legacy_state=args.archive_legacy_state,
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Initialization failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Initialization failed: {type(exc).__name__}")
+            return 2
+        print(f"Initialization result: {result}")
+        return 0
+    if args.command == "resolve":
+        if args.transaction_id != args.confirm_transaction_id:
+            print("Transaction resolution refused: the confirmation ID does not match.")
+            return 2
+        try:
+            result = BackupRunner(config).resolve_transaction(
+                args.transaction_id, args.action
+            )
+        except (NeedsOperatorError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+            print(f"Transaction resolution failed: {exc}")
+            return 2
+        except Exception as exc:
+            print(f"Transaction resolution failed: {type(exc).__name__}")
+            return 2
+        print(f"Transaction resolution result: {result}")
+        return 0
+    if args.command == "verify":
+        try:
+            return _verify(config, Slot(args.slot))
+        except (StorageIdentityError, VerificationError) as exc:
+            print(f"Verification failed: {exc}")
+            return 1
+    if args.command == "restore":
+        verifier = EncryptedBackupVerifier(VerificationConfig(
+            device_udid=config.device_udid,
+            keyring_service=config.keyring_service,
+            secret_tool=config.secret_tool,
+        ))
+        restorer = BackupRestorer(config, verifier)
+        try:
+            print(
+                f"Restoring encrypted backup slot {args.slot} to {args.target_udid}. "
+                "The target iPhone's data will be replaced."
+            )
+            restorer.restore(
+                Slot(args.slot),
+                target_udid=args.target_udid,
+                confirmed_target_udid=args.confirm_target_udid,
+            )
+        except RestoreError as exc:
+            print(f"Restore failed: {exc}")
+            return 1
+        print("Restore command completed. Physical restore and post-restore validation remain untested.")
+        return 0
+
+    logger = _configure_logging(config)
+    result = BackupRunner(config, logger=logger).run_once()
+    logger.info("run result: %s", result)
+    return _run_exit_code(result)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+========================================================================================
+FILE: src/iphone_backup/config.py
+BLOB SHA: 89939c9912a0b741fe43ce4eb67353eceec6e3d0
+========================================================================================
+"""Strict TOML configuration for the clean iPhone backup runner."""
+from __future__ import annotations
+
+import math
+import re
+import tomllib
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+from urllib.parse import urlparse
+
+
+_UDID = re.compile(r"^[0-9A-Fa-f-]{16,64}$")
+
+
+class ConfigurationError(ValueError):
+    """Configuration is incomplete, inconsistent or unsafe."""
+
+
+@dataclass(frozen=True)
+class NotificationConfig:
+    sendmail: str | None = None
+    email_sender: str | None = None
+    email_recipient: str | None = None
+    ntfy_server: str | None = None
+    ntfy_topic: str | None = None
+    ntfy_token_service: str = "iphone-backup-notifications"
+    ntfy_token_key: str = "ntfy-token"
+
+
+@dataclass(frozen=True)
+class BackupConfig:
+    device_udid: str
+    filesystem_uuid: str
+    storage_mountpoint: Path
+    backup_root: Path
+    state_directory: Path
+    lock_path: Path
+    pymobiledevice3: Path
+    secret_tool: str
+    keyring_service: str
+    timezone_name: str
+    discovery_timeout_seconds: float
+    backup_timeout_seconds: int
+    space_check_interval_seconds: float
+    graceful_stop_seconds: float
+    terminate_seconds: float
+    kill_reap_seconds: float
+    min_free_bytes: int
+    alert_free_bytes: int
+    notifications: NotificationConfig
+
+    @classmethod
+    def load(cls, path: Path) -> "BackupConfig":
+        try:
+            with Path(path).open("rb") as stream:
+                raw = tomllib.load(stream)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigurationError(f"cannot read configuration file: {exc}") from exc
+
+        allowed_sections = {"device", "storage", "paths", "tools", "schedule", "notifications"}
+        if set(raw) - allowed_sections:
+            raise ConfigurationError(f"unknown configuration sections: {', '.join(sorted(set(raw) - allowed_sections))}")
+
+        def section(name: str, allowed: set[str]) -> dict[str, Any]:
+            value = raw.get(name, {})
+            if not isinstance(value, dict):
+                raise ConfigurationError(f"[{name}] must be a table")
+            extra = set(value) - allowed
+            if extra:
+                raise ConfigurationError(f"unknown [{name}] keys: {', '.join(sorted(extra))}")
+            return value
+
+        device = section("device", {"udid"})
+        storage = section("storage", {"filesystem_uuid", "mountpoint", "backup_root", "min_free_gib", "alert_free_gib"})
+        paths = section("paths", {"state_directory", "lock_path"})
+        tools = section("tools", {"pymobiledevice3", "secret_tool", "keyring_service"})
+        schedule = section("schedule", {
+            "timezone", "discovery_timeout_seconds", "backup_timeout_seconds",
+            "space_check_interval_seconds", "graceful_stop_seconds",
+            "terminate_seconds", "kill_reap_seconds",
+        })
+        notifications = section("notifications", {
+            "sendmail", "email_sender", "email_recipient", "ntfy_server",
+            "ntfy_topic", "ntfy_token_service", "ntfy_token_key",
+        })
+
+        def required(table: dict[str, Any], key: str, section_name: str) -> Any:
+            if key not in table or table[key] in (None, ""):
+                raise ConfigurationError(f"missing [{section_name}] {key}")
+            return table[key]
+
+        udid = str(required(device, "udid", "device")).upper()
+        fs_uuid = str(required(storage, "filesystem_uuid", "storage"))
+        if not _UDID.fullmatch(udid):
+            raise ConfigurationError("device UDID has an invalid format")
+        try:
+            fs_uuid = str(uuid.UUID(fs_uuid))
+        except ValueError as exc:
+            raise ConfigurationError("filesystem UUID has an invalid format") from exc
+
+        mountpoint = Path(str(required(storage, "mountpoint", "storage"))).expanduser()
+        backup_root = Path(str(required(storage, "backup_root", "storage"))).expanduser()
+        state_dir = Path(str(required(paths, "state_directory", "paths"))).expanduser()
+        lock_path = Path(str(required(paths, "lock_path", "paths"))).expanduser()
+        executable = Path(str(required(tools, "pymobiledevice3", "tools"))).expanduser()
+        secret_tool = str(tools.get("secret_tool", "/usr/bin/secret-tool"))
+        keyring_service = str(tools.get("keyring_service", "iphone-backup"))
+
+        for name, value in (
+            ("mountpoint", mountpoint),
+            ("backup_root", backup_root),
+            ("state_directory", state_dir),
+            ("lock_path", lock_path),
+            ("pymobiledevice3", executable),
+        ):
+            if not value.is_absolute():
+                raise ConfigurationError(f"{name} must be an absolute path")
+
+        try:
+            # Canonicalize existing symlink components before path containment checks.
+            # StateStore and the runner lock additionally reopen every component
+            # with O_NOFOLLOW so a later symlink swap cannot redirect state writes.
+            mountpoint = mountpoint.resolve(strict=False)
+            backup_root = backup_root.resolve(strict=False)
+            state_dir = state_dir.resolve(strict=False)
+            lock_path = lock_path.resolve(strict=False)
+        except OSError as exc:
+            raise ConfigurationError(f"cannot resolve configured paths safely: {exc}") from exc
+        if not Path(secret_tool).is_absolute():
+            raise ConfigurationError("tools.secret_tool must be an absolute path")
+        if not keyring_service.strip():
+            raise ConfigurationError("tools.keyring_service must be non-empty")
+
+        for name, value in (
+            ("mountpoint", mountpoint),
+            ("backup_root", backup_root),
+            ("state_directory", state_dir),
+            ("lock_path", lock_path),
+            ("pymobiledevice3", executable),
+        ):
+            if not value.is_absolute():
+                raise ConfigurationError(f"{name} must be an absolute path")
+
+        try:
+            backup_root.absolute().relative_to(mountpoint.absolute())
+        except ValueError as exc:
+            raise ConfigurationError("backup_root must be beneath storage.mountpoint") from exc
+        try:
+            state_dir.absolute().relative_to(mountpoint.absolute())
+        except ValueError:
+            pass
+        else:
+            raise ConfigurationError("state_directory must be on the internal disk, outside the external SSD")
+
+        try:
+            ZoneInfo(str(schedule.get("timezone", "Europe/Brussels")))
+        except Exception as exc:
+            raise ConfigurationError("schedule.timezone is not a valid IANA timezone") from exc
+        try:
+            lock_path.absolute().relative_to(state_dir.absolute())
+        except ValueError as exc:
+            raise ConfigurationError("lock_path must be inside state_directory") from exc
+        reserved_lock_paths = {
+            state_dir,
+            state_dir / "state.json",
+            state_dir / "state.json.lock",
+            state_dir / "runner.log",
+            state_dir / "settings-audit",
+        }
+        if lock_path.parent != state_dir or lock_path in reserved_lock_paths:
+            raise ConfigurationError(
+                "lock_path must be a dedicated file directly inside state_directory"
+            )
+
+        notification_config = NotificationConfig(**notifications)
+        for key in ("sendmail", "email_sender", "email_recipient", "ntfy_server", "ntfy_topic",
+                    "ntfy_token_service", "ntfy_token_key"):
+            value = getattr(notification_config, key)
+            if value is not None and not isinstance(value, str):
+                raise ConfigurationError(f"notifications.{key} must be text")
+        if notification_config.sendmail and not Path(notification_config.sendmail).is_absolute():
+            raise ConfigurationError("notifications.sendmail must be an absolute path")
+        if bool(notification_config.email_sender) != bool(notification_config.email_recipient):
+            raise ConfigurationError("email_sender and email_recipient must be configured together")
+        if notification_config.email_sender and not notification_config.sendmail:
+            raise ConfigurationError("sendmail is required when email delivery is configured")
+        if bool(notification_config.ntfy_server) != bool(notification_config.ntfy_topic):
+            raise ConfigurationError("ntfy_server and ntfy_topic must be configured together")
+        if notification_config.ntfy_server:
+            try:
+                parsed_ntfy = urlparse(notification_config.ntfy_server)
+                ntfy_hostname = parsed_ntfy.hostname
+                ntfy_port = parsed_ntfy.port
+            except ValueError as exc:
+                message = (
+                    "notifications.ntfy_server has an invalid port"
+                    if "Port out of range" in str(exc)
+                    else "notifications.ntfy_server is malformed"
+                )
+                raise ConfigurationError(message) from exc
+            if ntfy_port is not None and not 1 <= ntfy_port <= 65535:
+                raise ConfigurationError("notifications.ntfy_server has an invalid port")
+            if (parsed_ntfy.scheme != "https" or not parsed_ntfy.netloc or not ntfy_hostname
+                    or parsed_ntfy.username or parsed_ntfy.password
+                    or parsed_ntfy.path not in ("", "/") or parsed_ntfy.query or parsed_ntfy.fragment):
+                raise ConfigurationError("notifications.ntfy_server must be an HTTPS URL without embedded credentials")
+        if notification_config.ntfy_topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", notification_config.ntfy_topic):
+            raise ConfigurationError("notifications.ntfy_topic must be 1–64 letters, digits, underscores or hyphens")
+        if not notification_config.ntfy_token_service.strip() or not notification_config.ntfy_token_key.strip():
+            raise ConfigurationError("notification token service and key must be non-empty")
+        email_configured = bool(notification_config.email_sender and notification_config.email_recipient and notification_config.sendmail)
+        iphone_configured = bool(notification_config.ntfy_server and notification_config.ntfy_topic)
+        if email_configured != iphone_configured:
+            raise ConfigurationError("email and iPhone push channels must be configured together")
+
+        def positive_number(table: dict[str, Any], key: str, default: float) -> float:
+            try:
+                raw_value = table.get(key, default)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    raise ValueError("value must be numeric")
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ConfigurationError(f"{key} must be a valid number") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise ConfigurationError(f"{key} must be finite and positive")
+            return value
+
+        def positive_integer(table: dict[str, Any], key: str, default: int) -> int:
+            try:
+                raw_value = table.get(key, default)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+                    raise ValueError("value must be an integer")
+                value = raw_value
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ConfigurationError(f"{key} must be a valid integer") from exc
+            if value <= 0:
+                raise ConfigurationError(f"{key} must be positive")
+            return value
+
+        min_free = positive_integer(storage, "min_free_gib", 50) * 1024**3
+        alert_free = positive_integer(storage, "alert_free_gib", 100) * 1024**3
+        if min_free <= 0 or alert_free <= min_free:
+            raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
+
+        backup_timeout = positive_integer(schedule, "backup_timeout_seconds", 8 * 60 * 60)
+
+        return cls(
+            device_udid=udid,
+            filesystem_uuid=fs_uuid.lower(),
+            storage_mountpoint=mountpoint,
+            backup_root=backup_root,
+            state_directory=state_dir,
+            lock_path=lock_path,
+            pymobiledevice3=executable,
+            secret_tool=secret_tool,
+            keyring_service=keyring_service,
+            timezone_name=str(schedule.get("timezone", "Europe/Brussels")),
+            discovery_timeout_seconds=positive_number(schedule, "discovery_timeout_seconds", 8.0),
+            backup_timeout_seconds=backup_timeout,
+            space_check_interval_seconds=positive_number(schedule, "space_check_interval_seconds", 30.0),
+            graceful_stop_seconds=positive_number(schedule, "graceful_stop_seconds", 30.0),
+            terminate_seconds=positive_number(schedule, "terminate_seconds", 10.0),
+            kill_reap_seconds=positive_number(schedule, "kill_reap_seconds", 10.0),
+            min_free_bytes=min_free,
+            alert_free_bytes=alert_free,
+            notifications=notification_config,
+        )
+
+========================================================================================
+FILE: src/iphone_backup/device_discovery.py
+BLOB SHA: 5d5a62a868b84269823c077ae58c41ce6323fe53
+========================================================================================
+"""Paired-device Wi-Fi discovery using pymobiledevice3's Bonjour auth-tag flow."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+
+
+class DeviceDiscoveryError(RuntimeError):
+    """The paired iPhone could not be discovered safely."""
+
+
+@dataclass(frozen=True)
+class DiscoveredDevice:
+    udid: str
+    host: str
+    product_version: str
+
+
+class BonjourDeviceDiscovery:
+    def __init__(self, device_udid: str, *, timeout_seconds: float = 8.0):
+        if not device_udid:
+            raise ValueError("device_udid is required")
+        if timeout_seconds <= 0:
+            raise ValueError("discovery timeout must be positive")
+        self.device_udid = device_udid
+        self.timeout_seconds = timeout_seconds
+
+    async def _discover_async(self) -> DiscoveredDevice | None:
+        try:
+            from pymobiledevice3.lockdown import get_mobdev2_lockdowns
+        except ImportError as exc:
+            raise DeviceDiscoveryError("pymobiledevice3 Python API is unavailable") from exc
+
+        async def first_match() -> DiscoveredDevice | None:
+            iterator = get_mobdev2_lockdowns(only_paired=True, timeout=self.timeout_seconds)
+            try:
+                async for ip, lockdown in iterator:
+                    async with lockdown:
+                        actual_udid = lockdown.udid
+                        if actual_udid.casefold() != self.device_udid.casefold():
+                            continue
+                        return DiscoveredDevice(
+                            udid=actual_udid,
+                            host=ip,
+                            product_version=lockdown.product_version,
+                        )
+                return None
+            finally:
+                await iterator.aclose()
+
+        try:
+            return await asyncio.wait_for(first_match(), timeout=self.timeout_seconds)
+        except asyncio.TimeoutError:
+            return None
+        except Exception as exc:
+            raise DeviceDiscoveryError(f"Bonjour discovery failed ({type(exc).__name__})") from exc
+
+    def discover(self) -> DiscoveredDevice | None:
+        """Find only this host-paired UDID; never trust an unauthenticated Bonjour name."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(self._discover_async())
+        raise DeviceDiscoveryError("synchronous discovery cannot run inside an existing event loop")
+
+========================================================================================
+FILE: src/iphone_backup/durability.py
+BLOB SHA: a6d7c52551838c23b3564c4b3583eb4ddeec6461
+========================================================================================
+"""Linux filesystem durability primitives for the clean iPhone backup rebuild.
+
+These primitives deliberately fail closed. They do not by themselves implement
+the transaction protocol or prove SSD firmware/power-loss behaviour.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import stat
+import secrets
+from pathlib import Path
+from typing import Any
+
+
+class DurabilityError(RuntimeError):
+    """A required filesystem durability or inventory operation failed."""
+
+
+def mount_id_for_fd(fd: int) -> int:
+    """Read Linux's mount ID for an already-open descriptor (distinguishes bind mounts)."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="ascii") as stream:
+            for line in stream:
+                if line.startswith("mnt_id:"):
+                    return int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError) as exc:
+        raise DurabilityError(f"cannot identify mount for open descriptor: {exc}") from exc
+    raise DurabilityError("kernel did not expose a mount ID for an open descriptor")
+
+
+def preflight_tree_mounts(
+    root_fd: int,
+    expected_mount_id: int,
+    display_path: Path,
+    *,
+    skip_root_names: tuple[str, ...] = (),
+) -> None:
+    """Inspect an entire tree without mutation and reject mount crossings or unsafe entries."""
+    def walk(directory_fd: int, current_path: Path, *, is_root: bool) -> None:
+        with os.scandir(directory_fd) as iterator:
+            names = sorted(entry.name for entry in iterator)
+        for name in names:
+            if is_root and name in skip_root_names:
+                continue
+            child_path = current_path / name
+            try:
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    raise DurabilityError(f"symlink in protected tree: {child_path}")
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        opened = os.fstat(child_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise DurabilityError(f"directory changed during mount preflight: {child_path}")
+                        if mount_id_for_fd(child_fd) != expected_mount_id:
+                            raise DurabilityError(f"nested mount boundary in protected tree: {child_path}")
+                        walk(child_fd, child_path, is_root=False)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        raise DurabilityError(f"hard-linked file in protected tree: {child_path}")
+                    file_fd = os.open(
+                        name,
+                        getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        opened = os.fstat(file_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                            raise DurabilityError(f"file changed during mount preflight: {child_path}")
+                        if mount_id_for_fd(file_fd) != expected_mount_id:
+                            raise DurabilityError(f"nested mount boundary in protected tree: {child_path}")
+                    finally:
+                        os.close(file_fd)
+                else:
+                    raise DurabilityError(f"unsupported special file in protected tree: {child_path}")
+            except DurabilityError:
+                raise
+            except OSError as exc:
+                raise DurabilityError(f"cannot safely preflight {child_path}: {exc}") from exc
+
+    if mount_id_for_fd(root_fd) != expected_mount_id:
+        raise DurabilityError(f"protected tree root is on an unexpected mount: {display_path}")
+    walk(root_fd, display_path, is_root=True)
+
+
+def open_directory_nofollow(path: Path) -> int:
+    """Open an absolute directory path component-by-component without following symlinks."""
+    absolute = Path(os.path.abspath(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open("/", flags)
+    try:
+        for component in absolute.parts[1:]:
+            next_fd = os.open(component, flags, dir_fd=fd)
+            try:
+                # Repeat the parent barrier for existing components too: an earlier
+                # mkdir may have succeeded even if its fsync failed.
+                os.fsync(fd)
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(fd)
+            fd = next_fd
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise DurabilityError(f"state parent is not a real directory: {absolute}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def ensure_directory_path_nofollow(path: Path, *, mode: int = 0o700) -> int:
+    """Create/open every directory component relative to pinned descriptors."""
+    absolute = Path(os.path.abspath(path))
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open("/", flags)
+    try:
+        for component in absolute.parts[1:]:
+            created = False
+            try:
+                os.mkdir(component, mode=mode, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                pass
+            if created:
+                # Persist the new directory entry in its parent before descending.
+                os.fsync(fd)
+            next_fd = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise DurabilityError(f"state parent is not a real directory: {absolute}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def fsync_directory(path: Path) -> None:
+    """Flush directory entries through a pinned, no-follow directory descriptor."""
+    try:
+        fd = open_directory_nofollow(path)
+    except OSError as exc:
+        raise DurabilityError(f"cannot safely open directory for fsync: {path}: {exc}") from exc
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        raise DurabilityError(f"fsync directory failed: {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def atomic_write_json(path: Path, value: dict[str, Any], *, mode: int = 0o600) -> None:
+    """Atomically replace JSON using a pinned parent descriptor and durable fsyncs."""
+    path = Path(os.path.abspath(path))
+    parent = path.parent
+    payload = (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    parent_fd = ensure_directory_path_nofollow(parent)
+    temporary = f".{path.name}.{secrets.token_hex(12)}.tmp"
+    fd = -1
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(temporary, flags, mode, dir_fd=parent_fd)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb", closefd=True) as stream:
+            fd = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    finally:
+        os.close(parent_fd)
+
+
+def _lstat(path: Path) -> os.stat_result:
+    try:
+        return path.lstat()
+    except OSError as exc:
+        raise DurabilityError(f"cannot inspect candidate path {path}: {exc}") from exc
+
+
+def fsync_tree(root: Path) -> int:
+    """Inventory and fsync a tree through directory file descriptors.
+
+    Relative openat/stat operations prevent a path component from being swapped
+    for a symlink between inventory and file open. Only regular files and
+    directories are accepted; hardlinks and nested mount boundaries fail closed.
+    """
+    root = Path(root)
+    try:
+        root_before = root.lstat()
+        if not stat.S_ISDIR(root_before.st_mode):
+            raise DurabilityError(f"candidate root is not a real directory: {root}")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        root_fd = os.open(root, flags)
+    except DurabilityError:
+        raise
+    except OSError as exc:
+        raise DurabilityError(f"cannot open candidate root safely: {root}: {exc}") from exc
+
+    root_info = os.fstat(root_fd)
+    if (root_info.st_dev, root_info.st_ino) != (root_before.st_dev, root_before.st_ino):
+        os.close(root_fd)
+        raise DurabilityError("candidate root changed while opening")
+    root_dev = root_info.st_dev
+    try:
+        root_mount_id = mount_id_for_fd(root_fd)
+    except DurabilityError:
+        os.close(root_fd)
+        raise
+    file_count = 0
+
+    def walk(directory_fd: int, display_path: Path) -> None:
+        nonlocal file_count
+        with os.scandir(directory_fd) as iterator:
+            names = sorted(entry.name for entry in iterator)
+        for name in names:
+            child_path = display_path / name
+            try:
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                if info.st_dev != root_dev:
+                    raise DurabilityError(f"mount/device boundary inside candidate: {child_path}")
+                if stat.S_ISDIR(info.st_mode):
+                    child_fd = os.open(name, flags, dir_fd=directory_fd)
+                    try:
+                        opened = os.fstat(child_fd)
+                        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISDIR(opened.st_mode):
+                            raise DurabilityError(f"candidate directory changed during inventory: {child_path}")
+                        if mount_id_for_fd(child_fd) != root_mount_id:
+                            raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
+                        walk(child_fd, child_path)
+                        os.fsync(child_fd)
+                    finally:
+                        os.close(child_fd)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        raise DurabilityError(f"hard-linked file in candidate: {child_path}")
+                    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+                    try:
+                        opened = os.fstat(file_fd)
+                        if (
+                            not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                            or opened.st_nlink != 1
+                        ):
+                            raise DurabilityError(f"candidate file changed during inventory: {child_path}")
+                        if mount_id_for_fd(file_fd) != root_mount_id:
+                            raise DurabilityError(f"nested mount boundary inside candidate: {child_path}")
+                        os.fsync(file_fd)
+                    finally:
+                        os.close(file_fd)
+                    file_count += 1
+                else:
+                    raise DurabilityError(f"unsupported special file in candidate: {child_path}")
+            except DurabilityError:
+                raise
+            except OSError as exc:
+                raise DurabilityError(f"cannot safely inventory {child_path}: {exc}") from exc
+        os.fsync(directory_fd)
+
+    try:
+        walk(root_fd, root)
+    except OSError as exc:
+        raise DurabilityError(f"directory durability barrier failed for {root}: {exc}") from exc
+    finally:
+        os.close(root_fd)
+
+    final = _lstat(root)
+    if (final.st_dev, final.st_ino) != (root_info.st_dev, root_info.st_ino):
+        raise DurabilityError("candidate root identity changed during durability barrier")
+    return file_count
+
+
+def sync_filesystem_fd(fd: int, *, label: str = "candidate") -> None:
+    """Call Linux syncfs on an already-open, identity-pinned filesystem descriptor."""
+    if os.name != "posix":
+        raise DurabilityError("syncfs requires a supported POSIX/Linux platform")
+    libc = ctypes.CDLL(None, use_errno=True)
+    syncfs_fn = getattr(libc, "syncfs", None)
+    if syncfs_fn is None:
+        raise DurabilityError("libc does not expose syncfs; refusing durability claim")
+    syncfs_fn.argtypes = [ctypes.c_int]
+    syncfs_fn.restype = ctypes.c_int
+    if syncfs_fn(fd) != 0:
+        error = ctypes.get_errno()
+        raise DurabilityError(f"syncfs failed for {label}: {OSError(error, os.strerror(error))}")
+
+
+def sync_filesystem(path: Path) -> None:
+    """Call Linux syncfs for the filesystem containing *path*."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise DurabilityError(f"cannot safely open filesystem path {path}: {exc}") from exc
+    try:
+        sync_filesystem_fd(fd, label=str(path))
+    finally:
+        os.close(fd)
+
+
+def durable_candidate(root: Path, *, filesystem_type: str) -> dict[str, int | str]:
+    """Apply file/directory fsync followed by syncfs; return recorded evidence.
+    
+    filesystem_type must come from the validated mount identity, not caller guesswork.
+    """
+    root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        before = root.lstat()
+        root_fd = os.open(root, flags)
+    except OSError as exc:
+        raise DurabilityError(f"cannot pin candidate filesystem root: {root}: {exc}") from exc
+    try:
+        opened = os.fstat(root_fd)
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise DurabilityError("candidate root changed while pinning filesystem descriptor")
+        count = fsync_tree(root)
+        sync_filesystem_fd(root_fd, label=str(root))
+        final = _lstat(root)
+        if (final.st_dev, final.st_ino) != (opened.st_dev, opened.st_ino):
+            raise DurabilityError("candidate root identity changed during filesystem durability barrier")
+        return {
+            "method": "fsync-files-and-directories+syncfs",
+            "filesystem_type": filesystem_type,
+            "regular_files": count,
+            "completed_unix_ns": __import__("time").time_ns(),
+        }
+    finally:
+        os.close(root_fd)
+
+========================================================================================
+FILE: src/iphone_backup/generation.py
+BLOB SHA: ba111ad51aca4630c128ce6821b6a82c0dc7d1f9
+========================================================================================
+"""Generation identity markers stored inside candidate backup directories."""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import stat
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from .durability import DurabilityError
+from .models import DurabilityEvidence, Slot, VerificationEvidence
+
+
+MARKER_NAME = ".iphone-backup-generation.json"
+MARKER_SCHEMA_VERSION = 1
+MAX_MARKER_BYTES = 64 * 1024
+
+
+class GenerationError(RuntimeError):
+    """Generation identity is missing, malformed or does not match intent."""
+
+
+@dataclass(frozen=True)
+class GenerationMarker:
+    generation_uuid: str
+    transaction_id: str
+    slot: Slot
+    device_udid: str
+    backup_format: str
+    tool_version: str
+    created_at: datetime
+    full_backup: bool | None
+    parent_uuid: str | None
+    verification: VerificationEvidence
+    durability: DurabilityEvidence | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            UUID(self.generation_uuid)
+            UUID(self.transaction_id)
+            if self.parent_uuid is not None:
+                UUID(self.parent_uuid)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise GenerationError("generation and transaction identities must be UUIDs") from exc
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise GenerationError("device_udid is required")
+        if not isinstance(self.backup_format, str) or not self.backup_format.strip():
+            raise GenerationError("backup_format is required")
+        if not isinstance(self.tool_version, str) or not self.tool_version.strip():
+            raise GenerationError("tool_version is required")
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise GenerationError("created_at must be timezone-aware")
+        if self.full_backup is not None and not isinstance(self.full_backup, bool):
+            raise GenerationError("full_backup must be boolean or null")
+        if not isinstance(self.slot, Slot):
+            raise GenerationError("slot must be a Slot")
+        if not isinstance(self.verification, VerificationEvidence):
+            raise GenerationError("verification must be VerificationEvidence")
+        if self.durability is not None and not isinstance(self.durability, DurabilityEvidence):
+            raise GenerationError("durability must be DurabilityEvidence or null")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": MARKER_SCHEMA_VERSION,
+            "generation_uuid": str(UUID(self.generation_uuid)),
+            "transaction_id": str(UUID(self.transaction_id)),
+            "slot": self.slot.value,
+            "device_udid": self.device_udid,
+            "backup_format": self.backup_format,
+            "tool_version": self.tool_version,
+            "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
+            "full_backup": self.full_backup,
+            "parent_uuid": str(UUID(self.parent_uuid)) if self.parent_uuid else None,
+            "verification": self.verification.to_dict(),
+            "durability": self.durability.to_dict() if self.durability else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GenerationMarker":
+        allowed = {
+            "schema_version", "generation_uuid", "transaction_id", "slot", "device_udid",
+            "backup_format", "tool_version", "created_at", "full_backup", "parent_uuid",
+            "verification", "durability",
+        }
+        if not isinstance(data, dict) or set(data) - allowed:
+            raise GenerationError("generation marker has an invalid document shape")
+        if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != MARKER_SCHEMA_VERSION:
+            raise GenerationError("unsupported generation marker schema")
+        try:
+            created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+            if created.tzinfo is None or created.utcoffset() is None:
+                raise GenerationError("created_at must include a timezone")
+            verification_data = data["verification"]
+            if not isinstance(verification_data, dict):
+                raise GenerationError("verification must be an object")
+            return cls(
+                generation_uuid=data["generation_uuid"],
+                transaction_id=data["transaction_id"],
+                slot=Slot(data["slot"]),
+                device_udid=data["device_udid"],
+                backup_format=data["backup_format"],
+                tool_version=data["tool_version"],
+                created_at=created.astimezone(timezone.utc),
+                full_backup=data["full_backup"],
+                parent_uuid=data.get("parent_uuid"),
+                verification=VerificationEvidence.from_dict(verification_data),
+                durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
+            )
+        except GenerationError:
+            raise
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise GenerationError(f"invalid generation marker: {exc}") from exc
+
+
+def _rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
+    """Atomically publish a file without overwrite and without a crash-visible hardlink."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is None:
+        raise GenerationError("libc renameat2 is unavailable; refusing non-atomic marker publication")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        directory_fd,
+        os.fsencode(source),
+        directory_fd,
+        os.fsencode(destination),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def write_marker(root: Path, marker: GenerationMarker) -> Path:
+    """Create a marker through a pinned directory descriptor; never follow swapped paths."""
+    root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_info = root.lstat()
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise GenerationError("generation root must be a real directory")
+        root_fd = os.open(root, flags)
+    except GenerationError:
+        raise
+    except OSError as exc:
+        raise GenerationError(f"cannot safely open generation root: {exc}") from exc
+    temporary = f".{MARKER_NAME}.{uuid4().hex}.tmp"
+    try:
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root changed while opening")
+        try:
+            os.stat(MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise GenerationError("generation marker already exists")
+        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(payload) > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
+        file_fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=root_fd,
+        )
+        try:
+            with os.fdopen(file_fd, "wb", closefd=True) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _rename_noreplace(root_fd, temporary, MARKER_NAME)
+            os.fsync(root_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+        return root / MARKER_NAME
+    except GenerationError:
+        raise
+    except (OSError, DurabilityError) as exc:
+        raise GenerationError(f"cannot durably write generation marker: {exc}") from exc
+    finally:
+        os.close(root_fd)
+
+
+def read_marker(root: Path) -> GenerationMarker:
+    """Read the marker through a pinned generation directory descriptor."""
+    root = Path(root)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_info = root.lstat()
+        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+            raise GenerationError("generation root must be a real directory")
+        root_fd = os.open(root, flags)
+    except GenerationError:
+        raise
+    except OSError as exc:
+        raise GenerationError(f"cannot safely open generation root: {exc}") from exc
+    try:
+        opened_root = os.fstat(root_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root changed while opening")
+        marker_info = os.stat(MARKER_NAME, dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISREG(marker_info.st_mode) or marker_info.st_nlink != 1:
+            raise GenerationError("generation marker must be a single-link regular file")
+        if marker_info.st_size > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
+        marker_fd = os.open(
+            MARKER_NAME,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=root_fd,
+        )
+        with os.fdopen(marker_fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (marker_info.st_dev, marker_info.st_ino):
+                raise GenerationError("generation marker changed while opening")
+            raw = stream.read(MAX_MARKER_BYTES + 1)
+        if len(raw) > MAX_MARKER_BYTES:
+            raise GenerationError("generation marker exceeds maximum size")
+        marker = GenerationMarker.from_dict(json.loads(raw))
+        final_root = os.fstat(root_fd)
+        if (final_root.st_dev, final_root.st_ino) != (root_info.st_dev, root_info.st_ino):
+            raise GenerationError("generation root identity changed while reading marker")
+        return marker
+    except GenerationError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GenerationError(f"cannot read generation marker: {exc}") from exc
+    finally:
+        os.close(root_fd)
+
+
+def require_generation(
+    root: Path,
+    *,
+    generation_uuid: str,
+    transaction_id: str,
+    slot: Slot,
+) -> GenerationMarker:
+    marker = read_marker(root)
+    if marker.generation_uuid != str(UUID(generation_uuid)):
+        raise GenerationError("generation UUID does not match transaction intent")
+    if marker.transaction_id != str(UUID(transaction_id)):
+        raise GenerationError("generation transaction ID does not match transaction intent")
+    if marker.slot is not slot:
+        raise GenerationError("generation slot does not match transaction intent")
+    return marker
+
+def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_uuid: str,
+                  expected_transaction_id: str) -> None:
+    """Atomically update marker metadata through a pinned generation directory."""
+    path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        before = path.lstat()
+        if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
+            raise GenerationError("generation root must be a real directory")
+        root_fd = os.open(path, flags)
+    except GenerationError:
+        raise
+    except OSError as exc:
+        raise GenerationError(f"cannot safely open generation root: {exc}") from exc
+    temporary = f".{MARKER_NAME}.{uuid4().hex}.tmp"
+    try:
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise GenerationError("generation root changed while opening")
+        marker_fd = os.open(
+            MARKER_NAME,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=root_fd,
+        )
+        try:
+            info = os.fstat(marker_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_MARKER_BYTES:
+                raise GenerationError("generation marker must be a bounded single-link regular file")
+            with os.fdopen(marker_fd, "rb", closefd=False) as stream:
+                raw = stream.read(MAX_MARKER_BYTES + 1)
+            existing = GenerationMarker.from_dict(json.loads(raw))
+        finally:
+            os.close(marker_fd)
+        if (
+            existing.generation_uuid != expected_generation_uuid
+            or existing.transaction_id != expected_transaction_id
+            or marker.generation_uuid != existing.generation_uuid
+            or marker.transaction_id != existing.transaction_id
+        ):
+            raise GenerationError("generation identity changed before marker update")
+        payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+        temp_fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=root_fd,
+        )
+        try:
+            with os.fdopen(temp_fd, "wb", closefd=True) as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, MARKER_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            os.fsync(root_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+    except GenerationError:
+        raise
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise GenerationError(f"cannot safely update generation marker: {exc}") from exc
+    finally:
+        os.close(root_fd)
+
+========================================================================================
+FILE: src/iphone_backup/locking.py
+BLOB SHA: 2963a96b01b20bcb550b7c44511bee0d98e094dc
+========================================================================================
+"""Single exclusive process lock shared by backup, recovery and maintenance."""
+from __future__ import annotations
+
+import fcntl
+import os
+import stat
+from pathlib import Path
+
+from .durability import DurabilityError, ensure_directory_path_nofollow
+
+
+class LockError(RuntimeError):
+    """The runner lock could not be acquired or validated."""
+
+
+class LockBusyError(LockError):
+    """Another runner process currently owns the exclusive lock."""
+
+
+class ExclusiveRunLock:
+    """Non-blocking advisory lock; hold for the entire mutating operation."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        if self._fd is not None:
+            raise LockError("lock object is already acquired")
+        parent_fd = -1
+        fd = -1
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
+            fd = os.open(self.path.name, flags, 0o600, dir_fd=parent_fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise LockError("runner lock must be a single-link regular file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise LockBusyError("another backup operation holds the runner lock") from exc
+            # Detect unlink/recreate races during acquisition: the pathname must
+            # still identify the exact inode whose advisory lock we now hold.
+            named = os.stat(self.path.name, dir_fd=parent_fd, follow_symlinks=False)
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISREG(named.st_mode)
+                or named.st_nlink != 1
+                or (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise LockError("runner lock path changed while acquiring the lock")
+            self._fd = fd
+            fd = -1
+        except (OSError, DurabilityError) as exc:
+            raise LockError(f"cannot open runner lock safely: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> "ExclusiveRunLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.release()
+
+========================================================================================
+FILE: src/iphone_backup/models.py
+BLOB SHA: 351ce58acffb38d9d57165c7f06d242de312413e
+========================================================================================
+"""Typed, versioned domain records for the clean backup implementation.
+
+These models describe persisted state; they do not perform filesystem mutations.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+
+STATE_SCHEMA_VERSION = 1
+
+
+class ModelError(ValueError):
+    """Persisted or constructed domain data violates the schema."""
+
+
+class Slot(StrEnum):
+    A = "A"
+    B = "B"
+
+
+class VerificationLevel(StrEnum):
+    NONE = "none"
+    METADATA = "metadata"
+    ENCRYPTED_MANIFEST = "encrypted_manifest"
+    PAYLOAD_AUDIT = "payload_audit"
+    PHYSICAL_RESTORE = "physical_restore"
+
+
+class TransactionPhase(StrEnum):
+    PREPARING = "PREPARING"
+    CANDIDATE_READY = "CANDIDATE_READY"
+    SWAP_INTENT = "SWAP_INTENT"
+    OLD_PARKED = "OLD_PARKED"
+    NEW_INSTALLED = "NEW_INSTALLED"
+    INSTALLED_VERIFIED = "INSTALLED_VERIFIED"
+    COMMITTED = "COMMITTED"
+    RETIRE_INTENT = "RETIRE_INTENT"
+    RETIRING = "RETIRING"
+    DONE = "DONE"
+    ROLLBACK_INTENT = "ROLLBACK_INTENT"
+    CANDIDATE_REJECT_INTENT = "CANDIDATE_REJECT_INTENT"
+    CANDIDATE_REJECTED = "CANDIDATE_REJECTED"
+    PREVIOUS_RESTORE_INTENT = "PREVIOUS_RESTORE_INTENT"
+    PREVIOUS_RESTORED = "PREVIOUS_RESTORED"
+    ROLLED_BACK = "ROLLED_BACK"
+    NEEDS_OPERATOR = "NEEDS_OPERATOR"
+
+
+class WriterState(StrEnum):
+    NOT_STARTED = "NOT_STARTED"
+    STARTING = "STARTING"
+    RUNNING = "RUNNING"
+    STOPPED = "STOPPED"
+
+
+def _aware_datetime(value: Any, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ModelError(f"{field_name} must be an ISO-8601 string or null")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ModelError(f"{field_name} is not valid ISO-8601") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ModelError(f"{field_name} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _uuid(value: Any, field_name: str, *, optional: bool = False) -> str | None:
+    if value is None and optional:
+        return None
+    if not isinstance(value, str):
+        raise ModelError(f"{field_name} must be a UUID string")
+    try:
+        return str(UUID(value))
+    except (ValueError, AttributeError) as exc:
+        raise ModelError(f"{field_name} must be a valid UUID") from exc
+
+
+@dataclass(frozen=True)
+class VerificationEvidence:
+    level: VerificationLevel = VerificationLevel.NONE
+    verified_at: datetime | None = None
+    file_count: int | None = None
+    manifest_ok: bool = False
+    details: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.level, VerificationLevel):
+            raise ModelError("level must be a VerificationLevel")
+        if self.verified_at is not None and (
+            not isinstance(self.verified_at, datetime) or self.verified_at.tzinfo is None or self.verified_at.utcoffset() is None
+        ):
+            raise ModelError("verified_at must be timezone-aware")
+        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str):
+            raise ModelError("manifest_ok must be boolean and details must be text")
+        if self.file_count is not None and (
+            not isinstance(self.file_count, int) or isinstance(self.file_count, bool) or self.file_count < 0
+        ):
+            raise ModelError("file_count must be a non-negative integer")
+        if self.level is VerificationLevel.NONE and (self.manifest_ok or self.file_count is not None):
+            raise ModelError("NONE verification cannot contain successful verification evidence")
+        if self.manifest_ok and self.level not in (
+            VerificationLevel.ENCRYPTED_MANIFEST,
+            VerificationLevel.PAYLOAD_AUDIT,
+            VerificationLevel.PHYSICAL_RESTORE,
+        ):
+            raise ModelError("manifest_ok requires encrypted-manifest verification or stronger")
+        if self.manifest_ok and self.verified_at is None:
+            raise ModelError("successful verification requires a timestamp")
+        if self.level in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE) and not self.manifest_ok:
+            raise ModelError("higher verification levels require manifest verification")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level.value,
+            "verified_at": self.verified_at.astimezone(timezone.utc).isoformat() if self.verified_at else None,
+            "file_count": self.file_count,
+            "manifest_ok": self.manifest_ok,
+            "details": self.details,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "VerificationEvidence":
+        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details"}, "verification")
+        try:
+            level = VerificationLevel(data["level"])
+        except (KeyError, ValueError) as exc:
+            raise ModelError("invalid verification level") from exc
+        count = data.get("file_count")
+        if count is not None and (not isinstance(count, int) or isinstance(count, bool)):
+            raise ModelError("file_count must be an integer or null")
+        if not isinstance(data.get("manifest_ok", False), bool):
+            raise ModelError("manifest_ok must be boolean")
+        details = data.get("details", "")
+        if not isinstance(details, str):
+            raise ModelError("verification details must be text")
+        return cls(level, _aware_datetime(data.get("verified_at"), "verified_at"),
+                   count, data.get("manifest_ok", False), details)
+
+
+
+@dataclass(frozen=True)
+class DurabilityEvidence:
+    method: str
+    filesystem_type: str
+    regular_files: int
+    completed_at: datetime
+
+    def __post_init__(self) -> None:
+        if not self.method or not self.filesystem_type:
+            raise ModelError("durability method and filesystem type are required")
+        if not isinstance(self.regular_files, int) or isinstance(self.regular_files, bool) or self.regular_files < 0:
+            raise ModelError("durability regular_files must be a non-negative integer")
+        if not isinstance(self.completed_at, datetime) or self.completed_at.tzinfo is None or self.completed_at.utcoffset() is None:
+            raise ModelError("durability completed_at must be timezone-aware")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "method": self.method,
+            "filesystem_type": self.filesystem_type,
+            "regular_files": self.regular_files,
+            "completed_at": self.completed_at.astimezone(timezone.utc).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "DurabilityEvidence":
+        _keys(data, {"method", "filesystem_type", "regular_files", "completed_at"}, "durability")
+        count = data.get("regular_files")
+        if not isinstance(count, int) or isinstance(count, bool):
+            raise ModelError("durability regular_files must be an integer")
+        method = data.get("method")
+        fs_type = data.get("filesystem_type")
+        if not isinstance(method, str) or not isinstance(fs_type, str):
+            raise ModelError("durability method and filesystem type must be text")
+        return cls(method, fs_type, count, _aware_datetime(data.get("completed_at"), "durability.completed_at"))
+
+
+@dataclass(frozen=True)
+class TransactionRecord:
+    transaction_id: str
+    slot: Slot
+    phase: TransactionPhase
+    candidate_path: str
+    active_path: str
+    rollback_path: str
+    rejected_path: str
+    quarantine_path: str
+    candidate_uuid: str
+    device_udid: str
+    full_backup: bool
+    previous_uuid: str | None = None
+    recovery_note: str | None = None
+    operator_resume_phase: TransactionPhase | None = None
+    writer_state: WriterState = WriterState.NOT_STARTED
+    writer_pgid: int | None = None
+    writer_boot_id: str | None = None
+    durability: DurabilityEvidence | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    verification: VerificationEvidence = field(default_factory=VerificationEvidence)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.slot, Slot) or not isinstance(self.phase, TransactionPhase):
+            raise ModelError("slot and phase must use their declared enums")
+        if not isinstance(self.verification, VerificationEvidence):
+            raise ModelError("verification must be VerificationEvidence")
+        if self.durability is not None and not isinstance(self.durability, DurabilityEvidence):
+            raise ModelError("durability must be DurabilityEvidence or null")
+        _uuid(self.transaction_id, "transaction_id")
+        _uuid(self.candidate_uuid, "candidate_uuid")
+        _uuid(self.previous_uuid, "previous_uuid", optional=True)
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise ModelError("device_udid is required")
+        if not isinstance(self.full_backup, bool):
+            raise ModelError("full_backup must be boolean")
+        if not self.full_backup and self.previous_uuid is None:
+            raise ModelError("incremental transactions require a previous generation UUID")
+        if self.recovery_note is not None and not isinstance(self.recovery_note, str):
+            raise ModelError("recovery_note must be text or null")
+        if self.operator_resume_phase is not None and not isinstance(self.operator_resume_phase, TransactionPhase):
+            raise ModelError("operator_resume_phase must be a TransactionPhase or null")
+        if self.operator_resume_phase is not None and self.phase is not TransactionPhase.NEEDS_OPERATOR:
+            raise ModelError("operator_resume_phase is valid only for NEEDS_OPERATOR transactions")
+        if not isinstance(self.writer_state, WriterState):
+            raise ModelError("writer_state must be a WriterState")
+        if self.writer_pgid is not None and (
+            isinstance(self.writer_pgid, bool) or not isinstance(self.writer_pgid, int) or self.writer_pgid <= 0
+        ):
+            raise ModelError("writer_pgid must be a positive integer or null")
+        if self.writer_state is WriterState.RUNNING and self.writer_pgid is None:
+            raise ModelError("a running writer must have a persisted process-group ID")
+        _uuid(self.writer_boot_id, "writer_boot_id", optional=True)
+        if self.writer_state in (WriterState.NOT_STARTED, WriterState.STARTING) and self.writer_pgid is not None:
+            raise ModelError("a writer process-group ID is valid only after process startup")
+        paths = (self.candidate_path, self.active_path, self.rollback_path,
+                 self.rejected_path, self.quarantine_path)
+        if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
+            raise ModelError("all transaction paths must be absolute paths")
+        if len(set(paths)) != len(paths):
+            raise ModelError("transaction paths must be distinct")
+        if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
+            raise ModelError("created_at must be a timezone-aware datetime")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transaction_id": str(UUID(self.transaction_id)),
+            "slot": self.slot.value,
+            "phase": self.phase.value,
+            "candidate_path": self.candidate_path,
+            "active_path": self.active_path,
+            "rollback_path": self.rollback_path,
+            "rejected_path": self.rejected_path,
+            "quarantine_path": self.quarantine_path,
+            "candidate_uuid": str(UUID(self.candidate_uuid)),
+            "device_udid": self.device_udid,
+            "full_backup": self.full_backup,
+            "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
+            "recovery_note": self.recovery_note,
+            "operator_resume_phase": self.operator_resume_phase.value if self.operator_resume_phase else None,
+            "writer_state": self.writer_state.value,
+            "writer_pgid": self.writer_pgid,
+            "writer_boot_id": self.writer_boot_id,
+            "durability": self.durability.to_dict() if self.durability else None,
+            "created_at": self.created_at.astimezone(timezone.utc).isoformat(),
+            "verification": self.verification.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TransactionRecord":
+        _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
+                     "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
+                     "device_udid", "full_backup", "previous_uuid", "recovery_note",
+                     "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
+                     "durability", "created_at", "verification"}, "transaction")
+        try:
+            return cls(
+                transaction_id=data["transaction_id"],
+                slot=Slot(data["slot"]),
+                phase=TransactionPhase(data["phase"]),
+                candidate_path=data["candidate_path"],
+                active_path=data["active_path"],
+                rollback_path=data["rollback_path"],
+                rejected_path=data["rejected_path"],
+                quarantine_path=data["quarantine_path"],
+                candidate_uuid=data["candidate_uuid"],
+                device_udid=data["device_udid"],
+                full_backup=data["full_backup"],
+                previous_uuid=data.get("previous_uuid"),
+                recovery_note=data.get("recovery_note"),
+                operator_resume_phase=(
+                    TransactionPhase(data["operator_resume_phase"])
+                    if data.get("operator_resume_phase") is not None else None
+                ),
+                writer_state=WriterState(data.get("writer_state", WriterState.NOT_STARTED.value)),
+                writer_pgid=data.get("writer_pgid"),
+                writer_boot_id=data.get("writer_boot_id"),
+                durability=DurabilityEvidence.from_dict(data["durability"]) if data.get("durability") is not None else None,
+                created_at=_aware_datetime(data["created_at"], "created_at"),  # type: ignore[arg-type]
+                verification=VerificationEvidence.from_dict(data.get("verification", {})),
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            if isinstance(exc, ModelError):
+                raise
+            raise ModelError(f"invalid transaction record: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class SchedulerState:
+    last_success_at: datetime | None = None
+    last_full_a_at: datetime | None = None
+    last_full_b_at: datetime | None = None
+    last_slot: Slot = Slot.B
+    pending_slot: Slot | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.last_slot, Slot):
+            raise ModelError("last_slot must be a Slot")
+        if self.pending_slot is not None and not isinstance(self.pending_slot, Slot):
+            raise ModelError("pending_slot must be a Slot or null")
+        for name in ("last_success_at", "last_full_a_at", "last_full_b_at"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+            ):
+                raise ModelError(f"{name} must be timezone-aware")
+        if self.last_success_at is not None:
+            for name in ("last_full_a_at", "last_full_b_at"):
+                value = getattr(self, name)
+                if value is not None and value > self.last_success_at:
+                    raise ModelError(f"{name} cannot be later than last_success_at")
+
+    def to_dict(self) -> dict[str, Any]:
+        def iso(value: datetime | None) -> str | None:
+            return value.astimezone(timezone.utc).isoformat() if value else None
+        return {
+            "last_success_at": iso(self.last_success_at),
+            "last_full_a_at": iso(self.last_full_a_at),
+            "last_full_b_at": iso(self.last_full_b_at),
+            "last_slot": self.last_slot.value,
+            "pending_slot": self.pending_slot.value if self.pending_slot else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot"}, "scheduler")
+        try:
+            last_slot = Slot(data.get("last_slot", "B"))
+            pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
+        except ValueError as exc:
+            raise ModelError("invalid scheduler slot") from exc
+        return cls(
+            _aware_datetime(data.get("last_success_at"), "last_success_at"),
+            _aware_datetime(data.get("last_full_a_at"), "last_full_a_at"),
+            _aware_datetime(data.get("last_full_b_at"), "last_full_b_at"),
+            last_slot,
+            pending,
+        )
+
+
+
+
+@dataclass(frozen=True)
+class PendingSettingsAudit:
+    generation_uuid: str
+    active_path: str
+    device_udid: str
+    captured_at: datetime
+
+    def __post_init__(self) -> None:
+        _uuid(self.generation_uuid, "pending_settings_audit.generation_uuid")
+        if not isinstance(self.active_path, str) or not self.active_path.startswith("/"):
+            raise ModelError("pending settings audit path must be absolute")
+        if not isinstance(self.device_udid, str) or not self.device_udid.strip():
+            raise ModelError("pending settings audit device_udid is required")
+        if not isinstance(self.captured_at, datetime) or self.captured_at.tzinfo is None or self.captured_at.utcoffset() is None:
+            raise ModelError("pending settings audit timestamp must be timezone-aware")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "generation_uuid": str(UUID(self.generation_uuid)),
+            "active_path": self.active_path,
+            "device_udid": self.device_udid,
+            "captured_at": self.captured_at.astimezone(timezone.utc).isoformat(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PendingSettingsAudit":
+        _keys(data, {"generation_uuid", "active_path", "device_udid", "captured_at"}, "pending_settings_audit")
+        return cls(
+            generation_uuid=data["generation_uuid"],
+            active_path=data["active_path"],
+            device_udid=data["device_udid"],
+            captured_at=_aware_datetime(data["captured_at"], "pending_settings_audit.captured_at"),
+        )
+
+@dataclass(frozen=True)
+class PersistentState:
+    revision: int = 0
+    scheduler: SchedulerState = field(default_factory=SchedulerState)
+    transaction: TransactionRecord | None = None
+    last_storage_alert_at: datetime | None = None
+    last_full_backup_alert_at: datetime | None = None
+    pending_settings_audit: PendingSettingsAudit | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scheduler, SchedulerState):
+            raise ModelError("scheduler must be SchedulerState")
+        if self.transaction is not None and not isinstance(self.transaction, TransactionRecord):
+            raise ModelError("transaction must be TransactionRecord or null")
+        if self.pending_settings_audit is not None and not isinstance(self.pending_settings_audit, PendingSettingsAudit):
+            raise ModelError("pending_settings_audit must be PendingSettingsAudit or null")
+        if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
+            raise ModelError("revision must be a non-negative integer")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "revision": self.revision,
+            "scheduler": self.scheduler.to_dict(),
+            "transaction": self.transaction.to_dict() if self.transaction else None,
+            "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
+            "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
+            "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
+        _keys(data, {"schema_version", "revision", "scheduler", "transaction",
+                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit"}, "state")
+        if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
+            raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
+        revision = data.get("revision")
+        if not isinstance(revision, int) or isinstance(revision, bool):
+            raise ModelError("revision must be an integer")
+        scheduler_data = data.get("scheduler", {})
+        if not isinstance(scheduler_data, dict):
+            raise ModelError("scheduler must be an object")
+        tx_data = data.get("transaction")
+        if tx_data is not None and not isinstance(tx_data, dict):
+            raise ModelError("transaction must be an object or null")
+        return cls(
+            revision=revision,
+            scheduler=SchedulerState.from_dict(scheduler_data),
+            transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
+            last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
+            last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
+            pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
+        )
+
+
+def _keys(data: dict[str, Any], allowed: set[str], label: str) -> None:
+    if not isinstance(data, dict):
+        raise ModelError(f"{label} must be an object")
+    extra = set(data) - allowed
+    if extra:
+        raise ModelError(f"unknown {label} fields: {', '.join(sorted(extra))}")
