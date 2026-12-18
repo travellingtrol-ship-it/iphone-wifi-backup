@@ -130,3 +130,50 @@ def test_full_preflight_counts_reclaimable_older_slot_space(tmp_path: Path) -> N
     now = datetime(2026, 12, 18, 8, 0, tzinfo=timezone.utc)
     assert updater._full_preflight(anchor, target, now)
     assert not updater._full_preflight(anchor, tmp_path / "missing-target", now)
+
+
+
+def test_target_marker_distinguishes_empty_rebuild_required_and_verified_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import iphone_backup.generation as generation
+    from iphone_backup.inplace import InPlaceBackupUpdater, TargetSlotDisposition
+    from iphone_backup.models import Slot, VerificationLevel
+
+    updater = object.__new__(InPlaceBackupUpdater)
+    updater.config = SimpleNamespace(device_udid="test-device")
+    checked = []
+    updater.storage_guard = SimpleNamespace(
+        validate_path_on_mount=lambda path: checked.append(Path(path))
+    )
+
+    empty = tmp_path / "empty-target"
+    empty.mkdir()
+    status = updater._read_target_marker(empty, "A")
+    assert status.disposition is TargetSlotDisposition.EMPTY
+    assert status.marker is None
+
+    target = tmp_path / "existing-target"
+    target.mkdir()
+    (target / "payload").write_bytes(b"old")
+    marker = SimpleNamespace(
+        slot=Slot.A,
+        device_udid="test-device",
+        durability=None,
+        verification=SimpleNamespace(level=VerificationLevel.ENCRYPTED_MANIFEST),
+    )
+    monkeypatch.setattr(generation, "read_marker", lambda path: marker)
+
+    status = updater._read_target_marker(target, "A")
+    assert status.disposition is TargetSlotDisposition.REBUILD_REQUIRED
+    assert status.marker is marker
+    assert "lacks payload-audit" in status.reason
+
+    marker.durability = object()
+    marker.verification = SimpleNamespace(level=VerificationLevel.PAYLOAD_AUDIT)
+    status = updater._read_target_marker(target, "A")
+    assert status.disposition is TargetSlotDisposition.VERIFIED
+    assert status.marker is marker
+    assert checked == [target]
