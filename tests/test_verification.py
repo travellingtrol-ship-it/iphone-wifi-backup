@@ -2,6 +2,7 @@ import plistlib
 import sqlite3
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,14 @@ from iphone_backup.verification import (
 
 def make_backup(path: Path, *, encrypted: bool = True) -> Path:
     path.mkdir()
-    (path / "Status.plist").write_bytes(plistlib.dumps({"State": "Complete"}))
+    (path / "Status.plist").write_bytes(plistlib.dumps({
+        "SnapshotState": "finished",
+        "Date": datetime.now(timezone.utc),
+        "Version": "3.2",
+        "BackupState": "new",
+        "IsFullBackup": False,
+        "UUID": "device-1",
+    }))
     (path / "Info.plist").write_bytes(plistlib.dumps({
         "Unique Identifier": "device-1",
         "Target Identifier": "device-1",
@@ -28,6 +36,11 @@ def make_backup(path: Path, *, encrypted: bool = True) -> Path:
     connection.execute("CREATE TABLE Files (fileID TEXT)")
     (path / "Manifest.db").write_bytes(connection.serialize())
     connection.close()
+    for index in range(1, 4):
+        file_id = f"{index:040x}"
+        payload = path / file_id[:2] / file_id
+        payload.parent.mkdir(exist_ok=True)
+        payload.write_bytes(b"\\x00" * 16)
     return path
 
 
@@ -72,6 +85,13 @@ def install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3)
         def from_path(cls, path, manifest, keybag):
             raise AssertionError("modern test backup should use SQLite")
 
+    class FakeEntry:
+        def __init__(self, index):
+            self.file_id = f"{index:040x}"
+            self.hash_path = Path(self.file_id[:2]) / self.file_id
+            self.size = 0
+            self.encryption_key = b"encrypted-file-key"
+
     class FakeBackup:
         def __init__(self, path, manifest_db, manifest, status, info, keybag):
             self.path = path
@@ -79,7 +99,7 @@ def install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3)
             self.target_identifier = info["Target Identifier"]
 
         def iter_files(self):
-            return iter([object() for _ in range(file_count)])
+            return iter([FakeEntry(index) for index in range(1, file_count + 1)])
 
     backup_module.Backup = FakeBackup
     keybag_module.Keybag = FakeKeybag
@@ -131,10 +151,10 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
     ))
 
     evidence = verifier.verify(backup_path)
-    assert evidence.level is VerificationLevel.ENCRYPTED_MANIFEST
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
     assert evidence.manifest_ok is True
     assert evidence.file_count == 3
-    assert "payload contents not fully audited" in evidence.details
+    assert "every manifest-listed regular payload exists" in evidence.details
     assert len(connections) == 1
     with pytest.raises(sqlite3.ProgrammingError):
         connections[0].execute("SELECT 1")
@@ -249,3 +269,48 @@ def test_manifest_sqlite_temp_store_is_memory_only() -> None:
         assert connection.execute("PRAGMA temp_store").fetchone()[0] == 2
     finally:
         connection.close()
+
+
+
+def test_verifier_rejects_unfinished_status_plist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    status = plistlib.loads((backup_path / "Status.plist").read_bytes())
+    status["SnapshotState"] = "inProgress"
+    (backup_path / "Status.plist").write_bytes(plistlib.dumps(status))
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("unfinished status must fail before keyring lookup"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="finished backup snapshot"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_missing_manifest_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    install_pyiosbackup(monkeypatch)
+    (backup_path / "01" / f"{1:040x}").unlink()
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+    with pytest.raises(VerificationError, match="payload file is missing"):
+        verifier.verify(backup_path)
+
+
+def test_verifier_rejects_manifest_payload_size_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = make_backup(tmp_path / "backup")
+    install_pyiosbackup(monkeypatch)
+    (backup_path / "01" / f"{1:040x}").write_bytes(b"too-small")
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(
+        device_udid="device-1", secret_tool="/usr/bin/secret-tool"
+    ))
+    with pytest.raises(VerificationError, match="payload size mismatch"):
+        verifier.verify(backup_path)
