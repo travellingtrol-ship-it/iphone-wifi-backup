@@ -22,7 +22,10 @@ jobs:
       - name: Check installed dependency consistency
         run: python -m pip check
       - name: Record resolved dependency versions for the lock file
-        run: python -m pip freeze
+        run: |
+          python -m pip freeze
+          python -m pip install pipdeptree==2.31.0
+          pipdeptree --packages pymobiledevice3,pyiosbackup,bpylist2,packaging,pytest --freeze
       - name: Compile clean rebuild package
         run: python -m compileall -q src tests
       - name: Check module and console entry points
