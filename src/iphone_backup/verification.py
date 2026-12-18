@@ -8,6 +8,7 @@ import stat
 import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -144,6 +145,7 @@ class EncryptedBackupVerifier:
         if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
             raise VerificationError("backup Info.plist does not identify the expected iPhone")
         status = self._load_plist(backup_directory / "Status.plist")
+        self._validate_status(status, expected_udid)
 
         password = self._password()
         manifest_db = None
@@ -204,23 +206,110 @@ class EncryptedBackupVerifier:
             if connection is not None:
                 connection.close()
 
-    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
-        """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""
+    @staticmethod
+    def _validate_status(status: dict, expected_udid: str) -> None:
+        """Validate the Apple backup completion record, not just its plist syntax."""
+        if not isinstance(status, dict):
+            raise VerificationError("Status.plist must contain a dictionary")
+        if status.get("SnapshotState") != "finished":
+            raise VerificationError("Status.plist does not report a finished backup snapshot")
+        if not isinstance(status.get("Date"), datetime):
+            raise VerificationError("Status.plist backup date is missing or malformed")
+        if not isinstance(status.get("Version"), str) or not status["Version"].strip():
+            raise VerificationError("Status.plist backup version is missing or malformed")
+        if not isinstance(status.get("BackupState"), str) or not status["BackupState"].strip():
+            raise VerificationError("Status.plist backup state is missing or malformed")
+        if not isinstance(status.get("IsFullBackup"), bool):
+            raise VerificationError("Status.plist IsFullBackup flag is missing or malformed")
+        status_udid = status.get("UUID")
+        if not isinstance(status_udid, str) or status_udid.casefold() != expected_udid.casefold():
+            raise VerificationError("Status.plist UUID does not identify the expected iPhone")
+
+    @staticmethod
+    def _payload_size(root_fd: int, relative_path: Path) -> int:
+        """Open a manifest payload through pinned, no-follow directory descriptors."""
+        parts = relative_path.parts
+        if (
+            relative_path.is_absolute()
+            or not parts
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            raise VerificationError("manifest payload path is unsafe")
+        current_fd = os.dup(root_fd)
         try:
-            with self.open_backup(backup_directory, device_udid) as backup:
-                file_count = sum(1 for _ in backup.iter_files())
+            for part in parts[:-1]:
+                try:
+                    next_fd = os.open(
+                        part,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=current_fd,
+                    )
+                except OSError as exc:
+                    raise VerificationError("manifest payload parent directory is missing or unsafe") from exc
+                os.close(current_fd)
+                current_fd = next_fd
+            try:
+                payload_fd = os.open(
+                    parts[-1],
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=current_fd,
+                )
+            except OSError as exc:
+                raise VerificationError("manifest-listed payload file is missing or unsafe") from exc
+            try:
+                info = os.fstat(payload_fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise VerificationError("manifest-listed payload is not a single-link regular file")
+                return info.st_size
+            finally:
+                os.close(payload_fd)
+        finally:
+            os.close(current_fd)
+
+    def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
+        """Decrypt the manifest, validate Status.plist, and audit every payload's path and size."""
+        root = Path(backup_directory)
+        root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            root_fd = os.open(root, root_flags)
+        except OSError as exc:
+            raise VerificationError(f"cannot safely open backup directory ({type(exc).__name__})") from exc
+        try:
+            with self.open_backup(root, device_udid) as backup:
+                file_count = 0
+                for entry in backup.iter_files():
+                    relative_path = Path(entry.hash_path)
+                    actual_size = self._payload_size(root_fd, relative_path)
+                    expected_plain_size = entry.size
+                    if not isinstance(expected_plain_size, int) or isinstance(expected_plain_size, bool) or expected_plain_size < 0:
+                        raise VerificationError("manifest payload size is malformed")
+                    # Encrypted payloads use AES-CBC with PKCS#7 padding. The
+                    # manifest records plaintext size; the on-disk object must
+                    # contain exactly the corresponding padded ciphertext.
+                    expected_disk_size = (
+                        (expected_plain_size // 16 + 1) * 16
+                        if getattr(entry, "encryption_key", b"")
+                        else expected_plain_size
+                    )
+                    if actual_size != expected_disk_size:
+                        raise VerificationError(
+                            f"manifest payload size mismatch for {relative_path}: "
+                            f"expected {expected_disk_size} bytes, found {actual_size}"
+                        )
+                    file_count += 1
         except VerificationError:
             raise
         except Exception as exc:
-            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
+            raise VerificationError(f"encrypted manifest or payload audit failed ({type(exc).__name__})") from exc
+        finally:
+            os.close(root_fd)
         if file_count <= 0:
             raise VerificationError("decrypted backup manifest contains no files")
 
-        from datetime import datetime, timezone
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
-            details="Encrypted Manifest.db decrypted and iterated; payload contents not fully audited.",
+            details="Encrypted Manifest.db decrypted; Status.plist completion fields validated; every manifest-listed regular payload exists with the expected encrypted size.",
         )
