@@ -968,6 +968,8 @@ def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
 def test_low_space_during_transfer_sends_throttled_storage_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from iphone_backup.backup_tool import LowSpaceError
+
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
@@ -977,5 +979,15 @@ def test_low_space_during_transfer_sends_throttled_storage_warning(
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: free)
     runner.alerts.storage_alert = lambda value, timestamp: alerts.append((value, timestamp))
 
-    assert runner._validated_free_space(config.storage_mountpoint, now) == free
+    def low_space_run(self, destination_parent, *, full, storage_mount):
+        if self.on_started:
+            self.on_started(987654)
+        self.free_space_probe(storage_mount)
+        if self.on_stopped:
+            self.on_stopped()
+        raise LowSpaceError("simulated low-space stop")
+
+    monkeypatch.setattr(FakeBackupTool, "run", low_space_run)
+    assert runner.run_once(now) == "failed"
     assert alerts == [(free, now)]
+    assert runner.retry_state.load().attempts == 0
