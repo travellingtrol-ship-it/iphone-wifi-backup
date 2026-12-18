@@ -1,0 +1,53 @@
+IPHONE WI-FI BACKUP — EXTERNAL CODE-REVIEW HANDOVER
+Source under review: PR #14 clean rebuild
+Exact implementation commit: 10c1bdd8e2741ab91edbf5b99809e886535b3336
+Repository: https://github.com/travellingtrol-ship-it/iphone-wifi-backup
+Implementation branch: implementation/clean-rebuild-v1
+
+PROJECT OBJECTIVE
+
+Build a reliable, unattended, encrypted local Wi-Fi backup system for an iPhone, storing backups on an external SSD connected to an Ubuntu ThinkPad. No iCloud.
+
+The system must:
+- Maintain two alternating backup generations, A and B.
+- Run an incremental backup every 5 days.
+- Perform staggered full refreshes every 3 months: Full A, then Full B five days later, then repeat the quarterly cycle.
+- Detect the iPhone when it becomes reachable over home Wi-Fi and retry pending work automatically.
+- Verify backup results and preserve the last known-good generation through interruptions, crashes, storage errors and recovery.
+- Provide email and iPhone alerts for low storage and overdue full backups.
+- Maintain dated backup records and a supplemental audit of identifiable iPhone settings changes.
+- Support encrypted restore to this or another compatible iPhone.
+- Never silently downgrade safety or verification guarantees.
+
+HARDWARE AND SOFTWARE CONTEXT
+- Lenovo ThinkPad X1 Extreme Gen 3.
+- Ubuntu 26.04.1 LTS.
+- External Samsung 970 EVO Plus SSD, 2 TB.
+- iPhone 17, iOS 27.2.1 (last observed).
+
+BACKUP POLICY AND STORAGE RULES
+
+Cadence:
+- Incremental backups every 5 days.
+- Full A and Full B staggered by five days, every 3 months.
+- If the phone is unavailable on the scheduled day, retain the pending backup and run at the next opportunity. The next 5-day interval starts only after a successful verified backup.
+- If storage becomes available after a low-space postponement, retry at the next opportunity rather than waiting another full 5-day interval.
+
+Storage thresholds on the external 2 TB SSD:
+- 100 GB or more free: no storage alert.
+- 50–100 GB free: backup proceeds; one shared email/iPhone alert per day maximum.
+- Below 50 GB free: postpone the next backup.
+- Monitor free space during a backup, not only before it. If free space crosses below 50 GB, request controlled shutdown and wait for the backup writer to exit before treating the candidate as incomplete.
+- Alert if more than 10 days have passed without a full and successful backup; one shared alert per day maximum.
+- The shared daily alert limit applies across email and iPhone alert types.
+
+REVIEW SCOPE
+
+The attached/referenced source package is the implementation to assess. The source code, tests, configuration examples, systemd units and supporting project documents are included. The consolidated source listing reproduces the code files line by line.
+
+IMPORTANT STATUS LIMITATIONS
+- The exact implementation commit is 10c1bdd8e2741ab91edbf5b99809e886535b3336.
+- The PR records 265 automated tests passing at that commit, but those tests use temporary directories and simulated devices/services.
+- They do not prove physical SSD power-loss behaviour, unattended iPhone Wi-Fi backup, or restore to a real iPhone.
+- Physical acceptance testing remains outstanding.
+- The code has not been approved for installation or deployment.
