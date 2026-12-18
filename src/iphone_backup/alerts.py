@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -239,6 +239,70 @@ class AlertService:
             return self._parse_timestamp(data["started_at"])
         except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
             raise RuntimeError("backup-age baseline is malformed") from exc
+
+    def _full_refresh_baselines(self, state, now: datetime) -> dict[str, datetime]:
+        """Persist the first-known age baseline for slots without a recorded full."""
+        path = self.state_store.path.with_name("full-refresh-baseline.json")
+        try:
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("full-refresh baseline directory cannot be opened safely") from exc
+        try:
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                baseline = state.scheduler.last_success_at
+                if baseline is None:
+                    baseline = self._backup_age_baseline(state, now) or now
+                slots: dict[str, datetime] = {}
+                if state.scheduler.last_full_a_at is None:
+                    slots["A"] = baseline
+                if state.scheduler.last_full_b_at is None:
+                    if state.scheduler.last_full_a_at is not None:
+                        slots["B"] = state.scheduler.last_full_a_at + timedelta(days=5)
+                    else:
+                        slots["B"] = baseline
+                if state.scheduler.last_full_b_at is not None and state.scheduler.last_full_a_at is None:
+                    slots["A"] = state.scheduler.last_full_b_at - timedelta(days=5)
+                payload = {
+                    "schema_version": 1,
+                    "slots": {
+                        slot: value.astimezone(self.timezone).isoformat()
+                        for slot, value in slots.items()
+                    },
+                }
+                atomic_write_json(path, payload, mode=0o600)
+                return slots
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+                raise RuntimeError("full-refresh baseline must be a bounded single-link regular file")
+            fd = os.open(
+                path.name,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent_fd,
+            )
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise RuntimeError("full-refresh baseline changed while opening")
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise RuntimeError("full-refresh baseline exceeds its size limit")
+        except RuntimeError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("full-refresh baseline cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict) or set(data) != {"schema_version", "slots"} or data["schema_version"] != 1:
+                raise RuntimeError("full-refresh baseline has an unsupported schema")
+            values = data["slots"]
+            if not isinstance(values, dict) or set(values) - {"A", "B"}:
+                raise RuntimeError("full-refresh baseline slot map is malformed")
+            return {slot: self._parse_timestamp(value) for slot, value in values.items()}
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise RuntimeError("full-refresh baseline is malformed") from exc
 
     def daily_alert(self, free_bytes: int, now: datetime):
         """Evaluate storage and backup-age conditions without sharing their throttle slots."""
