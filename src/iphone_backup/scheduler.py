@@ -113,14 +113,3 @@ def full_backup_overdue(
             return True
     return False
 
-
-def daily_alert_allowed(last_alert_at: datetime | None, now: datetime, timezone_name: str) -> bool:
-    """One alert per local calendar day, shared by all delivery channels."""
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("current time must be timezone-aware")
-    if last_alert_at is None:
-        return True
-    if last_alert_at.tzinfo is None or last_alert_at.utcoffset() is None:
-        raise ValueError("last alert timestamp must be timezone-aware")
-    zone = ZoneInfo(timezone_name)
-    return last_alert_at.astimezone(zone).date() != now.astimezone(zone).date()
