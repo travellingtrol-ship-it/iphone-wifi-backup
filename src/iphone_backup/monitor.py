@@ -66,18 +66,24 @@ def assess_backup_age(
     state: PersistentState,
     now: datetime,
     *,
+    baseline_at: datetime | None = None,
     alert_after: timedelta = timedelta(days=10),
 ) -> BackupAgeAssessment:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("current time must be timezone-aware")
-    last_success = state.scheduler.last_success_at
+    last_success = state.scheduler.last_success_at or baseline_at
     if last_success is None:
-        overdue = True
-        reason = "no successful backup has been recorded"
+        overdue = False
+        reason = "the ten-day backup-age baseline has not yet been initialized"
     else:
+        if last_success.tzinfo is None or last_success.utcoffset() is None:
+            raise ValueError("backup-age baseline must be timezone-aware")
         overdue = now.astimezone(timezone.utc) - last_success.astimezone(timezone.utc) > alert_after
         reason = (
             "more than ten days since the last successful backup"
-            if overdue else "last successful backup is within the ten-day limit"
+            if state.scheduler.last_success_at and overdue
+            else "no successful backup has been recorded for more than ten days"
+            if overdue
+            else "last successful backup or initial baseline is within the ten-day limit"
         )
     return BackupAgeAssessment(overdue=overdue, alert_due=overdue, reason=reason)
