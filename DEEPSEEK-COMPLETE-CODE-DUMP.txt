@@ -8419,3 +8419,1268 @@ class EndToEndSimulationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+================================================================================
+FILE: tests/test_adoption.py
+================================================================================
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from iphone_backup.adoption import AdoptionError, LegacyGenerationAdopter
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
+from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+
+
+class FakeGuard:
+    def validate(self):
+        return "ext4"
+
+
+def evidence(count=2):
+    return VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=datetime.now(timezone.utc),
+        file_count=count,
+        manifest_ok=True,
+    )
+
+
+def legacy_backup(root: Path) -> Path:
+    path = root / "Backup-A" / "device-1"
+    path.mkdir(parents=True)
+    (path / "Manifest.db").write_bytes(b"manifest")
+    (path / "payload").write_bytes(b"payload")
+    return path
+
+
+def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    verifier_calls = []
+
+    def verifier(directory, device_udid):
+        verifier_calls.append((directory, device_udid))
+        return evidence()
+
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier)
+    marker = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert marker.full_backup is None
+    assert marker.parent_uuid is None
+    assert marker.device_udid == "device-1"
+    assert marker.durability is not None
+    assert read_marker(path).generation_uuid == marker.generation_uuid
+    assert read_marker(path).durability == marker.durability
+    assert len(verifier_calls) == 2
+
+
+def test_adoption_refuses_unverified_legacy_backup(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    adopter = LegacyGenerationAdopter(
+        root,
+        FakeGuard(),
+        lambda directory, udid: VerificationEvidence(),
+    )
+    with pytest.raises(AdoptionError, match="lacks encrypted-manifest"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_rejects_marker_for_another_slot(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    write_marker(
+        path,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid="device-1",
+            backup_format="mobilebackup2",
+            tool_version="test",
+            created_at=datetime.now(timezone.utc),
+            full_backup=None,
+            parent_uuid=None,
+            verification=evidence(),
+        ),
+    )
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+    with pytest.raises(AdoptionError, match="another slot or device"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_refreshes_durability_evidence_for_current_filesystem(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    stale = GenerationMarker(
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        device_udid="device-1",
+        backup_format="mobilebackup2",
+        tool_version="old",
+        created_at=datetime.now(timezone.utc),
+        full_backup=None,
+        parent_uuid=None,
+        verification=evidence(),
+        durability=DurabilityEvidence(
+            method="fsync+syncfs",
+            filesystem_type="btrfs",
+            regular_files=3,
+            completed_at=datetime.now(timezone.utc),
+        ),
+    )
+    write_marker(path, stale)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    assert adopted.generation_uuid == stale.generation_uuid
+    assert adopted.durability is not None
+    assert adopted.durability.filesystem_type == "ext4"
+    assert read_marker(path).durability == adopted.durability
+
+
+def test_adoption_rejects_generation_mountpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.adoption as adoption_module
+
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    monkeypatch.setattr(adoption_module.os.path, "ismount", lambda candidate: Path(candidate) == path)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    with pytest.raises(AdoptionError, match="is a mountpoint, or resides on another filesystem"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_mismatch_keeps_marker_incomplete_and_can_be_retried(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    calls = 0
+
+    def changing_verifier(directory, device_udid):
+        nonlocal calls
+        calls += 1
+        return evidence(2 if calls in (1, 3) else 3)
+
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), changing_verifier)
+    with pytest.raises(AdoptionError, match="file count changed"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+    incomplete = read_marker(path)
+    assert incomplete.durability is None
+    assert incomplete.verification.file_count == 2
+
+    adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert adopted.durability is not None
+    assert adopted.verification.file_count == 2
+
+
+================================================================================
+FILE: tests/test_alerts.py
+================================================================================
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.alerts import AlertService
+from iphone_backup.models import PersistentState, SchedulerState
+from iphone_backup.notifications import ChannelResult
+from iphone_backup.state_store import StateStore
+
+
+class FakeDispatcher:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, notification, *, channels=None):
+        self.sent.append((notification, channels))
+        selected = channels or {"email", "iphone"}
+        return [ChannelResult(name, True) for name in ("email", "iphone") if name in selected]
+
+
+def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    first = alerts.storage_alert(75 * 1024**3, now)
+    second = alerts.storage_alert(70 * 1024**3, now)
+
+    assert len(first) == 2
+    assert second == []
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_storage_alert_at == now
+
+
+def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=old,
+            last_full_a_at=old,
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    assert len(alerts.full_backup_age_alert(now)) == 2
+    assert alerts.full_backup_age_alert(now) == []
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_full_backup_alert_at == now
+
+
+def test_storage_and_full_backup_conditions_share_one_daily_notification(
+    tmp_path: Path,
+) -> None:
+    store = StateStore(tmp_path / "state.json")
+    old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=old,
+            last_full_a_at=old,
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    sent = alerts.daily_alert(75 * 1024**3, now)
+
+    assert len(sent) == 2
+    assert len(dispatcher.sent) == 1
+    assert "Storage:" in dispatcher.sent[0][0].body
+    assert "Full backup:" in dispatcher.sent[0][0].body
+    assert store.load().last_storage_alert_at == now
+    assert store.load().last_full_backup_alert_at == now
+    assert alerts.storage_alert(70 * 1024**3, now) == []
+    assert alerts.full_backup_age_alert(now) == []
+
+
+def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    class FailedDispatcher:
+        def send(self, notification, *, channels=None):
+            selected = channels or {"email", "iphone"}
+            return [ChannelResult(name, False, "offline") for name in ("email", "iphone") if name in selected]
+
+    failed = AlertService(store, FailedDispatcher(), timezone_name="Europe/Brussels")
+    results = failed.daily_alert(75 * 1024**3, now)
+    assert results and not any(item.delivered for item in results)
+    assert store.load().last_storage_alert_at is None
+
+    dispatcher = FakeDispatcher()
+    retry = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    results = retry.daily_alert(75 * 1024**3, now)
+    assert len(results) == 2
+    assert len(dispatcher.sent) == 1
+    assert store.load().last_storage_alert_at == now
+
+
+def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+    class PartialDispatcher:
+        def __init__(self):
+            self.calls = []
+        def send(self, notification, *, channels=None):
+            self.calls.append(set(channels or ()))
+            results = []
+            if "email" in (channels or set()):
+                results.append(ChannelResult("email", True))
+            if "iphone" in (channels or set()):
+                results.append(ChannelResult("iphone", False, "offline"))
+            return results
+
+    dispatcher = PartialDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    first = alerts.daily_alert(75 * 1024**3, now)
+    second = alerts.daily_alert(75 * 1024**3, now)
+
+    assert [item.channel for item in first if item is not None] == ["email", "iphone"]
+    assert [item.channel for item in second] == ["iphone"]
+    assert dispatcher.calls == [{"email", "iphone"}, {"iphone"}]
+    assert alerts._channels_due_today(now) == {"iphone"}
+
+
+def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"schema_version": 1, "email": null, "iphone": null}')
+    delivery_path = tmp_path / "alert-delivery.json"
+    delivery_path.symlink_to(outside)
+    alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
+
+    with pytest.raises(RuntimeError, match="single-link regular file"):
+        alerts._channels_due_today(datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc))
+
+
+================================================================================
+FILE: tests/test_backup_tool.py
+================================================================================
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.backup_tool import (
+    BackupToolConfig,
+    BackupInterruptedError,
+    BackupTimeoutError,
+    LowSpaceError,
+    PymobiledeviceBackupTool,
+    build_backup_command,
+)
+
+
+def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:
+    config = BackupToolConfig(
+        executable=Path("/opt/venv/bin/pymobiledevice3"),
+        device_udid="device-1",
+        mobdev2_host="192.0.2.10",
+    )
+    command = build_backup_command(config, tmp_path / "stage", full=True)
+    assert command == [
+        "/opt/venv/bin/pymobiledevice3",
+        "backup2", "backup",
+        "--mobdev2-host", "192.0.2.10",
+        "--udid", "device-1",
+        "--full",
+        str(tmp_path / "stage"),
+    ]
+    assert "--mobdev2" not in command
+
+
+def test_build_command_uses_discovery_flag_without_host(tmp_path: Path) -> None:
+    config = BackupToolConfig(
+        executable=Path("/opt/venv/bin/pymobiledevice3"),
+        device_udid="device-1",
+    )
+    command = build_backup_command(config, tmp_path / "stage", full=False)
+    assert "--mobdev2" in command
+    assert "--full" not in command
+    assert "--mobdev2-host" not in command
+
+
+class FakeProcess:
+    def __init__(self, pid: int, returncode: int | None):
+        self.pid = pid
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("fake", timeout)
+        return self.returncode
+
+
+def executable(tmp_path: Path) -> Path:
+    path = tmp_path / "pymobiledevice3"
+    path.write_text("#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_run_returns_successful_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = FakeProcess(987654, 0)
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    lifecycle = []
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        on_started=lambda pgid: lifecycle.append(("started", pgid)),
+        on_stopped=lambda: lifecycle.append(("stopped", None)),
+    )
+    assert tool.run(tmp_path, full=False, storage_mount=tmp_path) == 0
+    assert lifecycle == [("started", process.pid), ("stopped", None)]
+
+
+def test_low_space_stops_writer_before_returning_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987655, None)
+    signals = []
+
+    def fake_killpg(pgid, sig):
+        signals.append(sig)
+        if sig == 0:
+            if process.returncode is None:
+                raise PermissionError()
+            raise ProcessLookupError()
+        if sig == signal.SIGINT:
+            process.returncode = 0
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool.os.killpg", fake_killpg)
+    config = BackupToolConfig(
+        executable=executable(tmp_path),
+        device_udid="device-1",
+        min_free_bytes=50,
+    )
+    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 10)
+    with pytest.raises(LowSpaceError, match="below the configured"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+    assert signals[0] == signal.SIGINT
+
+
+def test_shutdown_escalates_with_bounded_signal_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iphone_backup.backup_tool import stop_process_group
+
+    process = FakeProcess(987656, None)
+    signals = []
+
+    def fake_killpg(pgid, sig):
+        signals.append(sig)
+        if sig == 0:
+            if process.returncode is None:
+                raise PermissionError()
+            raise ProcessLookupError()
+        if sig == signal.SIGKILL:
+            process.returncode = -signal.SIGKILL
+
+    monkeypatch.setattr("iphone_backup.backup_tool.os.killpg", fake_killpg)
+    result = stop_process_group(
+        process,
+        graceful_seconds=0.01,
+        terminate_seconds=0.01,
+        kill_reap_seconds=0.1,
+    )
+    assert result == -signal.SIGKILL
+    assert signals[:3] == [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+    assert signal.SIGKILL in signals
+
+
+def test_service_sigterm_runs_bounded_writer_shutdown_and_restores_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987657, None)
+    handlers = {}
+    stopped = []
+
+    def fake_signal(signum, handler):
+        previous = handlers.get(signum)
+        handlers[signum] = handler
+        return previous
+
+    def fake_stop(proc, **kwargs):
+        stopped.append(proc.pid)
+        proc.returncode = 0
+        return 0
+
+    def sleeper(seconds):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool.signal.signal", fake_signal)
+    monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", fake_stop)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        sleeper=sleeper,
+    )
+
+    with pytest.raises(BackupInterruptedError, match="signal"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+    assert stopped == [process.pid]
+    assert handlers[signal.SIGTERM] is not None
+
+
+def test_sigterm_during_popen_startup_is_applied_as_soon_as_child_is_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987658, None)
+    handlers = {}
+    stopped = []
+
+    def fake_signal(signum, handler):
+        previous = handlers.get(signum)
+        handlers[signum] = handler
+        return previous
+
+    def fake_popen(*args, **kwargs):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return process
+
+    def fake_stop(proc, **kwargs):
+        stopped.append(proc.pid)
+        proc.returncode = 0
+        return 0
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("iphone_backup.backup_tool.signal.signal", fake_signal)
+    monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", fake_stop)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    tool = PymobiledeviceBackupTool(config, free_space_probe=lambda path: 200 * 1024**3)
+
+    with pytest.raises(BackupInterruptedError, match="during process startup"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+
+    assert stopped == [process.pid]
+    assert process.returncode == 0
+
+
+def test_sigterm_during_writer_started_callback_is_deferred_until_callback_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987659, None)
+    handlers = {}
+    lifecycle = []
+
+    def fake_signal(signum, handler):
+        previous = handlers.get(signum)
+        handlers[signum] = handler
+        return previous
+
+    def fake_stop(proc, **kwargs):
+        lifecycle.append(("stop", proc.pid))
+        proc.returncode = 0
+        return 0
+
+    def on_started(pgid):
+        lifecycle.append(("started-enter", pgid))
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        lifecycle.append(("started-exit", pgid))
+
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool.signal.signal", fake_signal)
+    monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", fake_stop)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    config = BackupToolConfig(executable=executable(tmp_path), device_udid="device-1")
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        on_started=on_started,
+        on_stopped=lambda: lifecycle.append(("stopped", None)),
+    )
+
+    with pytest.raises(BackupInterruptedError, match="signal"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+
+    assert lifecycle == [
+        ("started-enter", process.pid),
+        ("started-exit", process.pid),
+        ("stop", process.pid),
+        ("stopped", None),
+    ]
+
+
+def test_successful_process_exit_after_deadline_is_reported_as_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process = FakeProcess(987660, 0)
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda pgid: False)
+    times = iter([0.0, 2.0])
+    config = BackupToolConfig(
+        executable=executable(tmp_path),
+        device_udid="device-1",
+        timeout_seconds=1,
+    )
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda path: 200 * 1024**3,
+        monotonic=lambda: next(times),
+    )
+    with pytest.raises(BackupTimeoutError, match="exceeded 1 seconds"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+
+
+================================================================================
+FILE: tests/test_cli.py
+================================================================================
+import json
+
+import pytest
+from pathlib import Path
+
+import iphone_backup.cli as cli_module
+from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.storage import StorageOperationError
+
+
+def make_config(tmp_path: Path) -> BackupConfig:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    state = tmp_path / "internal" / "state"
+    return BackupConfig(
+        device_udid="00000000000000000000000000000000",
+        filesystem_uuid="11111111-2222-4333-8444-555555555555",
+        storage_mountpoint=mount,
+        backup_root=mount / "iPhone-Backups",
+        state_directory=state,
+        lock_path=state / "runner.lock",
+        pymobiledevice3=tmp_path / "bin" / "pymobiledevice3",
+        secret_tool="/usr/bin/secret-tool",
+        keyring_service="iphone-backup",
+        timezone_name="Europe/Brussels",
+        discovery_timeout_seconds=1,
+        backup_timeout_seconds=60,
+        space_check_interval_seconds=1,
+        graceful_stop_seconds=1,
+        terminate_seconds=1,
+        kill_reap_seconds=1,
+        min_free_bytes=50,
+        alert_free_bytes=100,
+        notifications=NotificationConfig(),
+    )
+
+
+def test_status_reports_unmounted_if_ssd_disappears_during_free_space_check(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config = make_config(tmp_path)
+
+    class ValidGuard:
+        def __init__(self, *args):
+            pass
+        def validate(self):
+            return "ext4"
+
+    monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
+    def vanished(_path):
+        raise StorageOperationError("device disappeared")
+    monkeypatch.setattr(cli_module, "available_bytes", vanished)
+
+    assert cli_module._status(config) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["storage_mounted"] is False
+    assert status["free_bytes"] is None
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ("settings-audit-pending", 1),
+        ("backup-complete:settings-audit-pending", 1),
+        ("recovered:settings-audit-pending", 1),
+        ("backup-committed-retirement-pending", 1),
+        ("needs-operator:ambiguous transaction", 2),
+        ("backup-complete:A:full:committed", 0),
+        ("recovered:committed", 0),
+        ("device-unavailable", 0),
+        ("not-due", 0),
+        ("unknown-future-status", 1),
+    ],
+)
+def test_runner_result_exit_codes_are_explicit(result: str, expected: int) -> None:
+    assert cli_module._run_exit_code(result) == expected
+
+
+def test_resolve_parser_requires_exact_transaction_confirmation() -> None:
+    txid = "11111111-2222-4333-8444-555555555555"
+    args = cli_module._parser().parse_args([
+        "resolve",
+        "--transaction-id", txid,
+        "--confirm-transaction-id", txid,
+        "--action", "rollback",
+    ])
+    assert args.command == "resolve"
+    assert args.action == "rollback"
+
+
+def test_resolve_command_rejects_mismatched_confirmation_before_accessing_runner(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda path: config)
+    monkeypatch.setattr(
+        cli_module, "BackupRunner",
+        lambda *args, **kwargs: pytest.fail("runner must not be constructed for mismatched confirmation"),
+    )
+    result = cli_module.main([
+        "--config", str(tmp_path / "config.toml"),
+        "resolve",
+        "--transaction-id", "11111111-2222-4333-8444-555555555555",
+        "--confirm-transaction-id", "22222222-2222-4333-8444-555555555555",
+        "--action", "rollback",
+    ])
+    assert result == 2
+    assert "confirmation ID does not match" in capsys.readouterr().out
+
+
+def test_resolve_parser_accepts_explicit_writer_stop_confirmation() -> None:
+    txid = "11111111-2222-4333-8444-555555555555"
+    args = cli_module._parser().parse_args([
+        "resolve",
+        "--transaction-id", txid,
+        "--confirm-transaction-id", txid,
+        "--action", "confirm-writer-stopped",
+    ])
+    assert args.action == "confirm-writer-stopped"
+
+
+================================================================================
+FILE: tests/test_config.py
+================================================================================
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.config import BackupConfig, ConfigurationError
+
+
+def config_text(tmp_path: Path) -> str:
+    mount = tmp_path / "external"
+    return f'''
+[device]
+udid = "00000000000000000000000000000000"
+
+[storage]
+filesystem_uuid = "11111111-2222-4333-8444-555555555555"
+mountpoint = "{mount}"
+backup_root = "{mount}/iPhone-Backups"
+
+[paths]
+state_directory = "{tmp_path}/internal/state"
+lock_path = "{tmp_path}/internal/state/runner.lock"
+
+[tools]
+pymobiledevice3 = "{tmp_path}/bin/pymobiledevice3"
+
+[schedule]
+timezone = "Europe/Brussels"
+'''
+
+
+def test_config_loads_paths_and_threshold_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path))
+    config = BackupConfig.load(path)
+    assert config.device_udid == "00000000000000000000000000000000"
+    assert config.min_free_bytes == 50 * 1024**3
+    assert config.alert_free_bytes == 100 * 1024**3
+    assert config.timezone_name == "Europe/Brussels"
+    assert config.state_directory == tmp_path / "internal" / "state"
+
+
+def test_config_rejects_state_on_external_backup_disk(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        f'state_directory = "{tmp_path}/internal/state"',
+        f'state_directory = "{tmp_path}/external/state"',
+    ).replace(
+        f'lock_path = "{tmp_path}/internal/state/runner.lock"',
+        f'lock_path = "{tmp_path}/external/state/runner.lock"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="internal disk"):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_unknown_key(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path).replace(
+        'udid = "00000000000000000000000000000000"',
+        'udid = "00000000000000000000000000000000"\nextra = true',
+    ))
+    with pytest.raises(ConfigurationError, match="unknown"):
+        BackupConfig.load(path)
+
+
+def test_config_requires_email_sender_and_recipient_together(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path) + '\n[notifications]\nemail_sender = "a@example.test"\n')
+    with pytest.raises(ConfigurationError, match="configured together"):
+        BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ('min_free_gib = "fifty"', "min_free_gib"),
+        ('backup_timeout_seconds = "forever"', "backup_timeout_seconds"),
+        ('discovery_timeout_seconds = "soon"', "discovery_timeout_seconds"),
+        ('space_check_interval_seconds = nan', "space_check_interval_seconds"),
+    ],
+)
+def test_config_reports_malformed_numeric_values(
+    tmp_path: Path, replacement: str, message: str
+) -> None:
+    text = config_text(tmp_path)
+    if replacement.startswith("min_free_gib"):
+        text = text.replace("[storage]", "[storage]\n" + replacement)
+    else:
+        text = text.replace("[schedule]", "[schedule]\n" + replacement)
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match=message):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_ntfy_topic_with_path_separator(tmp_path: Path) -> None:
+    text = config_text(tmp_path) + '''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://ntfy.example.test"
+ntfy_topic = "private/topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="letters, digits"):
+        BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    "server",
+    ["https://ntfy.example.test/path", "https://ntfy.example.test/?redirect=evil", "https://user:pass@ntfy.example.test"],
+)
+def test_config_rejects_ntfy_server_values_that_are_not_plain_origins(
+    tmp_path: Path, server: str
+) -> None:
+    text = config_text(tmp_path) + f'''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "{server}"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="HTTPS URL"):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_malformed_ntfy_ipv6_url(tmp_path: Path) -> None:
+    text = config_text(tmp_path) + '''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://[invalid"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="server is malformed"):
+        BackupConfig.load(path)
+
+
+def test_config_requires_absolute_secret_tool_path(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        f'pymobiledevice3 = "{tmp_path}/bin/pymobiledevice3"',
+        f'pymobiledevice3 = "{tmp_path}/bin/pymobiledevice3"\nsecret_tool = "secret-tool"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="secret_tool must be an absolute path"):
+        BackupConfig.load(path)
+
+
+@pytest.mark.parametrize("port", ["bad-port", "0", "65536"])
+def test_config_rejects_invalid_ntfy_ports(tmp_path: Path, port: str) -> None:
+    text = config_text(tmp_path) + f'''
+[notifications]
+sendmail = "/usr/bin/msmtp"
+email_sender = "backup@example.test"
+email_recipient = "owner@example.test"
+ntfy_server = "https://ntfy.example.test:{port}"
+ntfy_topic = "private-topic"
+'''
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    expected = "server is malformed" if port == "bad-port" else "invalid port"
+    with pytest.raises(ConfigurationError, match=expected):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_state_directory_symlink_into_external_ssd(tmp_path: Path) -> None:
+    mount = tmp_path / "external"
+    mount.mkdir()
+    (mount / "state").mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(mount / "state", target_is_directory=True)
+    text = config_text(tmp_path)
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="internal disk"):
+        BackupConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    "lock_suffix",
+    ["", "/state.json", "/state.json.lock", "/runner.log", "/settings-audit", "/nested/runner.lock"],
+)
+def test_config_rejects_lock_path_collisions_and_nested_paths(
+    tmp_path: Path, lock_suffix: str
+) -> None:
+    text = config_text(tmp_path).replace(
+        f'lock_path = "{tmp_path}/internal/state/runner.lock"',
+        f'lock_path = "{tmp_path}/internal/state{lock_suffix}"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="dedicated file"):
+        BackupConfig.load(path)
+
+
+def test_config_rejects_relative_paths_before_canonicalization(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        f'mountpoint = "{tmp_path}/external"',
+        'mountpoint = "external"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="mountpoint must be an absolute path"):
+        BackupConfig.load(path)
+
+
+================================================================================
+FILE: tests/test_device_discovery.py
+================================================================================
+import sys
+import types
+
+import pytest
+
+from iphone_backup.device_discovery import (
+    BonjourDeviceDiscovery,
+    DeviceDiscoveryError,
+)
+
+
+class FakeLockdown:
+    def __init__(self, udid, version="27.2.1"):
+        self.udid = udid
+        self.product_version = version
+        self.entered = False
+        self.exited = False
+
+    async def __aenter__(self):
+        self.entered = True
+        return self
+
+    async def __aexit__(self, *args):
+        self.exited = True
+        return False
+
+
+def install_fake_api(monkeypatch, async_generator_factory):
+    package = types.ModuleType("pymobiledevice3")
+    lockdown_module = types.ModuleType("pymobiledevice3.lockdown")
+    lockdown_module.get_mobdev2_lockdowns = async_generator_factory
+    package.lockdown = lockdown_module
+    monkeypatch.setitem(sys.modules, "pymobiledevice3", package)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", lockdown_module)
+
+
+def test_discovery_returns_only_requested_paired_udid(monkeypatch) -> None:
+    matching = FakeLockdown("device-1")
+
+    async def browse(*, only_paired, timeout):
+        assert only_paired is True
+        yield "192.0.2.20", FakeLockdown("other-device")
+        yield "192.0.2.21", matching
+
+    install_fake_api(monkeypatch, browse)
+    found = BonjourDeviceDiscovery("device-1").discover()
+    assert found is not None
+    assert found.udid == "device-1"
+    assert found.host == "192.0.2.21"
+    assert found.product_version == "27.2.1"
+    assert matching.entered and matching.exited
+
+
+def test_discovery_returns_none_when_device_is_absent(monkeypatch) -> None:
+    async def browse(*, only_paired, timeout):
+        if False:
+            yield None
+
+    install_fake_api(monkeypatch, browse)
+    assert BonjourDeviceDiscovery("device-1").discover() is None
+
+
+def test_discovery_wraps_api_failures_without_leaking_details(monkeypatch) -> None:
+    async def browse(*, only_paired, timeout):
+        raise RuntimeError("private connection detail")
+        yield None
+
+    install_fake_api(monkeypatch, browse)
+    with pytest.raises(DeviceDiscoveryError, match="Bonjour discovery failed"):
+        BonjourDeviceDiscovery("device-1").discover()
+
+
+def test_discovery_rejects_call_inside_existing_event_loop() -> None:
+    import asyncio
+
+    async def call():
+        with pytest.raises(DeviceDiscoveryError, match="existing event loop"):
+            BonjourDeviceDiscovery("device-1").discover()
+
+    asyncio.run(call())
+
+
+def test_discovery_matches_udid_case_insensitively(monkeypatch) -> None:
+    matching = FakeLockdown("abcdef0123456789ABCDEF0123456789")
+
+    async def browse(*, only_paired, timeout):
+        assert only_paired is True
+        yield "192.0.2.22", matching
+
+    install_fake_api(monkeypatch, browse)
+    found = BonjourDeviceDiscovery("ABCDEF0123456789abcdef0123456789").discover()
+    assert found is not None
+    assert found.udid == matching.udid
+
+
+def test_discovery_passes_configured_timeout_to_bonjour_browser(monkeypatch) -> None:
+    seen = {}
+
+    async def browse(*, only_paired, timeout):
+        seen["only_paired"] = only_paired
+        seen["timeout"] = timeout
+        if False:
+            yield None
+
+    install_fake_api(monkeypatch, browse)
+    assert BonjourDeviceDiscovery("device-1", timeout_seconds=12.5).discover() is None
+    assert seen == {"only_paired": True, "timeout": 12.5}
+
+
+================================================================================
+FILE: tests/test_durability.py
+================================================================================
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from iphone_backup.durability import (
+    DurabilityError,
+    atomic_write_json,
+    durable_candidate,
+    fsync_tree,
+)
+
+
+def test_atomic_write_json_replaces_complete_document(tmp_path: Path) -> None:
+    target = tmp_path / "state.json"
+    atomic_write_json(target, {"phase": "PREPARING", "sequence": 1})
+    assert json.loads(target.read_text()) == {"phase": "PREPARING", "sequence": 1}
+    atomic_write_json(target, {"phase": "COMMITTED", "sequence": 2})
+    assert json.loads(target.read_text()) == {"phase": "COMMITTED", "sequence": 2}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["state.json"]
+
+
+def test_fsync_tree_flushes_nested_regular_files(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    (root / "nested").mkdir(parents=True)
+    (root / "one").write_bytes(b"payload-one")
+    (root / "nested" / "two").write_bytes(b"payload-two")
+    assert fsync_tree(root) == 2
+
+
+def test_fsync_tree_rejects_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_text("outside")
+    (root / "link").symlink_to(outside)
+    with pytest.raises(DurabilityError, match="unsupported special file"):
+        fsync_tree(root)
+
+
+def test_fsync_tree_rejects_hardlinks(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    source = root / "payload"
+    source.write_text("payload")
+    os.link(source, root / "second-name")
+    with pytest.raises(DurabilityError, match="hard-linked file"):
+        fsync_tree(root)
+
+
+def test_fsync_tree_rejects_mount_boundary_by_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    payload = root / "payload"
+    payload.write_text("payload")
+    import iphone_backup.durability as durability
+
+    real_stat = os.stat
+
+    class DifferentDevice:
+        def __init__(self, info):
+            self._info = info
+        def __getattr__(self, name):
+            return getattr(self._info, name)
+        @property
+        def st_dev(self):
+            return self._info.st_dev + 1
+
+    def fake_stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if path == "payload" and kwargs.get("dir_fd") is not None:
+            return DifferentDevice(info)
+        return info
+
+    monkeypatch.setattr(durability.os, "stat", fake_stat)
+    with pytest.raises(DurabilityError, match="mount/device boundary"):
+        fsync_tree(root)
+
+
+@pytest.mark.skipif(not hasattr(os, "uname") or os.uname().sysname != "Linux",
+                    reason="durable_candidate requires Linux syncfs")
+def test_durable_candidate_records_barrier_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "payload").write_text("payload")
+    evidence = durable_candidate(root, filesystem_type="ext4")
+    assert evidence["method"] == "fsync-files-and-directories+syncfs"
+    assert evidence["regular_files"] == 1
+    assert isinstance(evidence["completed_unix_ns"], int)
+
+
+def test_atomic_write_json_refuses_symlinked_parent_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "state").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        atomic_write_json(internal / "state" / "state.json", {"phase": "COMMITTED"})
+
+    assert list(outside.iterdir()) == []
+
+
+
+@pytest.mark.skipif(not hasattr(os, "uname") or os.uname().sysname != "Linux",
+                    reason="durable_candidate requires Linux syncfs")
+def test_durable_candidate_uses_pinned_root_for_syncfs(tmp_path: Path, monkeypatch) -> None:
+    import iphone_backup.durability as durability
+
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "payload").write_text("payload")
+    seen = []
+
+    def record_sync(fd, *, label):
+        info = os.fstat(fd)
+        seen.append((info.st_dev, info.st_ino, label))
+
+    monkeypatch.setattr(durability, "sync_filesystem_fd", record_sync)
+    evidence = durability.durable_candidate(root, filesystem_type="ext4")
+
+    info = root.stat()
+    assert seen == [(info.st_dev, info.st_ino, str(root))]
+    assert evidence["regular_files"] == 1
+
+
+def test_ensure_directory_path_nofollow_fsyncs_parent_for_new_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    calls = []
+    real_fsync = durability.os.fsync
+
+    def record_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        calls.append((info.st_dev, info.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(durability.os, "fsync", record_fsync)
+    target = tmp_path / "new-parent" / "new-child"
+    fd = durability.ensure_directory_path_nofollow(target)
+    os.close(fd)
+
+    assert target.is_dir()
+    expected_parents = {
+        (tmp_path.stat().st_dev, tmp_path.stat().st_ino),
+        (
+            (tmp_path / "new-parent").stat().st_dev,
+            (tmp_path / "new-parent").stat().st_ino,
+        ),
+    }
+    assert expected_parents.issubset(set(calls))
+
+
+def test_fsync_tree_rejects_same_device_nested_bind_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    root = tmp_path / "candidate"
+    root.mkdir()
+    nested = root / "nested-mount"
+    nested.mkdir()
+    (nested / "outside-data").write_text("preserve")
+
+    def mount_id(fd: int) -> int:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        return 2 if target.endswith("/nested-mount") else 1
+
+    monkeypatch.setattr(durability, "mount_id_for_fd", mount_id)
+    with pytest.raises(DurabilityError, match="nested mount boundary"):
+        durability.fsync_tree(root)
+
+
+def test_open_directory_nofollow_closes_child_fd_when_parent_fsync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    real_open = durability.os.open
+    real_fsync = durability.os.fsync
+    opened = []
+    fsync_calls = 0
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fail_second_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:
+            raise OSError("simulated parent directory fsync failure")
+        real_fsync(fd)
+
+    monkeypatch.setattr(durability.os, "open", tracking_open)
+    monkeypatch.setattr(durability.os, "fsync", fail_second_fsync)
+    with pytest.raises(OSError, match="parent directory fsync"):
+        durability.open_directory_nofollow(tmp_path / "child")
+
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
