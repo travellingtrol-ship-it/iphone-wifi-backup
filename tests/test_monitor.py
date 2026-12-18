@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from iphone_backup.models import PersistentState, SchedulerState
 from iphone_backup.monitor import GIB, assess_backup_age, assess_storage
@@ -85,7 +85,14 @@ def test_recent_incremental_success_resets_backup_age_warning_even_if_full_is_ol
     assert not result.alert_due
 
 
-def test_no_recorded_success_is_reported_as_overdue() -> None:
-    result = assess_backup_age(PersistentState(), now())
+def test_no_recorded_success_is_reported_after_ten_days_from_initial_baseline() -> None:
+    baseline = now() - timedelta(days=11)
+    result = assess_backup_age(PersistentState(), now(), baseline_at=baseline)
     assert result.overdue
     assert result.alert_due
+
+
+def test_new_installation_gets_ten_days_before_first_backup_warning() -> None:
+    result = assess_backup_age(PersistentState(), now(), baseline_at=now())
+    assert not result.overdue
+    assert not result.alert_due
