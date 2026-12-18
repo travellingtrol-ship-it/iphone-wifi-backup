@@ -249,8 +249,6 @@ class StateStore:
                 revision=next_revision,
                 scheduler=state.scheduler,
                 transaction=state.transaction,
-                last_storage_alert_at=state.last_storage_alert_at,
-                last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
             )
             self._check_encoded_size(updated)
@@ -271,8 +269,6 @@ class StateStore:
                 revision=current.revision + 1,
                 scheduler=proposed.scheduler,
                 transaction=proposed.transaction,
-                last_storage_alert_at=proposed.last_storage_alert_at,
-                last_full_backup_alert_at=proposed.last_full_backup_alert_at,
                 pending_settings_audit=proposed.pending_settings_audit,
             )
             self._check_encoded_size(updated)
