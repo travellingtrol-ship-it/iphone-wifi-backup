@@ -1,0 +1,9 @@
+Please review the supplied code and documentation.
+
+The code is supposed to fulfil the requirements described in the handover.
+
+Please verify whether the code actually does what it is supposed to do, identify any errors or shortcomings you find at any level, and consider whether the code can be simplified.
+
+Provide your independent assessment and recommendations.
+
+Do not modify the code.
