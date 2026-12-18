@@ -47,7 +47,7 @@ def make_backup(path: Path, *, encrypted: bool = True, file_count: int = 3) -> P
         )
         payload = path / file_id[:2] / file_id
         payload.parent.mkdir(exist_ok=True)
-        payload.write_bytes(bytes(16))
+        payload.write_bytes(bytes(32))
     (path / "Manifest.db").write_bytes(connection.serialize())
     connection.close()
     return path
