@@ -55,6 +55,11 @@ def test_status_reports_unmounted_if_ssd_disappears_during_free_space_check(
     status = json.loads(capsys.readouterr().out)
     assert status["storage_mounted"] is False
     assert status["free_bytes"] is None
+    assert status["notifications"] == {
+        "email_configured": False,
+        "iphone_configured": False,
+        "all_required_channels_configured": False,
+    }
 
 
 @pytest.mark.parametrize(
