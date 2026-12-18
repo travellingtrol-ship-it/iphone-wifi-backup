@@ -147,13 +147,16 @@ class BackupRunner:
             return
         try:
             self.alerts.storage_alert(free, now)
-            if not writer_stopped:
+        except Exception:
+            self.logger.exception("could not deliver deferred low-space warning")
+        if not writer_stopped:
+            try:
                 self.alerts.operational_alert(
                     "The low-space stop was requested, but the backup writer's exit could not be confirmed. The target slot remains unavailable pending recovery.",
                     now,
                 )
-        except Exception:
-            self.logger.exception("could not deliver deferred low-space warning")
+            except Exception:
+                self.logger.exception("could not deliver unconfirmed-writer shutdown warning")
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
