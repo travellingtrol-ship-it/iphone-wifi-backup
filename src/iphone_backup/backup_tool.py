@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import time
 import threading
@@ -251,14 +252,36 @@ class PymobiledeviceBackupTool:
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
         process = None
+        log_fd = None
+        output_pipe = None
+        reader_thread = None
         previous_handlers: dict[int, object] = {}
         pending_signal: int | None = None
         stopped_notified = False
+
+        def join_output() -> None:
+            if reader_thread is None:
+                return
+            reader_thread.join(timeout=self.config.kill_reap_seconds)
+            if reader_thread.is_alive():
+                if output_pipe is not None:
+                    try:
+                        output_pipe.close()
+                    except Exception:
+                        pass
+                reader_thread.join(timeout=1.0)
+            if reader_thread.is_alive():
+                raise ShutdownIncompleteError("pymobiledevice3 output reader did not terminate")
 
         def notify_stopped() -> None:
             nonlocal stopped_notified
             if stopped_notified:
                 return
+            join_output()
+            if self.log_error and self.logger is not None:
+                self.logger.warning("pymobiledevice3 output log is incomplete (%s)", self.log_error)
+            if self.last_log_path and self.logger is not None:
+                self.logger.info("pymobiledevice3 diagnostic output: %s", self.last_log_path)
             if self.on_stopped is not None:
                 self.on_stopped()
             stopped_notified = True
@@ -272,6 +295,9 @@ class PymobiledeviceBackupTool:
                     kill_reap_seconds=self.config.kill_reap_seconds,
                 )
             notify_stopped()
+
+        def log_suffix() -> str:
+            return f"; diagnostic output: {self.last_log_path}" if self.last_log_path else ""
 
         try:
             executable = self.config.executable
@@ -294,18 +320,44 @@ class PymobiledeviceBackupTool:
                     previous_handlers[signum] = signal.getsignal(signum)
                     signal.signal(signum, handle_signal)
 
+            log_fd = self._prepare_output_log()
+            use_pipe = log_fd is not None
             try:
                 process = subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if use_pipe else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if use_pipe else subprocess.DEVNULL,
                     start_new_session=True,
                     close_fds=True,
+                    bufsize=0,
                 )
             except OSError as exc:
+                if log_fd is not None:
+                    os.close(log_fd)
+                    log_fd = None
                 notify_stopped()
-                raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
+                raise BackupToolError(f"cannot start pymobiledevice3: {exc}{log_suffix()}") from exc
+
+            if use_pipe:
+                output_pipe = process.stdout
+                reader_thread = threading.Thread(
+                    target=self._drain_output,
+                    args=(output_pipe, log_fd),
+                    name="pymobiledevice3-output-reader",
+                    daemon=True,
+                )
+                try:
+                    reader_thread.start()
+                    log_fd = None  # The reader thread owns and closes it.
+                except Exception as exc:
+                    try:
+                        os.close(log_fd)
+                    except OSError:
+                        pass
+                    log_fd = None
+                    stop_and_notify()
+                    raise BackupToolError("cannot start pymobiledevice3 output reader") from exc
 
             try:
                 if self.on_started is not None:
@@ -317,7 +369,7 @@ class PymobiledeviceBackupTool:
             if pending_signal is not None:
                 stop_and_notify()
                 raise BackupInterruptedError(
-                    f"backup interrupted by signal {pending_signal} during process startup"
+                    f"backup interrupted by signal {pending_signal} during process startup{log_suffix()}"
                 )
 
             started = self.monotonic()
@@ -326,13 +378,13 @@ class PymobiledeviceBackupTool:
                 if pending_signal is not None:
                     stop_and_notify()
                     raise BackupInterruptedError(
-                        f"backup interrupted by signal {pending_signal}"
+                        f"backup interrupted by signal {pending_signal}{log_suffix()}"
                     )
                 now = self.monotonic()
                 if now - started >= self.config.timeout_seconds:
                     stop_and_notify()
                     raise BackupTimeoutError(
-                        f"backup exceeded {self.config.timeout_seconds} seconds"
+                        f"backup exceeded {self.config.timeout_seconds} seconds{log_suffix()}"
                     )
                 return_code = process.poll()
                 if return_code is not None:
@@ -346,10 +398,12 @@ class PymobiledeviceBackupTool:
                     notify_stopped()
                     if pending_signal is not None:
                         raise BackupInterruptedError(
-                            f"backup interrupted by signal {pending_signal}"
+                            f"backup interrupted by signal {pending_signal}{log_suffix()}"
                         )
                     if return_code != 0:
-                        raise BackupToolError(f"pymobiledevice3 exited with status {return_code}")
+                        raise BackupToolError(
+                            f"pymobiledevice3 exited with status {return_code}{log_suffix()}"
+                        )
                     return return_code
 
                 if now >= next_space_check:
@@ -357,20 +411,28 @@ class PymobiledeviceBackupTool:
                         free = self.free_space_probe(storage_mount)
                     except Exception as exc:
                         stop_and_notify()
-                        raise BackupToolError(f"cannot monitor SSD identity/free space: {exc}") from exc
+                        raise BackupToolError(
+                            f"cannot monitor SSD identity/free space: {exc}{log_suffix()}"
+                        ) from exc
                     if free < self.config.min_free_bytes:
                         stop_and_notify()
                         raise LowSpaceError(
-                            f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
+                            f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve "
+                            f"({free} bytes free){log_suffix()}"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
                 remaining = max(0.0, self.config.timeout_seconds - (now - started))
                 self.sleeper(min(self.config.poll_interval_seconds, remaining))
         except BaseException:
-            # Even on exceptional paths, persist STOPPED only after the process
-            # leader is reaped and the complete session process group is gone.
+            # STOPPED is persisted only after the process group is gone and
+            # the output pipe has been fully drained.
             stop_and_notify()
             raise
         finally:
+            if log_fd is not None:
+                try:
+                    os.close(log_fd)
+                except OSError:
+                    pass
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
