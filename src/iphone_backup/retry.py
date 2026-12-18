@@ -168,7 +168,7 @@ class RetryStateStore:
 
     def clear(self) -> None:
         try:
-            parent_fd = open_directory_nofollow(self.path.parent)
+            parent_fd = ensure_directory_path_nofollow(self.path.parent)
         except (OSError, DurabilityError) as exc:
             raise RetryStateError("cannot safely open retry-state directory for removal") from exc
         try:
