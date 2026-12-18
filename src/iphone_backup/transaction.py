@@ -197,7 +197,7 @@ class TransactionManager:
             self._operator(tx, str(exc))
         if marker.generation_uuid != tx.previous_uuid or marker.slot is not tx.slot:
             self._operator(tx, f"previous generation identity mismatch at {path_value}")
-        if marker.device_udid != tx.device_udid:
+        if marker.device_udid.casefold() != tx.device_udid.casefold():
             self._operator(tx, f"previous generation belongs to a different device at {path_value}")
         if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
             self._operator(tx, f"previous generation lacks required verification at {path_value}")
