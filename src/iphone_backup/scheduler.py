@@ -14,7 +14,6 @@ class SchedulerPolicy:
     backup_interval: timedelta = timedelta(days=5)
     full_interval_months: int = 3
     full_stagger: timedelta = timedelta(days=5)
-    full_backup_alert_after: timedelta = timedelta(days=101)
 
     def __post_init__(self) -> None:
         if self.backup_interval.total_seconds() <= 0:
@@ -93,23 +92,4 @@ def set_pending_slot(state: SchedulerState, slot: Slot) -> SchedulerState:
     """Persist the chosen slot before attempting discovery or transfer."""
     return replace(state, pending_slot=slot)
 
-
-def full_backup_overdue(
-    state: SchedulerState,
-    now: datetime,
-    policy: SchedulerPolicy = SchedulerPolicy(),
-    baselines: dict[str, datetime] | None = None,
-) -> bool:
-    """Return true only when an individual slot's quarterly full is materially late."""
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError("current time must be timezone-aware")
-    baselines = baselines or {}
-    for slot, last_full in (
-        ("A", state.last_full_a_at),
-        ("B", state.last_full_b_at),
-    ):
-        reference = last_full or baselines.get(slot)
-        if reference is not None and now.astimezone(timezone.utc) - reference.astimezone(timezone.utc) > policy.full_backup_alert_after:
-            return True
-    return False
 
