@@ -200,6 +200,8 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
     real_read_bytes = Path.read_bytes
     real_path_open = Path.open
     real_builtin_open = builtins.open
+    real_os_read = os.read
+    real_os_pread = getattr(os, "pread", None)
 
     # Count bytes written by the writer and the runner, attributed to the
     # actual file descriptor target. Metadata/journal writes are measured too.
@@ -255,9 +257,29 @@ def test_incremental_writes_only_known_delta_and_never_copies_generation(
             raise AssertionError("incremental path opened the entire existing payload for reading")
         return real_builtin_open(file, mode, *args, **kwargs)
 
+    def no_large_os_read(fd: int, size: int):
+        try:
+            path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            path = ""
+        if path.endswith("large-existing-payload.bin"):
+            raise AssertionError("incremental path read the entire existing payload through os.read")
+        return real_os_read(fd, size)
+
     monkeypatch.setattr(Path, "read_bytes", no_large_payload_read)
     monkeypatch.setattr(Path, "open", no_large_payload_open)
     monkeypatch.setattr(builtins, "open", no_large_builtin_open)
+    monkeypatch.setattr(os, "read", no_large_os_read)
+    if real_os_pread is not None:
+        def no_large_os_pread(fd: int, size: int, offset: int):
+            try:
+                path = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                path = ""
+            if path.endswith("large-existing-payload.bin"):
+                raise AssertionError("incremental path read the entire existing payload through os.pread")
+            return real_os_pread(fd, size, offset)
+        monkeypatch.setattr(os, "pread", no_large_os_pread)
 
     result = updater.run(
         slot="A",
