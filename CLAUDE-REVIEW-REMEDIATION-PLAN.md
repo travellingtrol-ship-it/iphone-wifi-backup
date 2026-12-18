@@ -79,7 +79,7 @@ For a 300 GiB generation, the old design copied roughly 300 GiB per five-day inc
 - Validate required `Status.plist` fields and consistency with the expected device/backup state.
 - For every manifest-listed payload file, verify safe relative path resolution, existence, regular-file type, and plausible/exact size where the manifest format provides it. Reject traversal, symlinks, special files and paths escaping the generation root.
 - Keep the assurance level honest: manifest verification and payload audit are distinct. Do not claim physical restore verification until a real compatible-device restore has succeeded.
-- Avoid redundant manifest decryption. Share one verified manifest inventory within a verification operation where possible.
+- Avoid redundant manifest decryption. Share one verified manifest inventory within a verification operation where possible. The normal incremental path verifies the protected anchor once and the new candidate once; settings inventory reuses the candidate's open manifest. The inactive target's last committed marker is trusted as evidence that it passed verification, then the updated candidate receives a fresh payload audit. A non-empty inactive slot with a missing or mismatched marker is preserved for operator review.
 
 ## 5. Dependencies and CI
 
