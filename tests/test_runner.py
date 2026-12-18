@@ -203,7 +203,10 @@ def test_runner_marks_interrupted_in_place_target_unavailable_on_tool_failure(
     config = make_config(tmp_path)
     runner = make_runner(config)
     def failing_run(self, destination_parent, *, full, storage_mount):
-        # Simulate failure before a child process is created.
+        # Simulate a partially written in-place target before the writer exits.
+        partial = destination_parent / self.config.device_udid
+        partial.mkdir(parents=True, exist_ok=True)
+        (partial / "partial-payload").write_bytes(b"partial")
         if self.on_stopped:
             self.on_stopped()
         raise __import__("iphone_backup.backup_tool", fromlist=["BackupToolError"]).BackupToolError(
