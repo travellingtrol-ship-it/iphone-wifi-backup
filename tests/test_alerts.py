@@ -246,3 +246,30 @@ def test_full_refresh_warning_waits_if_daily_storage_warning_was_already_sent(
 
     assert len(alerts.full_refresh_alert(now + timedelta(days=1))) == 2
     assert len(dispatcher.sent) == 2
+
+
+
+def test_full_refresh_baseline_does_not_reset_after_incremental_success(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from iphone_backup.monitor import assess_full_refresh
+
+    store = StateStore(tmp_path / "state.json")
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    original_full_baseline = now - timedelta(days=120)
+    initial = PersistentState(scheduler=SchedulerState(last_success_at=original_full_baseline))
+    store.save(initial, expected_revision=None)
+    alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
+
+    first = alerts._full_refresh_baselines(initial, now)
+    assert first == {"A": original_full_baseline, "B": original_full_baseline}
+
+    incremental_state = replace(
+        initial,
+        scheduler=replace(initial.scheduler, last_success_at=now - timedelta(days=1)),
+    )
+    store.save(incremental_state, expected_revision=initial.revision)
+    persisted = alerts._full_refresh_baselines(incremental_state, now + timedelta(days=1))
+
+    assert persisted == first
+    assessment = assess_full_refresh(incremental_state, now + timedelta(days=1), persisted)
+    assert assessment.overdue_slots == ("A", "B")
