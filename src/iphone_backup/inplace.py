@@ -546,7 +546,7 @@ class InPlaceBackupUpdater:
 
         slot_root = self._slot_root(slot)
         ensure_directory(self.config.storage_mountpoint, slot_root)
-        target_path = resolve_device_backup_path(self.config.backup_root, slot_root, self.config.device_udid)
+        target_path = resolve_device_backup_path(self.config.backup_root, slot_root, device.udid)
         marker_path = slot_root / IN_PROGRESS_MARKER_NAME
         dirty = self._path_exists(marker_path)
 
@@ -647,7 +647,7 @@ class InPlaceBackupUpdater:
 
         tool_config = BackupToolConfig(
             executable=self.config.pymobiledevice3,
-            device_udid=self.config.device_udid,
+            device_udid=device.udid,
             mobdev2_host=device.host,
             timeout_seconds=self.config.backup_timeout_seconds,
             space_check_interval_seconds=self.config.space_check_interval_seconds,
