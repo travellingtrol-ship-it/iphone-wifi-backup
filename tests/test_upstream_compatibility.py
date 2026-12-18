@@ -43,6 +43,6 @@ def test_pymobiledevice3_backup_cli_exposes_required_flags() -> None:
         timeout=30,
         env={**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160"},
     )
-    help_text = re.sub(r"\\x1b\\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
+    help_text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + result.stderr)
     for flag in ("--full", "--mobdev2", "--mobdev2-host", "--udid"):
         assert flag in help_text
