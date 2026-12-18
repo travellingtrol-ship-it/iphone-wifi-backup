@@ -217,8 +217,6 @@ def test_recovery_resumes_partial_quarantine_deletion(tmp_path: Path) -> None:
         revision=state.revision,
         scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
         transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
     ))
     Path(tx.quarantine_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
@@ -243,8 +241,6 @@ def test_recovery_handles_crash_after_quarantine_marker_unlink(tmp_path: Path) -
         revision=state.revision,
         scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
         transaction=replace(state.transaction, phase=TransactionPhase.RETIRING),
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
     ))
     Path(tx.quarantine_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
@@ -273,8 +269,6 @@ def test_committed_candidate_identity_mismatch_preserves_previous(tmp_path: Path
         revision=state.revision,
         scheduler=state.scheduler,
         transaction=replace(state.transaction, phase=TransactionPhase.COMMITTED),
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
     ))
     marker_path = Path(tx.active_path) / ".iphone-backup-generation.json"
     marker_path.unlink()
@@ -315,8 +309,6 @@ def test_recovery_after_quarantine_rename_before_phase_write(tmp_path: Path) -> 
         revision=state.revision,
         scheduler=replace(state.scheduler, last_success_at=committed_at, last_full_a_at=committed_at),
         transaction=replace(state.transaction, phase=TransactionPhase.RETIRE_INTENT),
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
     ))
     Path(tx.quarantine_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.rollback_path), Path(tx.quarantine_path))
@@ -674,8 +666,6 @@ def test_commit_survives_backward_wall_clock_adjustment(tmp_path: Path) -> None:
             last_full_b_at=future,
         ),
         transaction=state.transaction,
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
         pending_settings_audit=state.pending_settings_audit,
     ))
     manager.clock = lambda: observed
@@ -722,8 +712,6 @@ def test_abort_preparing_removes_only_its_transaction_private_staging_tree(
         revision=state.revision,
         scheduler=state.scheduler,
         transaction=replace(state.transaction, phase=TransactionPhase.PREPARING),
-        last_storage_alert_at=state.last_storage_alert_at,
-        last_full_backup_alert_at=state.last_full_backup_alert_at,
         pending_settings_audit=state.pending_settings_audit,
     ))
     (Path(tx.candidate_path) / ".iphone-backup-generation.json").unlink()
