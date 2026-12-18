@@ -38,6 +38,7 @@ class EncryptedBackupVerifier:
     """Verify backup metadata and decrypt/iterate its manifest without exposing secrets."""
 
     REQUIRED_FILES = ("Status.plist", "Info.plist", "Manifest.plist", "Manifest.db")
+    COMPLETION_MARKER = ".backup-complete.json"
 
     def __init__(self, config: VerificationConfig):
         self.config = config
@@ -104,6 +105,33 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
+    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> None:
+        """Completion proof: a receipt written only after the backup writer exited cleanly."""
+        import json
+        marker_path = backup_directory / self.COMPLETION_MARKER
+        try:
+            info = marker_path.lstat()
+        except FileNotFoundError as exc:
+            raise VerificationError(
+                "backup has no completion receipt; it may have been interrupted"
+            ) from exc
+        except OSError as exc:
+            raise VerificationError("cannot inspect backup completion receipt") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise VerificationError("backup completion receipt is not a regular file")
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise VerificationError("backup completion receipt is unreadable") from exc
+        if not isinstance(marker, dict):
+            raise VerificationError("backup completion receipt has an invalid structure")
+        if marker.get("writer_exit") != 0:
+            raise VerificationError("backup writer did not exit cleanly")
+        if str(marker.get("backup_udid", "")).casefold() != expected_udid.casefold():
+            raise VerificationError("backup completion receipt is for a different iPhone")
+        if not isinstance(marker.get("finished_at"), str):
+            raise VerificationError("backup completion receipt is missing its finish time")
+
     @contextmanager
     def open_backup(
         self, backup_directory: Path, device_udid: str | None = None
@@ -146,6 +174,7 @@ class EncryptedBackupVerifier:
         status = self._load_plist(backup_directory / "Status.plist")
         if status.get("SnapshotState") != "finished":
             raise VerificationError("backup snapshot is not marked finished")
+        self._require_completion_marker(backup_directory, expected_udid)
 
         password = self._password()
         manifest_db = None
