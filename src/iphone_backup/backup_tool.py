@@ -110,38 +110,63 @@ def _wait_for_exit(process: subprocess.Popen, pgid: int, timeout: float) -> bool
     return process.returncode is not None and not _group_exists(pgid)
 
 
+def _pin_process_identity(process: subprocess.Popen) -> int | None:
+    """Hold a pidfd so a reaped leader's numeric PID cannot be reused as a PGID."""
+    if not isinstance(process, subprocess.Popen):
+        # Lightweight process doubles are used by unit tests. Real Popen
+        # instances on the supported Linux platform must have pidfd support.
+        return None
+    opener = getattr(os, "pidfd_open", None)
+    if opener is None:
+        raise ShutdownIncompleteError("safe process-group supervision requires Linux pidfd support")
+    try:
+        return opener(process.pid, 0)
+    except OSError as exc:
+        raise ShutdownIncompleteError(
+            "could not pin the backup writer identity before supervising its process group"
+        ) from exc
+
+
 def stop_process_group(
     process: subprocess.Popen,
     *,
     graceful_seconds: float,
     terminate_seconds: float,
     kill_reap_seconds: float,
+    identity_fd: int | None = None,
 ) -> int:
-    """Escalate SIGINT -> SIGTERM -> SIGKILL with a finite wait at every stage."""
-    pgid = process.pid
-    if process.poll() is not None and not _group_exists(pgid):
-        return process.wait()
-
-    _signal_group(pgid, signal.SIGINT)
-    if _wait_for_exit(process, pgid, graceful_seconds):
-        return process.wait()
-
-    _signal_group(pgid, signal.SIGTERM)
-    if _wait_for_exit(process, pgid, terminate_seconds):
-        return process.wait()
-
-    _signal_group(pgid, signal.SIGKILL)
+    """Escalate signals with bounded waits while a pidfd pins the process-group identity."""
+    owned_identity = identity_fd is None
+    if identity_fd is None:
+        identity_fd = _pin_process_identity(process)
     try:
-        process.wait(timeout=kill_reap_seconds)
-    except subprocess.TimeoutExpired as exc:
-        raise ShutdownIncompleteError("backup process leader did not exit after SIGKILL") from exc
-    if _group_exists(pgid):
-        deadline = time.monotonic() + kill_reap_seconds
-        while time.monotonic() < deadline and _group_exists(pgid):
-            time.sleep(0.1)
-    if _group_exists(pgid):
-        raise ShutdownIncompleteError("backup process group still exists after SIGKILL")
-    return process.returncode
+        pgid = process.pid
+        if process.poll() is not None and not _group_exists(pgid):
+            return process.wait()
+
+        _signal_group(pgid, signal.SIGINT)
+        if _wait_for_exit(process, pgid, graceful_seconds):
+            return process.wait()
+
+        _signal_group(pgid, signal.SIGTERM)
+        if _wait_for_exit(process, pgid, terminate_seconds):
+            return process.wait()
+
+        _signal_group(pgid, signal.SIGKILL)
+        try:
+            process.wait(timeout=kill_reap_seconds)
+        except subprocess.TimeoutExpired as exc:
+            raise ShutdownIncompleteError("backup process leader did not exit after SIGKILL") from exc
+        if _group_exists(pgid):
+            deadline = time.monotonic() + kill_reap_seconds
+            while time.monotonic() < deadline and _group_exists(pgid):
+                time.sleep(0.1)
+        if _group_exists(pgid):
+            raise ShutdownIncompleteError("backup process group still exists after SIGKILL")
+        return process.returncode
+    finally:
+        if owned_identity and identity_fd is not None:
+            os.close(identity_fd)
 
 
 class PymobiledeviceBackupTool:
@@ -252,6 +277,7 @@ class PymobiledeviceBackupTool:
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
         process = None
+        process_identity_fd = None
         log_fd = None
         output_pipe = None
         reader_thread = None
@@ -293,6 +319,7 @@ class PymobiledeviceBackupTool:
                     graceful_seconds=self.config.graceful_stop_seconds,
                     terminate_seconds=self.config.terminate_seconds,
                     kill_reap_seconds=self.config.kill_reap_seconds,
+                    identity_fd=process_identity_fd,
                 )
             if reader_thread is None and output_pipe is not None:
                 try:
@@ -343,6 +370,8 @@ class PymobiledeviceBackupTool:
                     log_fd = None
                 notify_stopped()
                 raise BackupToolError(f"cannot start pymobiledevice3: {exc}{log_suffix()}") from exc
+
+            process_identity_fd = _pin_process_identity(process)
 
             if use_pipe:
                 output_pipe = process.stdout
@@ -400,6 +429,7 @@ class PymobiledeviceBackupTool:
                             graceful_seconds=self.config.graceful_stop_seconds,
                             terminate_seconds=self.config.terminate_seconds,
                             kill_reap_seconds=self.config.kill_reap_seconds,
+                            identity_fd=process_identity_fd,
                         )
                     notify_stopped()
                     if pending_signal is not None:
@@ -440,5 +470,7 @@ class PymobiledeviceBackupTool:
                     os.close(log_fd)
                 except OSError:
                     pass
+            if process_identity_fd is not None:
+                os.close(process_identity_fd)
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
