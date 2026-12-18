@@ -492,15 +492,18 @@ class BackupRunner:
                     "host transaction journal is missing while backup data exists; refusing automatic initialization"
                 )
                 return "needs-operator:state-missing"
-            # Full-backup age is independent of SSD availability. Deliver this
-            # warning before storage validation so a missing/disconnected disk
-            # cannot suppress the overdue-refresh alert.
-            if self.state_store.has_persisted_state():
-                try:
-                    self.alerts.full_backup_age_alert(now)
-                except Exception:
-                    self.logger.exception("could not evaluate or deliver the overdue full-backup alert")
-            self.storage_guard.validate()
+            # If the SSD cannot be validated, still report a stale backup.
+            # When it is available, daily_alert combines backup-age and storage
+            # warnings so one cannot consume the other's daily delivery slot.
+            try:
+                self.storage_guard.validate()
+            except Exception:
+                if self.state_store.has_persisted_state():
+                    try:
+                        self.alerts.backup_age_alert(now)
+                    except Exception:
+                        self.logger.exception("could not evaluate or deliver the overdue-backup warning")
+                raise
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
