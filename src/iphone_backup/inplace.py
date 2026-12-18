@@ -717,6 +717,7 @@ class InPlaceBackupUpdater:
                 new_marker,
                 expected_generation_uuid=previous_marker.generation_uuid,
                 expected_transaction_id=previous_marker.transaction_id,
+                allow_identity_change=True,
             )
         else:
             write_marker(target_path, new_marker)
