@@ -449,13 +449,6 @@ class BackupRunner:
             )
             return "initialized:legacy-state-imported" if legacy_state is not None else "initialized:full-A-pending"
         finally:
-            if writer_stopped and self._pending_storage_warning:
-                try:
-                    self.storage_guard.validate()
-                    free = available_bytes(self.config.storage_mountpoint)
-                    self.alerts.storage_alert(free, now)
-                except Exception:
-                    self.logger.exception("could not deliver deferred storage warning after writer exit")
             self.lock.release()
 
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
@@ -734,4 +727,11 @@ class BackupRunner:
             self.logger.exception("unexpected backup runner failure")
             return "error"
         finally:
+            if writer_stopped and self._pending_storage_warning:
+                try:
+                    self.storage_guard.validate()
+                    free = available_bytes(self.config.storage_mountpoint)
+                    self.alerts.storage_alert(free, now)
+                except Exception:
+                    self.logger.exception("could not deliver deferred storage warning after writer exit")
             self.lock.release()
