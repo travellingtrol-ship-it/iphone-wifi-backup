@@ -107,7 +107,7 @@ class BackupRunner:
             self.storage_guard,
             self.state_store,
             self.verifier,
-            free_space_probe=lambda path: self._validated_free_space(path, datetime.now(timezone.utc)),
+            free_space_probe=self._validated_free_space,
             logger=self.logger,
         )
 
