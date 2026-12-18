@@ -389,22 +389,32 @@ class InPlaceBackupUpdater:
             inventory_callback=self.settings_inventory_callback,
         )
 
-    def _validate_anchor(self, record: InPlaceRecord) -> None:
-        if record.anchor_path is None:
+    def _validate_anchor_path(self, anchor_path: Path | None, anchor_slot: str | None) -> None:
+        if anchor_path is None:
             return
+        if anchor_slot not in {"A", "B"}:
+            raise InPlaceError("protected anchor slot identity is missing")
         from .durability import validate_tree
-        anchor = Path(record.anchor_path)
+
         try:
             self.storage_guard.validate()
-            self.storage_guard.validate_path_on_mount(anchor)
-            self._verify_generation(anchor, record.anchor_slot)
+            self.storage_guard.validate_path_on_mount(anchor_path)
+            self._verify_generation(anchor_path, anchor_slot)
             # This read-only descriptor walk rejects hardlinks, symlinks,
             # special files and nested mount boundaries. The anchor's durable
-            # marker was committed with a full fsync+syncfs barrier previously;
-            # re-fsyncing every payload on each run would add needless I/O.
-            validate_tree(anchor)
+            # marker was committed with a full fsync+syncfs barrier previously.
+            validate_tree(anchor_path)
         except Exception as exc:
-            raise InPlaceError(f"protected recovery anchor is unavailable or unsafe: {type(exc).__name__}") from exc
+            raise InPlaceError(
+                f"protected recovery anchor is unavailable or unsafe: {type(exc).__name__}"
+            ) from exc
+
+    def _validate_anchor(self, record: InPlaceRecord) -> None:
+        """Validate the protected anchor recorded in a persisted transaction."""
+        self._validate_anchor_path(
+            Path(record.anchor_path) if record.anchor_path is not None else None,
+            record.anchor_slot,
+        )
 
     def _writer_group_exists(self, record: InPlaceRecord) -> bool:
         if record.writer_pgid is None:
@@ -639,21 +649,8 @@ class InPlaceBackupUpdater:
             if anchor_slot == slot:
                 raise InPlaceError("scheduler selected the latest verified slot for overwrite")
             anchor_path = self._device_path(anchor_slot)
-            anchor_record = InPlaceRecord(
-                transaction_id=str(uuid4()),
-                target_slot=slot,
-                anchor_slot=anchor_slot,
-                device_udid=self.config.device_udid,
-                target_path=str(target_path),
-                anchor_path=str(anchor_path),
-                previous_generation_uuid=str(uuid4()),
-                candidate_generation_uuid=str(uuid4()),
-                full_backup=True,
-                phase="PREPARING",
-                started_at=now,
-            )
             try:
-                self._validate_anchor(anchor_record)
+                self._validate_anchor_path(anchor_path, anchor_slot)
             except InPlaceError as exc:
                 raise InPlaceError(f"no verified protected recovery anchor: {exc}") from exc
         else:
