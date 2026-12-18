@@ -18,7 +18,7 @@ from iphone_backup.verification import (
 
 
 def make_backup(path: Path, *, encrypted: bool = True) -> Path:
-    path.mkdir()
+    path.mkdir(parents=True, exist_ok=True)
     (path / "Status.plist").write_bytes(plistlib.dumps({
         "SnapshotState": "finished",
         "Date": datetime.now(timezone.utc),
@@ -187,7 +187,7 @@ def test_verifier_closes_in_memory_manifest_when_iteration_fails(
         device_udid="device-1", secret_tool="/usr/bin/secret-tool"
     ))
 
-    with pytest.raises(VerificationError, match="could not be iterated"):
+    with pytest.raises(VerificationError, match="manifest or payload audit failed"):
         verifier.verify(backup_path)
     with pytest.raises(sqlite3.ProgrammingError):
         connections[0].execute("SELECT 1")
@@ -289,7 +289,7 @@ def test_verifier_rejects_unfinished_status_plist(tmp_path: Path, monkeypatch: p
 def test_verifier_rejects_missing_manifest_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backup_path = make_backup(tmp_path / "backup")
     install_pyiosbackup(monkeypatch)
-    (backup_path / "01" / f"{1:040x}").unlink()
+    (backup_path / "00" / f"{1:040x}").unlink()
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
         lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
