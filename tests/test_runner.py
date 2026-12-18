@@ -196,7 +196,7 @@ def test_runner_keeps_slot_pending_when_phone_is_unavailable(
     assert FakeBackupTool.calls == []
 
 
-def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure(
+def test_runner_marks_interrupted_in_place_target_unavailable_on_tool_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
@@ -216,7 +216,9 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
-    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+    assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
+    assert (config.backup_root / "Backup-A" / ".iphone-backup-in-progress.json").is_file()
+    assert state.scheduler.last_success_at is None
 
 
 def test_runner_continues_backup_when_alert_channels_are_unconfigured(
