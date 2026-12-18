@@ -144,9 +144,9 @@ def test_pinned_log_handler_rotates_with_directory_fd_relative_renames(tmp_path:
     current = (state / "runner.log").read_text()
     first = (state / "runner.log.1").read_text()
     second = (state / "runner.log.2").read_text()
-    assert "record-07" in current
-    assert "record-06" in first
-    assert "record-05" in second
+    assert "record-07" in current and "record-06" in current
+    assert "record-05" in first and "record-04" in first
+    assert "record-03" in second and "record-02" in second
     assert not (state / "runner.log.3").exists()
 
 
