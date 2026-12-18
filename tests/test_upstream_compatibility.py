@@ -57,3 +57,18 @@ def test_pymobiledevice3_backup_command_exposes_required_options() -> None:
 
 def test_project_declares_the_test_extra_used_by_ci() -> None:
     assert "test" in _project_metadata()["optional-dependencies"]
+
+
+
+def test_runtime_and_test_locks_pin_every_installed_dependency() -> None:
+    root = Path(__file__).resolve().parents[1]
+    for lock_name in ("requirements-runtime.lock", "requirements-test.lock"):
+        lock_path = root / lock_name
+        assert lock_path.is_file()
+        for raw in lock_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            assert line.count("==") == 1, f"{lock_name} contains an unpinned dependency: {line}"
+            package, expected = line.split("==", 1)
+            assert version(package) == expected
