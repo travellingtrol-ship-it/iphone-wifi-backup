@@ -646,7 +646,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
     assert state.transaction is None
 
 
-def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
+def test_overdue_backup_alert_is_evaluated_when_ssd_identity_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
@@ -665,7 +665,7 @@ def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
         expected_revision=None,
     )
     alert_calls = []
-    runner.alerts.full_backup_age_alert = lambda when: alert_calls.append(when) or []
+    runner.alerts.backup_age_alert = lambda when: alert_calls.append(when) or []
     from iphone_backup.storage import StorageIdentityError
     class MissingSSD(FakeStorageGuard):
         def validate(self):
