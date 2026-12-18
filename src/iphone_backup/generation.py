@@ -254,8 +254,14 @@ def require_generation(
         raise GenerationError("generation slot does not match transaction intent")
     return marker
 
-def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_uuid: str,
-                  expected_transaction_id: str) -> None:
+def update_marker(
+    path: Path,
+    marker: GenerationMarker,
+    *,
+    expected_generation_uuid: str,
+    expected_transaction_id: str,
+    allow_identity_change: bool = False,
+) -> None:
     """Atomically update marker metadata through a pinned generation directory."""
     path = Path(path)
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -292,6 +298,13 @@ def update_marker(path: Path, marker: GenerationMarker, *, expected_generation_u
             or existing.transaction_id != expected_transaction_id
             or marker.slot is not existing.slot
             or marker.device_udid.casefold() != existing.device_udid.casefold()
+            or (
+                not allow_identity_change
+                and (
+                    marker.generation_uuid != existing.generation_uuid
+                    or marker.transaction_id != existing.transaction_id
+                )
+            )
         ):
             raise GenerationError("generation identity or device changed before marker replacement")
         payload = (json.dumps(marker.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode()
