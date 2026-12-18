@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .durability import atomic_write_json, open_directory_nofollow
 from .models import PersistentState
-from .monitor import GIB, assess_full_backup_age, assess_storage
+from .monitor import GIB, assess_backup_age, assess_storage
 from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
 
@@ -109,14 +109,14 @@ class AlertService:
             mode=0o600,
         )
 
-    def _record_event(self, now: datetime, *, storage_due: bool, full_due: bool) -> None:
+    def _record_event(self, now: datetime, *, storage_due: bool) -> None:
         def update(current: PersistentState) -> PersistentState:
             return PersistentState(
                 revision=current.revision,
                 scheduler=current.scheduler,
                 transaction=current.transaction,
                 last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
-                last_full_backup_alert_at=now if full_due else current.last_full_backup_alert_at,
+                last_full_backup_alert_at=current.last_full_backup_alert_at,
                 pending_settings_audit=current.pending_settings_audit,
             )
         self.state_store.update(update)
@@ -127,7 +127,7 @@ class AlertService:
         now: datetime,
         *,
         storage_due: bool,
-        full_due: bool,
+
     ):
         channels = self._channels_due_today(now)
         if not channels:
@@ -136,7 +136,7 @@ class AlertService:
         successful = {result.channel for result in results if result.delivered}
         if successful:
             self._record_channel_deliveries(now, successful)
-            self._record_event(now, storage_due=storage_due, full_due=full_due)
+            self._record_event(now, storage_due=storage_due)
         return results
 
     def daily_alert(self, free_bytes: int, now: datetime):
@@ -147,8 +147,8 @@ class AlertService:
             min_free_bytes=self.min_free_bytes,
             alert_free_bytes=self.alert_free_bytes,
         )
-        full_age = assess_full_backup_age(state, now, self.timezone_name)
-        if not storage.alert_due and not full_age.alert_due:
+        backup_age = assess_backup_age(state, now)
+        if not storage.alert_due and not backup_age.alert_due:
             return []
 
         parts = []
@@ -158,17 +158,14 @@ class AlertService:
                 f"Storage: {storage.reason}. Available space: {free_gib:.1f} GiB. "
                 f"The backup scheduler preserves the {self.min_free_bytes / GIB:g} GiB minimum reserve."
             )
-        if full_age.alert_due:
-            parts.append(
-                f"Full backup: {full_age.reason}. A successful full backup is required "
-                "to refresh the A/B recovery set."
-            )
+        if backup_age.alert_due:
+            parts.append(f"Backup age: {backup_age.reason}.")
         priority = 5 if free_bytes < self.min_free_bytes and storage.alert_due else 3
         return self._send(
             Notification("iPhone backup maintenance warning", "\n".join(parts), priority),
             now,
             storage_due=storage.alert_due,
-            full_due=full_age.alert_due,
+
         )
 
     def storage_alert(self, free_bytes: int, now: datetime):
@@ -189,21 +186,20 @@ class AlertService:
             ),
             now,
             storage_due=True,
-            full_due=False,
+
         )
 
-    def full_backup_age_alert(self, now: datetime):
+    def backup_age_alert(self, now: datetime):
         state = self.state_store.load()
-        assessment = assess_full_backup_age(state, now, self.timezone_name)
+        assessment = assess_backup_age(state, now)
         if not assessment.alert_due:
             return []
-        body = (
-            f"{assessment.reason}.\n"
-            "A successful full backup is required to refresh the A/B recovery set."
-        )
         return self._send(
-            Notification("iPhone backup full refresh overdue", body, 3),
+            Notification(
+                "iPhone backup overdue",
+                f"{assessment.reason}. A successful incremental or full backup resets this warning.",
+                3,
+            ),
             now,
             storage_due=False,
-            full_due=True,
         )
