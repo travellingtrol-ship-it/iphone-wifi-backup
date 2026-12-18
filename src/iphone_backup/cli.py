@@ -15,6 +15,8 @@ from .models import Slot
 from .runner import BackupRunner
 from .transaction import NeedsOperatorError, TransactionError
 from .restore import BackupRestorer, RestoreError
+from .retry import RetryStateStore, RetryStateError
+from .inplace import InPlaceJournalStore, InPlaceError
 from .state_store import StateStore
 from .storage import (
     StorageIdentityError, StorageGuard, StorageOperationError, available_bytes,
@@ -133,6 +135,32 @@ def _status(config: BackupConfig) -> int:
         "free_bytes": None,
     }
     try:
+        retry = RetryStateStore(config.state_directory / "retry-state.json").load()
+        result["retry"] = {
+            "attempts": retry.attempts,
+            "next_retry_at": retry.next_retry_at.isoformat() if retry.next_retry_at else None,
+            "last_failure_at": retry.last_failure_at.isoformat() if retry.last_failure_at else None,
+            "last_error": retry.last_error,
+            "failure_class": retry.failure_class,
+        }
+    except RetryStateError as exc:
+        result["retry_state_error"] = str(exc)
+    try:
+        in_place = InPlaceJournalStore(config.state_directory / "in-place-transaction.json").load()
+        result["in_place_transaction"] = (
+            {
+                "transaction_id": in_place.transaction_id,
+                "target_slot": in_place.target_slot,
+                "anchor_slot": in_place.anchor_slot,
+                "phase": in_place.phase,
+                "full_backup": in_place.full_backup,
+                "started_at": in_place.started_at.isoformat(),
+                "error": in_place.error,
+            } if in_place else None
+        )
+    except InPlaceError as exc:
+        result["in_place_journal_error"] = str(exc)
+    try:
         StorageGuard(config.storage_mountpoint, config.filesystem_uuid).validate()
         free_bytes = available_bytes(config.storage_mountpoint)
     except (StorageIdentityError, StorageOperationError, OSError):
@@ -197,6 +225,9 @@ def _run_exit_code(result: str) -> int:
         "postponed-low-space",
         "recovered:committed",
         "recovered:rolled_back",
+        "recovered:in-place-commit",
+        "retry-backoff",
+        "postponed-low-space-preflight",
     }:
         return 0
     if result.startswith("backup-complete:") and "settings-audit-pending" not in result:
