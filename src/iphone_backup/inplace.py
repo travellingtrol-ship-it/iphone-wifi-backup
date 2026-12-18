@@ -659,12 +659,16 @@ class InPlaceBackupUpdater:
             terminate_seconds=self.config.terminate_seconds,
             kill_reap_seconds=self.config.kill_reap_seconds,
             min_free_bytes=self.config.min_free_bytes,
+            log_directory=self.config.state_directory / "logs",
+            log_max_bytes=5 * 1024 * 1024,
+            log_keep=10,
         )
         backup_tool = PymobiledeviceBackupTool(
             tool_config,
             free_space_probe=lambda path: self.free_space_probe(path, now),
             on_started=writer_started,
             on_stopped=writer_stopped,
+            logger=self.logger,
         )
         try:
             backup_tool.run(slot_root, full=full, storage_mount=self.config.storage_mountpoint)
