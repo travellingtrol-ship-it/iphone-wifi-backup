@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -158,12 +159,27 @@ class BackupRunner:
             "finished_at": now.astimezone(timezone.utc).isoformat(),
             "manifest_sha256": manifest_sha256,
         }
-        tmp_path = backup_dir / ".backup-complete.json.tmp"
+        tmp_path = backup_dir / f".backup-complete.json.tmp.{uuid4().hex}"
+        data = json.dumps(payload).encode("utf-8")
+        fd = -1
         try:
-            with tmp_path.open("w", encoding="utf-8") as stream:
-                json.dump(payload, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(tmp_path, flags, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write while publishing completion receipt")
+                view = view[written:]
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
             os.replace(tmp_path, marker_path)
             dir_fd = os.open(backup_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
@@ -171,6 +187,11 @@ class BackupRunner:
             finally:
                 os.close(dir_fd)
         except OSError as exc:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 tmp_path.unlink()
             except OSError:
@@ -641,13 +662,24 @@ class BackupRunner:
             )
             inherited_marker = candidate_path / ".backup-complete.json"
             try:
-                inherited_marker.unlink()
+                inherited_info = inherited_marker.lstat()
             except FileNotFoundError:
-                pass
+                inherited_info = None
             except OSError as exc:
                 raise BackupToolError(
-                    f"could not remove inherited completion receipt: {exc}"
+                    f"could not inspect inherited completion receipt: {exc}"
                 ) from exc
+            if inherited_info is not None:
+                if not stat.S_ISREG(inherited_info.st_mode):
+                    raise BackupToolError(
+                        "inherited completion receipt is not a regular file"
+                    )
+                try:
+                    inherited_marker.unlink()
+                except OSError as exc:
+                    raise BackupToolError(
+                        f"could not remove inherited completion receipt: {exc}"
+                    ) from exc
             info_signature_before = self._info_plist_signature(candidate_path)
             self.transaction_manager.mark_writer_starting(transaction_id)
             writer_stopped = False
