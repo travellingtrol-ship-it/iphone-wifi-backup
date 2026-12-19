@@ -180,9 +180,12 @@ class BackupRunner:
             os.fsync(fd)
             os.close(fd)
             fd = -1
-            os.replace(tmp_path, marker_path)
-            dir_fd = os.open(backup_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            dir_fd = os.open(
+                backup_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
             try:
+                os.replace(tmp_path, marker_path)
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
@@ -643,9 +646,10 @@ class BackupRunner:
                 self.working_copy.build(active_path, candidate_path)
 
             # Validate the candidate directory before inspecting or removing an inherited receipt.
-            if candidate_path.exists():
-                if candidate_path.is_symlink() or not candidate_path.is_dir():
-                    raise BackupToolError("candidate backup path is not a real directory")
+            if candidate_path.is_symlink():
+                raise BackupToolError("candidate backup path is a symlink")
+            if candidate_path.exists() and not candidate_path.is_dir():
+                raise BackupToolError("candidate backup path is not a real directory")
 
             inherited_marker = candidate_path / ".backup-complete.json"
             try:
@@ -719,7 +723,7 @@ class BackupRunner:
             try:
                 manifest_fd = os.open(
                     manifest_db,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
                 )
                 manifest_info = os.fstat(manifest_fd)
                 if not stat.S_ISREG(manifest_info.st_mode):
@@ -728,7 +732,10 @@ class BackupRunner:
                     raise BackupToolError("Manifest.db must be a single-link file")
                 chunks: list[bytes] = []
                 while True:
-                    piece = os.read(manifest_fd, 1024 * 1024)
+                    try:
+                        piece = os.read(manifest_fd, 1024 * 1024)
+                    except InterruptedError:
+                        continue
                     if not piece:
                         break
                     chunks.append(piece)
