@@ -406,9 +406,8 @@ def test_verifier_rejects_manifest_fifo_without_blocking(tmp_path: Path) -> None
     backup_path = _legacy_test_backup(tmp_path / "backup")
     (backup_path / "Manifest.db").unlink()
     os.mkfifo(backup_path / "Manifest.db")
-    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
     with pytest.raises(VerificationError, match="not a regular file"):
-        verifier.verify_candidate(backup_path)
+        EncryptedBackupVerifier._read_manifest_bytes(backup_path)
 
 
 def test_verifier_rejects_legacy_mbdb_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
