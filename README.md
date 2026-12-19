@@ -76,10 +76,14 @@ iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
 If the old runner's schema-1 `state.json` still exists at the configured state location, add
 `--archive-legacy-state` to that command. The new runner validates the old scheduler timestamps,
 preserves the original file as `state.json.legacy.<id>`, and imports the last-success/full-backup
-history. It refuses to archive an unrecognized or corrupt journal. This option is only for a
-confirmed-stopped legacy runner; it does not stop the old systemd service for you.
+history. It refuses to archive an unrecognized or corrupt journal. Before initialization, stop and disable the legacy systemd timer and service, then independently
+confirm that no legacy backup writer process remains. The replacement does not stop or disable the
+old scheduler for you; `--confirm-writer-stopped` is an operator attestation, not an automatic
+process check of the legacy service.
 
-Initialization requires an explicit confirmation that the legacy writer has stopped. It validates the SSD identity, checks the A/B directory layout, decrypts and verifies any existing A/B generations, adds generation/durability markers, and creates the internal journal with a full A backup pending immediately. It does not replace or delete backup payload data. If initialization is interrupted, rerunning it revalidates the existing generations and completes the journal bootstrap.
+This option is only for a confirmed-stopped legacy runner.
+
+Initialization validates the SSD identity and the A/B directory layout, and verifies any existing A/B generations. Backups created before the completion-receipt requirement cannot be adopted — the verifier rejects them because they have no `.backup-complete.json`. To migrate from an older version: choose a new backup root (for example a new folder on the SSD), initialize the journal pointing at the new root, run one full backup, confirm it succeeds, and only then retire the old backup root. Initialization never deletes backup payload data.
 
 For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:
 

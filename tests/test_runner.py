@@ -1,5 +1,6 @@
 import shutil
 import json
+import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -41,6 +42,9 @@ class FakeVerifier:
     def open_backup(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return nullcontext(SimpleNamespace(iter_files=lambda: iter(())))
+
+    def verify_candidate(self, path, device_udid=None):
+        return self.verify(path, device_udid)
 
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
@@ -119,6 +123,21 @@ def make_config(tmp_path: Path) -> BackupConfig:
     )
 
 
+
+def write_completion_receipt(path: Path, device_udid: str) -> None:
+    digest = hashlib.sha256((path / "Manifest.db").read_bytes()).hexdigest()
+    (path / ".backup-complete.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": device_udid,
+            "finished_at": "2026-12-17T00:00:00+00:00",
+            "manifest_sha256": digest,
+        }),
+        encoding="utf-8",
+    )
+
+
 def make_runner(config: BackupConfig) -> BackupRunner:
     runner = BackupRunner(config)
     runner.notifications_configured = True
@@ -170,6 +189,12 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     active_b = config.backup_root / "Backup-B" / config.device_udid
     assert (active_a / ".iphone-backup-generation.json").is_file()
     assert (active_b / ".iphone-backup-generation.json").is_file()
+    receipt = json.loads((active_a / ".backup-complete.json").read_text(encoding="utf-8"))
+    assert receipt["schema"] == 1
+    assert receipt["writer_exit"] == 0
+    assert receipt["backup_udid"] == config.device_udid
+    assert isinstance(receipt["manifest_sha256"], str)
+    assert len(receipt["manifest_sha256"]) == 64
 
 
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
@@ -460,6 +485,17 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     (active / "Status.plist").write_bytes(b"status")
     (active / "preserve.bin").write_bytes(b"verified previous payload")
     previous_uuid = str(uuid4())
+    # Simulate an incremental working copy inheriting an old completion receipt.
+    (active / ".backup-complete.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": config.device_udid,
+            "finished_at": "2026-12-16T00:00:00+00:00",
+            "manifest_sha256": "0" * 64,
+        }),
+        encoding="utf-8",
+    )
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     write_marker(
         active,
@@ -493,6 +529,7 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
             self.on_started(987654)
         partial = Path(destination_parent) / self.config.device_udid
         partial.mkdir(parents=True)
+        assert not (partial / ".backup-complete.json").exists()
         (partial / "partial-payload").write_bytes(b"interrupted transfer")
         if self.on_stopped:
             self.on_stopped()
@@ -532,6 +569,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
             ("preserve.bin", f"slot-{slot.value}".encode()),
         ):
             (path / name).write_bytes(data)
+        write_completion_receipt(path, config.device_udid)
         payloads[slot] = (path, (path / "preserve.bin").read_bytes())
 
     result = runner.initialize_state(
@@ -588,6 +626,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
         ("preserve.bin", b"verified active payload"),
     ):
         (active / name).write_bytes(data)
+    write_completion_receipt(active, config.device_udid)
     previous_uuid = str(uuid4())
     write_marker(
         active,
@@ -893,6 +932,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         ("Status.plist", b"legacy-status"),
     ):
         (legacy_path / name).write_bytes(data)
+    write_completion_receipt(legacy_path, config.device_udid)
 
     runner.initialize_state(
         confirm_device_udid=config.device_udid,
@@ -966,3 +1006,82 @@ def test_low_space_during_transfer_sends_throttled_storage_warning(
 
     assert runner._validated_free_space(config.storage_mountpoint, now) == free
     assert alerts == [(free, now)]
+
+
+def test_completion_receipt_creation_does_not_follow_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    backup_dir = tmp_path / "candidate"
+    backup_dir.mkdir()
+    target = tmp_path / "protected-target"
+    target.write_bytes(b"must remain unchanged")
+    symlink_path = backup_dir / ".backup-complete.json.tmp.fixed"
+    symlink_path.symlink_to(target)
+    monkeypatch.setattr("iphone_backup.runner.uuid4", lambda: SimpleNamespace(hex="fixed"))
+
+    from iphone_backup.backup_tool import BackupToolError
+    with pytest.raises(BackupToolError, match="could not write completion receipt"):
+        runner._write_completion_marker(
+            backup_dir, config.device_udid, datetime.now(timezone.utc), "a" * 64
+        )
+
+    assert target.read_bytes() == b"must remain unchanged"
+    assert not symlink_path.is_symlink()
+
+
+def test_candidate_symlink_is_rejected_without_publishing_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    target = tmp_path / "symlink-target"
+
+    def symlink_run(self, destination_parent, *, full, storage_mount):
+        target.mkdir()
+        (target / "Info.plist").write_bytes(b"new-info")
+        (target / "Manifest.db").write_bytes(b"manifest-db")
+        (target / "Manifest.plist").write_bytes(b"manifest")
+        (target / "Status.plist").write_bytes(b"status")
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.symlink_to(target, target_is_directory=True)
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+
+    monkeypatch.setattr(FakeBackupTool, "run", symlink_run)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "failed"
+    assert target.is_dir()
+    assert not (target / ".backup-complete.json").exists()
+
+
+def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.backup_tool import BackupToolError
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        partial = Path(destination_parent) / self.config.device_udid
+        partial.mkdir(parents=True, exist_ok=True)
+        (partial / "Info.plist").write_bytes(b"partial-info")
+        (partial / "Manifest.db").write_bytes(b"partial-manifest")
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+        raise BackupToolError("simulated mid-transfer failure")
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "failed"
+    assert not list(config.backup_root.rglob(".backup-complete.json"))

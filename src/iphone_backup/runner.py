@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -144,6 +145,59 @@ class BackupRunner:
             return importlib.metadata.version("pymobiledevice3")
         except importlib.metadata.PackageNotFoundError as exc:
             raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
+
+    def _write_completion_marker(
+        self, backup_dir: Path, device_udid: str, now: datetime, manifest_sha256: str
+    ) -> None:
+        """Write the receipt proving this backup was produced by a writer that exited cleanly."""
+        import json
+        marker_path = backup_dir / ".backup-complete.json"
+        payload = {
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": device_udid,
+            "finished_at": now.astimezone(timezone.utc).isoformat(),
+            "manifest_sha256": manifest_sha256,
+        }
+        tmp_path = backup_dir / f".backup-complete.json.tmp.{uuid4().hex}"
+        data = json.dumps(payload).encode("utf-8")
+        fd = -1
+        try:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(tmp_path, flags, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write while publishing completion receipt")
+                view = view[written:]
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, marker_path)
+            dir_fd = os.open(backup_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise BackupToolError(f"could not write completion receipt: {exc}") from exc
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def _path_exists(self, path: Path) -> bool:
         try:
@@ -588,6 +642,32 @@ class BackupRunner:
             if not full:
                 self.working_copy.build(active_path, candidate_path)
 
+            # Validate the candidate directory before inspecting or removing an inherited receipt.
+            if candidate_path.exists():
+                if candidate_path.is_symlink() or not candidate_path.is_dir():
+                    raise BackupToolError("candidate backup path is not a real directory")
+
+            inherited_marker = candidate_path / ".backup-complete.json"
+            try:
+                inherited_info = inherited_marker.lstat()
+            except FileNotFoundError:
+                inherited_info = None
+            except OSError as exc:
+                raise BackupToolError(
+                    f"could not inspect inherited completion receipt: {exc}"
+                ) from exc
+            if inherited_info is not None:
+                if not stat.S_ISREG(inherited_info.st_mode):
+                    raise BackupToolError("inherited completion receipt is not a regular file")
+                if inherited_info.st_nlink != 1:
+                    raise BackupToolError("inherited completion receipt must be a single-link file")
+                try:
+                    inherited_marker.unlink()
+                except OSError as exc:
+                    raise BackupToolError(
+                        f"could not remove inherited completion receipt: {exc}"
+                    ) from exc
+
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
                 device_udid=device_directory_name,
@@ -623,12 +703,47 @@ class BackupRunner:
                 writer_stopped = False
                 raise
             except BackupToolError:
+                # Assumption: BackupToolError is raised by PymobiledeviceBackupTool.run only
+                # after the writer process has exited (see backup_tool.py).
                 writer_stopped = True
                 raise
 
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
+            candidate_evidence = self.verifier.verify_candidate(candidate_path, device_udid)
+
+            manifest_db = candidate_path / "Manifest.db"
+            import hashlib
+            manifest_fd = -1
+            try:
+                manifest_fd = os.open(
+                    manifest_db,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                manifest_info = os.fstat(manifest_fd)
+                if not stat.S_ISREG(manifest_info.st_mode):
+                    raise BackupToolError("Manifest.db is not a regular file")
+                if manifest_info.st_nlink != 1:
+                    raise BackupToolError("Manifest.db must be a single-link file")
+                chunks: list[bytes] = []
+                while True:
+                    piece = os.read(manifest_fd, 1024 * 1024)
+                    if not piece:
+                        break
+                    chunks.append(piece)
+                manifest_digest = hashlib.sha256(b"".join(chunks)).hexdigest()
+            except OSError as exc:
+                raise BackupToolError(f"cannot read Manifest.db for receipt: {exc}") from exc
+            finally:
+                if manifest_fd >= 0:
+                    os.close(manifest_fd)
+
+            self._write_completion_marker(
+                candidate_path, device_udid, datetime.now(timezone.utc), manifest_digest
+            )
+
+            # The strict verifier is authoritative after the receipt is published.
             evidence = self.verifier.verify(candidate_path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=candidate_uuid,

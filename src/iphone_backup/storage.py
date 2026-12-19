@@ -52,20 +52,21 @@ class StorageGuard:
             device_info = self.device_path.stat()
             if not stat.S_ISBLK(device_info.st_mode):
                 raise StorageIdentityError("configured UUID does not resolve to a block device")
-            mounted = self.mountpoint.stat()
         except StorageIdentityError:
             raise
         except OSError as exc:
             raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
-        mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
         expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
         mountpoint = str(self.mountpoint.resolve())
         filesystem_type = None
         mounted_source = None
         mount_fd = -1
+        opened_mount_device = None
         try:
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             mount_fd = os.open(self.mountpoint, flags)
+            opened_device = os.fstat(mount_fd).st_dev
+            opened_mount_device = (os.major(opened_device), os.minor(opened_device))
             visible_mount_id = mount_id_for_fd(mount_fd)
             with open("/proc/self/mountinfo", encoding="utf-8") as stream:
                 for line in stream:
@@ -106,9 +107,9 @@ class StorageGuard:
                 raise StorageIdentityError(
                     f"wrong Btrfs source mounted: expected {self.device_path}, found {mounted_source}"
                 )
-        elif mounted_device != expected_device:
+        elif opened_mount_device != expected_device:
             raise StorageIdentityError(
-                f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
+                f"wrong filesystem mounted: expected device {expected_device}, found {opened_mount_device}"
             )
         self._validated_mount_id = visible_mount_id
         return filesystem_type

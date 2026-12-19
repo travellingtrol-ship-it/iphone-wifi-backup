@@ -54,6 +54,7 @@ class LegacyGenerationAdopter:
             or os.path.ismount(path)
         ):
             raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+
         def revalidate_path_identity() -> None:
             try:
                 current = path.lstat()
@@ -145,10 +146,28 @@ class LegacyGenerationAdopter:
         return marker
 
     def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
+        # Check the receipt path directly so we do not depend on verifier
+        # exception wording.
+        receipt_path = path / ".backup-complete.json"
+        try:
+            receipt_info = receipt_path.lstat()
+        except FileNotFoundError:
+            raise AdoptionError(
+                "this backup was made before completion receipts were required. "
+                "It cannot be adopted automatically. Make a fresh backup or delete the old one."
+            )
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect legacy receipt: {exc}") from exc
+        if not stat.S_ISREG(receipt_info.st_mode) or receipt_info.st_nlink != 1:
+            raise AdoptionError(
+                "legacy backup completion receipt is not a regular single-link file"
+            )
         try:
             evidence = self.verifier(path, device_udid)
         except Exception as exc:
-            raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
+            raise AdoptionError(
+                f"legacy backup verification failed ({type(exc).__name__})"
+            ) from exc
         if not isinstance(evidence, VerificationEvidence):
             raise AdoptionError("legacy verifier returned invalid evidence")
         if (

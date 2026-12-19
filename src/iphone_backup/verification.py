@@ -1,11 +1,14 @@
 """Offline encrypted-backup verification using the GNOME Secret Service keyring."""
 from __future__ import annotations
 
+import hashlib
+import os
 import plistlib
 import shutil
 import sqlite3
 import stat
 import subprocess
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +41,7 @@ class EncryptedBackupVerifier:
     """Verify backup metadata and decrypt/iterate its manifest without exposing secrets."""
 
     REQUIRED_FILES = ("Status.plist", "Info.plist", "Manifest.plist", "Manifest.db")
+    COMPLETION_MARKER = ".backup-complete.json"
 
     def __init__(self, config: VerificationConfig):
         self.config = config
@@ -104,16 +108,127 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
-    @contextmanager
-    def open_backup(
-        self, backup_directory: Path, device_udid: str | None = None
-    ) -> Iterator[object]:
-        """Yield a decrypted backup whose plaintext manifest exists only in memory.
+    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> str:
+        """Completion proof: receipt written only after clean writer exit.
+        Returns the recorded manifest_sha256 so the caller can verify it."""
+        import json
+        marker_path = backup_directory / self.COMPLETION_MARKER
+        # The parent directory is trusted after open_backup validates it as a real directory.
+        fd = -1
+        try:
+            try:
+                fd = os.open(
+                    marker_path,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                )
+            except FileNotFoundError as exc:
+                raise VerificationError(
+                    "backup has no completion receipt; it may have been interrupted"
+                ) from exc
+            except OSError as exc:
+                raise VerificationError("cannot open backup completion receipt") from exc
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationError("backup completion receipt is not a regular file")
+            if info.st_nlink != 1:
+                raise VerificationError("backup completion receipt must be a single-link file")
+            if info.st_size > 65536:
+                raise VerificationError("backup completion receipt is unexpectedly large")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = os.read(fd, 65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+                if total > 65536:
+                    raise VerificationError("backup completion receipt is unexpectedly large")
+            raw = b"".join(chunks)
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
-        pyiosbackup 0.2.4 writes decrypted Manifest.db to a delete=False
-        temporary file. This adapter uses SQLite's in-memory deserialize API
-        instead, and closes the database connection on every exit path.
-        """
+        try:
+            marker = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise VerificationError("backup completion receipt is unreadable") from exc
+        if not isinstance(marker, dict):
+            raise VerificationError("backup completion receipt has an invalid structure")
+
+        schema = marker.get("schema")
+        if type(schema) is not int or schema != 1:
+            raise VerificationError("backup completion receipt has an unsupported schema")
+
+        writer_exit = marker.get("writer_exit")
+        if type(writer_exit) is not int or writer_exit != 0:
+            raise VerificationError("backup writer did not exit cleanly")
+
+        if str(marker.get("backup_udid", "")).casefold() != expected_udid.casefold():
+            raise VerificationError("backup completion receipt is for a different iPhone")
+
+        finished_raw = marker.get("finished_at")
+        if not isinstance(finished_raw, str) or not finished_raw:
+            raise VerificationError("backup completion receipt is missing its finish time")
+        try:
+            finished_at = datetime.fromisoformat(finished_raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise VerificationError("backup completion receipt has an invalid finish time") from exc
+        if finished_at.tzinfo is None or finished_at.utcoffset() is None:
+            raise VerificationError("backup completion receipt finish time must be timezone-aware")
+        if finished_at > datetime.now(timezone.utc) + timedelta(seconds=60):
+            raise VerificationError("backup completion receipt finish time is in the future")
+
+        digest = marker.get("manifest_sha256")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            raise VerificationError("backup completion receipt has an invalid manifest digest")
+        return digest
+
+    @staticmethod
+    def _read_manifest_bytes(backup_directory: Path) -> bytes:
+        manifest_path = backup_directory / "Manifest.db"
+        manifest_fd = -1
+        try:
+            manifest_fd = os.open(
+                manifest_path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            manifest_info = os.fstat(manifest_fd)
+            if not stat.S_ISREG(manifest_info.st_mode):
+                raise VerificationError("backup Manifest.db is not a regular file")
+            if manifest_info.st_nlink != 1:
+                raise VerificationError("backup Manifest.db must be a single-link file")
+            manifest_chunks: list[bytes] = []
+            while True:
+                piece = os.read(manifest_fd, 1024 * 1024)
+                if not piece:
+                    break
+                manifest_chunks.append(piece)
+            return b"".join(manifest_chunks)
+        except VerificationError:
+            raise
+        except OSError as exc:
+            raise VerificationError("backup Manifest.db is unreadable") from exc
+        finally:
+            if manifest_fd >= 0:
+                os.close(manifest_fd)
+
+    @contextmanager
+    def _open_candidate(
+        self,
+        backup_directory: Path,
+        device_udid: str | None = None,
+        *,
+        manifest_bytes: bytes | None = None,
+    ) -> Iterator[object]:
+        """Open and decrypt a candidate without requiring a completion receipt."""
         backup_directory = Path(backup_directory)
         expected_udid = device_udid or self.config.device_udid
         if expected_udid.casefold() != self.config.device_udid.casefold():
@@ -133,6 +248,8 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"cannot inspect backup metadata: {name}") from exc
             if not stat.S_ISREG(info.st_mode):
                 raise VerificationError(f"backup metadata is not a regular file: {name}")
+            if info.st_nlink != 1:
+                raise VerificationError(f"backup metadata must be a single-link file: {name}")
         if missing:
             raise VerificationError(f"backup is missing required files: {', '.join(missing)}")
 
@@ -144,9 +261,15 @@ class EncryptedBackupVerifier:
         if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
             raise VerificationError("backup Info.plist does not identify the expected iPhone")
         status = self._load_plist(backup_directory / "Status.plist")
+        if status.get("SnapshotState") != "finished":
+            raise VerificationError("backup snapshot is not marked finished")
+
+        if manifest_bytes is None:
+            manifest_bytes = self._read_manifest_bytes(backup_directory)
 
         password = self._password()
         manifest_db = None
+        connection = None
         try:
             from packaging.version import Version
             from pyiosbackup.backup import Backup
@@ -158,7 +281,7 @@ class EncryptedBackupVerifier:
             parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
             keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
             if parsed_manifest.product_version > Version("10.2"):
-                decrypted = (backup_directory / "Manifest.db").read_bytes()
+                decrypted = manifest_bytes
                 if parsed_manifest.is_encrypted:
                     decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
                 connection = self._new_manifest_connection()
@@ -174,6 +297,7 @@ class EncryptedBackupVerifier:
                     manifest_db._conn = connection
                 except BaseException:
                     connection.close()
+                    connection = None
                     raise
             else:
                 manifest_db = ManifestDbMbdb.from_path(
@@ -184,15 +308,18 @@ class EncryptedBackupVerifier:
             if backup.target_identifier.casefold() != expected_udid.casefold():
                 raise VerificationError("decrypted backup manifest identifies a different iPhone")
         except VerificationError:
-            connection = getattr(manifest_db, "_conn", None)
-            if connection is not None:
+            db_connection = getattr(manifest_db, "_conn", None)
+            if db_connection is not None:
+                db_connection.close()
+            elif connection is not None:
                 connection.close()
             raise
         except Exception as exc:
-            connection = getattr(manifest_db, "_conn", None)
-            if connection is not None:
+            db_connection = getattr(manifest_db, "_conn", None)
+            if db_connection is not None:
+                db_connection.close()
+            elif connection is not None:
                 connection.close()
-            # Avoid propagating library exception text that might include sensitive metadata.
             raise VerificationError(
                 f"encrypted manifest could not be decrypted ({type(exc).__name__})"
             ) from exc
@@ -200,9 +327,60 @@ class EncryptedBackupVerifier:
         try:
             yield backup
         finally:
-            connection = getattr(manifest_db, "_conn", None)
-            if connection is not None:
+            db_connection = getattr(manifest_db, "_conn", None)
+            if db_connection is not None:
+                db_connection.close()
+            elif connection is not None:
                 connection.close()
+
+    @contextmanager
+    def open_backup(
+        self, backup_directory: Path, device_udid: str | None = None
+    ) -> Iterator[object]:
+        """Yield a decrypted backup whose plaintext manifest exists only in memory."""
+        backup_directory = Path(backup_directory)
+        expected_udid = device_udid or self.config.device_udid
+        if expected_udid.casefold() != self.config.device_udid.casefold():
+            raise VerificationError("requested device identity differs from verifier configuration")
+        if not backup_directory.is_dir() or backup_directory.is_symlink():
+            raise VerificationError("backup directory is missing or is not a real directory")
+        expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+        manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
+        actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+        if actual_digest != expected_manifest_digest:
+            raise VerificationError("backup completion receipt does not match Manifest.db contents")
+        with self._open_candidate(
+            backup_directory, device_udid, manifest_bytes=manifest_bytes_for_digest
+        ) as backup:
+            yield backup
+
+    def verify_candidate(
+        self, backup_directory: Path, device_udid: str | None = None
+    ) -> VerificationEvidence:
+        """Verify a candidate backup before its receipt exists.
+
+        Skips the completion receipt requirement and the manifest digest
+        binding (the receipt is written only after this method succeeds).
+        Everything else — required files, encryption flag, device identity,
+        SnapshotState == finished, decryptability, non-empty manifest — is
+        enforced exactly as in verify().
+        """
+        try:
+            with self._open_candidate(backup_directory, device_udid) as backup:
+                file_count = sum(1 for _ in backup.iter_files())
+        except VerificationError:
+            raise
+        except Exception as exc:
+            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
+        if file_count <= 0:
+            raise VerificationError("decrypted backup manifest contains no files")
+        return VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc),
+            file_count=file_count,
+            manifest_ok=True,
+            details="Candidate manifest verified before receipt; payload not audited.",
+        )
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""

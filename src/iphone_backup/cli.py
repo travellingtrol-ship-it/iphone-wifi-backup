@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify":
         try:
             return _verify(config, Slot(args.slot))
-        except (StorageIdentityError, VerificationError) as exc:
+        except (StorageIdentityError, StorageOperationError, VerificationError) as exc:
             print(f"Verification failed: {exc}")
             return 1
     if args.command == "restore":
