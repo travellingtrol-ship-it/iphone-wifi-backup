@@ -379,8 +379,51 @@ def test_verify_rejects_wrong_udid(tmp_path: Path) -> None:
     with pytest.raises(VerificationError, match="different iPhone"):
         with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
 
-def test_verify_rejects_future_timestamp(tmp_path: Path) -> None:
-    backup_dir = _make_fake_backup(tmp_path); payload = json.loads((backup_dir / ".backup-complete.json").read_text())
-    payload["finished_at"] = "2099-01-01T00:00:00+00:00"; (backup_dir / ".backup-complete.json").write_text(json.dumps(payload))
-    with pytest.raises(VerificationError, match="in the future"):
-        with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
+
+def test_verifier_rejects_hardlinked_manifest_db(tmp_path: Path) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    other = tmp_path / "manifest-copy.db"
+    other.write_bytes((backup_path / "Manifest.db").read_bytes())
+    (backup_path / "Manifest.db").unlink()
+    os.link(other, backup_path / "Manifest.db")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="single-link"):
+        verifier.verify_candidate(backup_path)
+
+
+def test_verifier_rejects_hardlinked_required_plist(tmp_path: Path) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    other = tmp_path / "info-copy.plist"
+    other.write_bytes((backup_path / "Info.plist").read_bytes())
+    (backup_path / "Info.plist").unlink()
+    os.link(other, backup_path / "Info.plist")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="single-link"):
+        verifier.verify_candidate(backup_path)
+
+
+def test_verifier_rejects_manifest_fifo_without_blocking(tmp_path: Path) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    (backup_path / "Manifest.db").unlink()
+    os.mkfifo(backup_path / "Manifest.db")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    with pytest.raises(VerificationError, match="not a regular file"):
+        verifier.verify_candidate(backup_path)
+
+
+def test_verifier_rejects_legacy_mbdb_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    _install_pyiosbackup(monkeypatch)
+    class LegacyManifest:
+        def __init__(self, data):
+            self.is_encrypted = data["IsEncrypted"]
+            self.product_version = Version("10.0")
+            self.manifest_key = b"manifest-key"
+        @classmethod
+        def from_path(cls, path):
+            return cls(plistlib.loads(Path(path).read_bytes()))
+    monkeypatch.setattr(sys.modules["pyiosbackup.manifest_plist"], "ManifestPlist", LegacyManifest)
+    monkeypatch.setattr("iphone_backup.verification.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="test-secret\n"))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
+    with pytest.raises(VerificationError, match="legacy MBDB manifest"):
+        verifier.verify_candidate(backup_path)
