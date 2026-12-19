@@ -145,7 +145,9 @@ class BackupRunner:
         except importlib.metadata.PackageNotFoundError as exc:
             raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
 
-    def _write_completion_marker(self, backup_dir: Path, device_udid: str, now: datetime) -> None:
+    def _write_completion_marker(
+        self, backup_dir: Path, device_udid: str, now: datetime, manifest_sha256: str
+    ) -> None:
         """Write the receipt proving this backup was produced by a writer that exited cleanly."""
         import json
         marker_path = backup_dir / ".backup-complete.json"
@@ -154,6 +156,7 @@ class BackupRunner:
             "writer_exit": 0,
             "backup_udid": device_udid,
             "finished_at": now.astimezone(timezone.utc).isoformat(),
+            "manifest_sha256": manifest_sha256,
         }
         tmp_path = backup_dir / ".backup-complete.json.tmp"
         try:
@@ -162,6 +165,11 @@ class BackupRunner:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp_path, marker_path)
+            dir_fd = os.open(backup_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         except OSError as exc:
             try:
                 tmp_path.unlink()
@@ -631,6 +639,15 @@ class BackupRunner:
                 ),
                 on_stopped=lambda: self.transaction_manager.mark_writer_stopped(transaction_id),
             )
+            inherited_marker = candidate_path / ".backup-complete.json"
+            try:
+                inherited_marker.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise BackupToolError(
+                    f"could not remove inherited completion receipt: {exc}"
+                ) from exc
             info_signature_before = self._info_plist_signature(candidate_path)
             self.transaction_manager.mark_writer_starting(transaction_id)
             writer_stopped = False
@@ -643,7 +660,15 @@ class BackupRunner:
                     raise BackupToolError(
                         "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
                     )
-                self._write_completion_marker(candidate_path, device_udid, datetime.now(timezone.utc))
+                manifest_db = candidate_path / "Manifest.db"
+                import hashlib
+                try:
+                    manifest_digest = hashlib.sha256(manifest_db.read_bytes()).hexdigest()
+                except OSError as exc:
+                    raise BackupToolError(f"cannot read Manifest.db for receipt: {exc}") from exc
+                self._write_completion_marker(
+                    candidate_path, device_udid, datetime.now(timezone.utc), manifest_digest
+                )
             except ShutdownIncompleteError:
                 writer_stopped = False
                 raise
