@@ -119,7 +119,10 @@ class EncryptedBackupVerifier:
             try:
                 fd = os.open(
                     marker_path,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
                 )
             except FileNotFoundError as exc:
                 raise VerificationError(
@@ -134,9 +137,17 @@ class EncryptedBackupVerifier:
                 raise VerificationError("backup completion receipt must be a single-link file")
             if info.st_size > 65536:
                 raise VerificationError("backup completion receipt is unexpectedly large")
-            raw = os.read(fd, 65537)
-            if len(raw) > 65536:
-                raise VerificationError("backup completion receipt is unexpectedly large")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = os.read(fd, 65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+                if total > 65536:
+                    raise VerificationError("backup completion receipt is unexpectedly large")
+            raw = b"".join(chunks)
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -239,7 +250,7 @@ class EncryptedBackupVerifier:
             parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
             keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
             if parsed_manifest.product_version > Version("10.2"):
-                decrypted = (backup_directory / "Manifest.db").read_bytes()
+                decrypted = manifest_bytes_for_digest
                 if parsed_manifest.is_encrypted:
                     decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
                 connection = self._new_manifest_connection()
