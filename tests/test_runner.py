@@ -460,6 +460,17 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     (active / "Status.plist").write_bytes(b"status")
     (active / "preserve.bin").write_bytes(b"verified previous payload")
     previous_uuid = str(uuid4())
+    # Simulate an incremental working copy inheriting an old completion receipt.
+    (active / ".backup-complete.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": config.device_udid,
+            "finished_at": "2026-12-16T00:00:00+00:00",
+            "manifest_sha256": "0" * 64,
+        }),
+        encoding="utf-8",
+    )
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     write_marker(
         active,
@@ -493,6 +504,7 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
             self.on_started(987654)
         partial = Path(destination_parent) / self.config.device_udid
         partial.mkdir(parents=True)
+        assert not (partial / ".backup-complete.json").exists()
         (partial / "partial-payload").write_bytes(b"interrupted transfer")
         if self.on_stopped:
             self.on_stopped()
