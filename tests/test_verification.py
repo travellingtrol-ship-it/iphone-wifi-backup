@@ -308,9 +308,12 @@ def test_verifier_rejects_empty_keyring_result(tmp_path: Path, monkeypatch: pyte
     with pytest.raises(VerificationError, match="empty backup password"): verifier.verify(backup_path)
 
 def test_verifier_rejects_missing_metadata(tmp_path: Path) -> None:
-    backup_path = tmp_path / "backup"; backup_path.mkdir()
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    (backup_path / "Info.plist").unlink()
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
     with pytest.raises(VerificationError, match="missing required files"):
-        EncryptedBackupVerifier(VerificationConfig(device_udid="device-1")).verify(backup_path)
+        with verifier.open_backup(backup_path):
+            pass
 
 def test_verifier_rejects_wrong_device_identity(tmp_path: Path) -> None:
     backup_path = _legacy_test_backup(tmp_path / "backup")
