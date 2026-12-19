@@ -221,6 +221,7 @@ def test_adoption_rejects_receipt_with_mutated_manifest_digest(tmp_path: Path) -
     receipt = json.loads(marker.read_text(encoding="utf-8"))
     receipt["manifest_sha256"] = "0" * 64
     marker.write_text(json.dumps(receipt), encoding="utf-8")
-    adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier)
-    with pytest.raises(AdoptionError, match="verification failed \(VerificationError\)"):
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier.verify)
+    with pytest.raises(AdoptionError, match=r"verification failed \(VerificationError\)"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
