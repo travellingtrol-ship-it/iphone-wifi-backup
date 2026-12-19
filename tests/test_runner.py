@@ -1015,8 +1015,6 @@ def test_completion_receipt_creation_does_not_follow_symlink(
 def test_candidate_symlink_is_rejected_without_publishing_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from iphone_backup.backup_tool import BackupToolError
-
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
