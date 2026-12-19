@@ -1000,4 +1000,4 @@ def test_completion_receipt_creation_does_not_follow_symlink(
         )
 
     assert target.read_bytes() == b"must remain unchanged"
-    assert symlink_path.is_symlink()
+    assert not symlink_path.is_symlink()
