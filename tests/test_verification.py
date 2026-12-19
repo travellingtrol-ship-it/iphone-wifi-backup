@@ -169,3 +169,16 @@ def test_verify_rejects_symlink_receipt(tmp_path: Path) -> None:
     with pytest.raises(VerificationError):
         verifier.open_backup(backup_dir).__enter__()
 
+
+
+def test_verify_rejects_manifest_modified_after_receipt(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    conn = sqlite3.connect(backup_dir / "Manifest.db")
+    conn.execute("INSERT INTO Files (fileID) VALUES ('extra')")
+    conn.commit()
+    conn.close()
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+    with pytest.raises(VerificationError, match="does not match Manifest.db"):
+        verifier.open_backup(backup_dir).__enter__()
