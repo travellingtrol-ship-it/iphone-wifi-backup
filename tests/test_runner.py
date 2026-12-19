@@ -1154,3 +1154,20 @@ def test_runner_round_trip_real_verifier_checks_committed_receipt(tmp_path: Path
     evidence = verifier.verify(committed, config.device_udid)
     assert evidence.manifest_ok is True
     assert evidence.file_count == 1
+
+
+def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    def dangling_run(self, destination_parent, *, full, storage_mount):
+        candidate = Path(destination_parent) / self.config.device_udid
+        candidate.symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+    monkeypatch.setattr(FakeBackupTool, "run", dangling_run)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result == "failed"
+    assert not list(config.backup_root.rglob(".backup-complete.json"))
