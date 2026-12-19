@@ -213,14 +213,10 @@ def test_adoption_rejects_hardlinked_completion_receipt(tmp_path: Path) -> None:
 
 
 def test_adoption_rejects_receipt_with_mutated_manifest_digest(tmp_path: Path) -> None:
-    from iphone_backup.verification import VerificationError
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
     root = tmp_path / "ssd"
     root.mkdir()
     path = legacy_backup(root)
-    def verifier(directory, udid):
-        receipt = json.loads((directory / ".backup-complete.json").read_text(encoding="utf-8"))
-        assert receipt["manifest_sha256"] != hashlib.sha256((directory / "Manifest.db").read_bytes()).hexdigest()
-        raise VerificationError("completion receipt does not match Manifest.db contents")
     marker = path / ".backup-complete.json"
     receipt = json.loads(marker.read_text(encoding="utf-8"))
     receipt["manifest_sha256"] = "0" * 64
