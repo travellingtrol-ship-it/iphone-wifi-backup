@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,11 +25,20 @@ def evidence(count=2):
     )
 
 
-def legacy_backup(root: Path) -> Path:
+def legacy_backup(root: Path, device_udid: str = "device-1") -> Path:
     path = root / "Backup-A" / "device-1"
     path.mkdir(parents=True)
-    (path / "Manifest.db").write_bytes(b"manifest")
+    manifest = b"manifest"
+    (path / "Manifest.db").write_bytes(manifest)
     (path / "payload").write_bytes(b"payload")
+    receipt = {
+        "schema": 1,
+        "writer_exit": 0,
+        "backup_udid": device_udid,
+        "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    (path / ".backup-complete.json").write_text(json.dumps(receipt), encoding="utf-8")
     return path
 
 
