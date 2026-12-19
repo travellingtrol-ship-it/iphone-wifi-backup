@@ -1,5 +1,6 @@
 import shutil
 import json
+import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -119,6 +120,21 @@ def make_config(tmp_path: Path) -> BackupConfig:
         min_free_bytes=1,
         alert_free_bytes=100 * 1024**3,
         notifications=NotificationConfig(),
+    )
+
+
+
+def write_completion_receipt(path: Path, device_udid: str) -> None:
+    digest = hashlib.sha256((path / "Manifest.db").read_bytes()).hexdigest()
+    (path / ".backup-complete.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "writer_exit": 0,
+            "backup_udid": device_udid,
+            "finished_at": "2026-12-17T00:00:00+00:00",
+            "manifest_sha256": digest,
+        }),
+        encoding="utf-8",
     )
 
 
@@ -553,6 +569,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
             ("preserve.bin", f"slot-{slot.value}".encode()),
         ):
             (path / name).write_bytes(data)
+        write_completion_receipt(path, config.device_udid)
         payloads[slot] = (path, (path / "preserve.bin").read_bytes())
 
     result = runner.initialize_state(
@@ -609,6 +626,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
         ("preserve.bin", b"verified active payload"),
     ):
         (active / name).write_bytes(data)
+    write_completion_receipt(active, config.device_udid)
     previous_uuid = str(uuid4())
     write_marker(
         active,
@@ -914,6 +932,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         ("Status.plist", b"legacy-status"),
     ):
         (legacy_path / name).write_bytes(data)
+    write_completion_receipt(legacy_path, config.device_udid)
 
     runner.initialize_state(
         confirm_device_udid=config.device_udid,
