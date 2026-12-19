@@ -1,6 +1,8 @@
 """Offline encrypted-backup verification using the GNOME Secret Service keyring."""
 from __future__ import annotations
 
+import hashlib
+import os
 import plistlib
 import shutil
 import sqlite3
@@ -105,32 +107,76 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
-    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> None:
-        """Completion proof: a receipt written only after the backup writer exited cleanly."""
+    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> str:
+        """Completion proof: receipt written only after clean writer exit.
+        Returns the recorded manifest_sha256 so the caller can verify it."""
         import json
+        from datetime import datetime
+
         marker_path = backup_directory / self.COMPLETION_MARKER
+        fd = -1
         try:
-            info = marker_path.lstat()
-        except FileNotFoundError as exc:
-            raise VerificationError(
-                "backup has no completion receipt; it may have been interrupted"
-            ) from exc
-        except OSError as exc:
-            raise VerificationError("cannot inspect backup completion receipt") from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise VerificationError("backup completion receipt is not a regular file")
+            try:
+                fd = os.open(
+                    marker_path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+            except FileNotFoundError as exc:
+                raise VerificationError(
+                    "backup has no completion receipt; it may have been interrupted"
+                ) from exc
+            except OSError as exc:
+                raise VerificationError("cannot open backup completion receipt") from exc
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationError("backup completion receipt is not a regular file")
+            if info.st_nlink != 1:
+                raise VerificationError("backup completion receipt must be a single-link file")
+            if info.st_size > 65536:
+                raise VerificationError("backup completion receipt is unexpectedly large")
+            raw = os.read(fd, 65537)
+            if len(raw) > 65536:
+                raise VerificationError("backup completion receipt is unexpectedly large")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
         try:
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            marker = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
             raise VerificationError("backup completion receipt is unreadable") from exc
         if not isinstance(marker, dict):
             raise VerificationError("backup completion receipt has an invalid structure")
-        if marker.get("writer_exit") != 0:
+
+        schema = marker.get("schema")
+        if type(schema) is not int or schema != 1:
+            raise VerificationError("backup completion receipt has an unsupported schema")
+
+        writer_exit = marker.get("writer_exit")
+        if type(writer_exit) is not int or writer_exit != 0:
             raise VerificationError("backup writer did not exit cleanly")
+
         if str(marker.get("backup_udid", "")).casefold() != expected_udid.casefold():
             raise VerificationError("backup completion receipt is for a different iPhone")
-        if not isinstance(marker.get("finished_at"), str):
+
+        finished_raw = marker.get("finished_at")
+        if not isinstance(finished_raw, str) or not finished_raw:
             raise VerificationError("backup completion receipt is missing its finish time")
+        try:
+            finished_at = datetime.fromisoformat(finished_raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise VerificationError("backup completion receipt has an invalid finish time") from exc
+        if finished_at.tzinfo is None or finished_at.utcoffset() is None:
+            raise VerificationError("backup completion receipt finish time must be timezone-aware")
+
+        digest = marker.get("manifest_sha256")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+        ):
+            raise VerificationError("backup completion receipt has an invalid manifest digest")
+        return digest
 
     @contextmanager
     def open_backup(
@@ -174,7 +220,11 @@ class EncryptedBackupVerifier:
         status = self._load_plist(backup_directory / "Status.plist")
         if status.get("SnapshotState") != "finished":
             raise VerificationError("backup snapshot is not marked finished")
-        self._require_completion_marker(backup_directory, expected_udid)
+        expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+        manifest_bytes_for_digest = (backup_directory / "Manifest.db").read_bytes()
+        actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+        if actual_digest != expected_manifest_digest:
+            raise VerificationError("backup completion receipt does not match Manifest.db contents")
 
         password = self._password()
         manifest_db = None
