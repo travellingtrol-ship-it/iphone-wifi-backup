@@ -349,7 +349,7 @@ def test_verify_candidate_passes_without_receipt(tmp_path: Path, monkeypatch: py
     backup_dir = _make_fake_backup(tmp_path); (backup_dir / ".backup-complete.json").unlink()
     _install_pyiosbackup(monkeypatch)
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="test-secret\n"))
-    evidence = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).verify_candidate(backup_dir, "00008110-001234567890001E")
+    evidence = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E", secret_tool="/usr/bin/secret-tool")).verify_candidate(backup_dir, "00008110-001234567890001E")
     assert evidence.level is VerificationLevel.ENCRYPTED_MANIFEST and evidence.file_count == 3
 
 def test_verify_still_requires_receipt(tmp_path: Path) -> None:
