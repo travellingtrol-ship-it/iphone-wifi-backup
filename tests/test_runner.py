@@ -978,3 +978,26 @@ def test_low_space_during_transfer_sends_throttled_storage_warning(
 
     assert runner._validated_free_space(config.storage_mountpoint, now) == free
     assert alerts == [(free, now)]
+
+
+def test_completion_receipt_creation_does_not_follow_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    backup_dir = tmp_path / "candidate"
+    backup_dir.mkdir()
+    target = tmp_path / "protected-target"
+    target.write_bytes(b"must remain unchanged")
+    symlink_path = backup_dir / ".backup-complete.json.tmp.fixed"
+    symlink_path.symlink_to(target)
+    monkeypatch.setattr("iphone_backup.runner.uuid4", lambda: SimpleNamespace(hex="fixed"))
+
+    from iphone_backup.backup_tool import BackupToolError
+    with pytest.raises(BackupToolError, match="could not write completion receipt"):
+        runner._write_completion_marker(
+            backup_dir, config.device_udid, datetime.now(timezone.utc), "a" * 64
+        )
+
+    assert target.read_bytes() == b"must remain unchanged"
+    assert symlink_path.is_symlink()
