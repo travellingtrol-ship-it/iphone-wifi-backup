@@ -168,4 +168,4 @@ def test_verify_rejects_symlink_receipt(tmp_path: Path) -> None:
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
     with pytest.raises(VerificationError):
         verifier.open_backup(backup_dir).__enter__()
-\n
+
