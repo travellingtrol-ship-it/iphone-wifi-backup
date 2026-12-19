@@ -170,3 +170,61 @@ def test_adoption_mismatch_keeps_marker_incomplete_and_can_be_retried(tmp_path: 
     adopted = adopter.adopt(path, slot=Slot.A, device_udid="device-1")
     assert adopted.durability is not None
     assert adopted.verification.file_count == 2
+
+
+def test_adoption_rejects_missing_completion_receipt(tmp_path: Path) -> None:
+    from iphone_backup.verification import VerificationError
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    (path / ".backup-complete.json").unlink()
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+    with pytest.raises(AdoptionError, match="no completion receipt"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_rejects_symlink_completion_receipt(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    marker = path / ".backup-complete.json"
+    target = tmp_path / "receipt-target.json"
+    target.write_bytes(marker.read_bytes())
+    marker.unlink()
+    marker.symlink_to(target)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+    with pytest.raises(AdoptionError, match="not a regular single-link file"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_rejects_hardlinked_completion_receipt(tmp_path: Path) -> None:
+    import os
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    marker = path / ".backup-complete.json"
+    target = tmp_path / "receipt-target.json"
+    target.write_bytes(marker.read_bytes())
+    marker.unlink()
+    os.link(target, marker)
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+    with pytest.raises(AdoptionError, match="not a regular single-link file"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+def test_adoption_rejects_receipt_with_mutated_manifest_digest(tmp_path: Path) -> None:
+    from iphone_backup.verification import VerificationError
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    def verifier(directory, udid):
+        receipt = json.loads((directory / ".backup-complete.json").read_text(encoding="utf-8"))
+        assert receipt["manifest_sha256"] != hashlib.sha256((directory / "Manifest.db").read_bytes()).hexdigest()
+        raise VerificationError("completion receipt does not match Manifest.db contents")
+    marker = path / ".backup-complete.json"
+    receipt = json.loads(marker.read_text(encoding="utf-8"))
+    receipt["manifest_sha256"] = "0" * 64
+    marker.write_text(json.dumps(receipt), encoding="utf-8")
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier)
+    with pytest.raises(AdoptionError, match="verification failed \(VerificationError\)"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
