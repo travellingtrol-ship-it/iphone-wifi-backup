@@ -1153,7 +1153,7 @@ def test_runner_round_trip_real_verifier_checks_committed_receipt(tmp_path: Path
     committed = config.backup_root / "Backup-A" / config.device_udid
     evidence = verifier.verify(committed, config.device_udid)
     assert evidence.manifest_ok is True
-    assert evidence.file_count == 1
+    assert evidence.file_count == 2
 
 
 def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
