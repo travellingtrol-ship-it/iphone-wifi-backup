@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import plistlib
 import sqlite3
 from pathlib import Path
@@ -25,17 +27,22 @@ def _write_completion_marker(
     *,
     writer_exit: int = 0,
     udid: str = "00008110-001234567890001E",
+    manifest_sha256: str | None = None,
 ) -> None:
+    if manifest_sha256 is None:
+        manifest_sha256 = hashlib.sha256(
+            (backup_dir / "Manifest.db").read_bytes()
+        ).hexdigest()
     payload = {
         "schema": 1,
         "writer_exit": writer_exit,
         "backup_udid": udid,
         "finished_at": "2026-12-18T00:00:00+00:00",
+        "manifest_sha256": manifest_sha256,
     }
     (backup_dir / ".backup-complete.json").write_text(
         json.dumps(payload), encoding="utf-8"
     )
-
 
 def _make_fake_backup(tmp_path: Path, *, snapshot_state: str | None = "finished") -> Path:
     backup_dir = tmp_path / "backup"
@@ -110,3 +117,55 @@ def test_verify_rejects_failed_writer_exit(tmp_path: Path) -> None:
     )
     with pytest.raises(VerificationError, match="did not exit cleanly"):
         verifier.open_backup(backup_dir).__enter__()
+
+def test_verify_rejects_boolean_writer_exit(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    payload = json.loads((backup_dir / ".backup-complete.json").read_text())
+    payload["writer_exit"] = False
+    (backup_dir / ".backup-complete.json").write_text(json.dumps(payload))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="did not exit cleanly"):
+        verifier.open_backup(backup_dir).__enter__()
+
+
+def test_verify_rejects_missing_schema(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    payload = json.loads((backup_dir / ".backup-complete.json").read_text())
+    payload.pop("schema")
+    (backup_dir / ".backup-complete.json").write_text(json.dumps(payload))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="schema"):
+        verifier.open_backup(backup_dir).__enter__()
+
+
+def test_verify_rejects_naive_timestamp(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    payload = json.loads((backup_dir / ".backup-complete.json").read_text())
+    payload["finished_at"] = "2026-12-18T00:00:00"
+    (backup_dir / ".backup-complete.json").write_text(json.dumps(payload))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="timezone-aware"):
+        verifier.open_backup(backup_dir).__enter__()
+
+
+def test_verify_rejects_digest_mismatch(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    payload = json.loads((backup_dir / ".backup-complete.json").read_text())
+    payload["manifest_sha256"] = "0" * 64
+    (backup_dir / ".backup-complete.json").write_text(json.dumps(payload))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="does not match Manifest.db"):
+        verifier.open_backup(backup_dir).__enter__()
+
+
+def test_verify_rejects_symlink_receipt(tmp_path: Path) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    marker = backup_dir / ".backup-complete.json"
+    real = tmp_path / "real-marker.json"
+    real.write_text(marker.read_text())
+    marker.unlink()
+    marker.symlink_to(real)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError):
+        verifier.open_backup(backup_dir).__enter__()
+\n
