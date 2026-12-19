@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +108,45 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
+    @staticmethod
+    def _load_plist_safe(path: Path) -> dict:
+        fd = -1
+        try:
+            try:
+                fd = os.open(
+                    path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+                )
+            except FileNotFoundError as exc:
+                raise VerificationError(f"backup metadata is missing: {path.name}") from exc
+            except OSError as exc:
+                raise VerificationError(f"cannot open backup metadata: {path.name}") from exc
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise VerificationError(f"backup metadata is not a regular file: {path.name}")
+            if info.st_nlink != 1:
+                raise VerificationError(f"backup metadata must be a single-link file: {path.name}")
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    piece = os.read(fd, 65536)
+                except InterruptedError:
+                    continue
+                if not piece:
+                    break
+                chunks.append(piece)
+            raw = b"".join(chunks)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        try:
+            value = plistlib.loads(raw)
+        except (plistlib.InvalidFileException, ValueError) as exc:
+            raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
+        if not isinstance(value, dict):
+            raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
+        return value
+
     def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> str:
         """Completion proof: receipt written only after clean writer exit.
         Returns the recorded manifest_sha256 so the caller can verify it."""
@@ -140,7 +179,10 @@ class EncryptedBackupVerifier:
             chunks: list[bytes] = []
             total = 0
             while True:
-                piece = os.read(fd, 65536)
+                try:
+                    piece = os.read(fd, 65536)
+                except InterruptedError:
+                    continue
                 if not piece:
                     break
                 chunks.append(piece)
@@ -179,9 +221,6 @@ class EncryptedBackupVerifier:
             raise VerificationError("backup completion receipt has an invalid finish time") from exc
         if finished_at.tzinfo is None or finished_at.utcoffset() is None:
             raise VerificationError("backup completion receipt finish time must be timezone-aware")
-        if finished_at > datetime.now(timezone.utc) + timedelta(seconds=60):
-            raise VerificationError("backup completion receipt finish time is in the future")
-
         digest = marker.get("manifest_sha256")
         if (
             not isinstance(digest, str)
@@ -198,7 +237,7 @@ class EncryptedBackupVerifier:
         try:
             manifest_fd = os.open(
                 manifest_path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
             )
             manifest_info = os.fstat(manifest_fd)
             if not stat.S_ISREG(manifest_info.st_mode):
@@ -207,7 +246,10 @@ class EncryptedBackupVerifier:
                 raise VerificationError("backup Manifest.db must be a single-link file")
             manifest_chunks: list[bytes] = []
             while True:
-                piece = os.read(manifest_fd, 1024 * 1024)
+                try:
+                    piece = os.read(manifest_fd, 1024 * 1024)
+                except InterruptedError:
+                    continue
                 if not piece:
                     break
                 manifest_chunks.append(piece)
@@ -253,14 +295,14 @@ class EncryptedBackupVerifier:
         if missing:
             raise VerificationError(f"backup is missing required files: {', '.join(missing)}")
 
-        manifest = self._load_plist(backup_directory / "Manifest.plist")
+        manifest = self._load_plist_safe(backup_directory / "Manifest.plist")
         if manifest.get("IsEncrypted") is not True:
             raise VerificationError("backup manifest does not declare encryption enabled")
-        info = self._load_plist(backup_directory / "Info.plist")
+        info = self._load_plist_safe(backup_directory / "Info.plist")
         backup_udid = info.get("Unique Identifier") or info.get("Target Identifier")
         if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
             raise VerificationError("backup Info.plist does not identify the expected iPhone")
-        status = self._load_plist(backup_directory / "Status.plist")
+        status = self._load_plist_safe(backup_directory / "Status.plist")
         if status.get("SnapshotState") != "finished":
             raise VerificationError("backup snapshot is not marked finished")
 
@@ -274,35 +316,33 @@ class EncryptedBackupVerifier:
             from packaging.version import Version
             from pyiosbackup.backup import Backup
             from pyiosbackup.keybag import Keybag
-            from pyiosbackup.manifest_dbs.mbdb import ManifestDbMbdb
             from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
             from pyiosbackup.manifest_plist import ManifestPlist
 
             parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
-            keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
-            if parsed_manifest.product_version > Version("10.2"):
-                decrypted = manifest_bytes
-                if parsed_manifest.is_encrypted:
-                    decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
-                connection = self._new_manifest_connection()
-                connection.row_factory = sqlite3.Row
-                try:
-                    if not hasattr(connection, "deserialize"):
-                        raise VerificationError(
-                            "Python SQLite lacks in-memory database deserialization; refusing plaintext disk fallback"
-                        )
-                    connection.deserialize(decrypted)
-                    manifest_db = ManifestDbSqlite3.__new__(ManifestDbSqlite3)
-                    manifest_db.path = backup_directory / "Manifest.db"
-                    manifest_db._conn = connection
-                except BaseException:
-                    connection.close()
-                    connection = None
-                    raise
-            else:
-                manifest_db = ManifestDbMbdb.from_path(
-                    backup_directory / ManifestDbMbdb.NAME, parsed_manifest, keybag
+            if parsed_manifest.product_version <= Version("10.2"):
+                raise VerificationError(
+                    "backup format uses the legacy MBDB manifest; only SQLite manifest backups are supported"
                 )
+            keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
+            decrypted = manifest_bytes
+            if parsed_manifest.is_encrypted:
+                decrypted = keybag.decrypt(decrypted, parsed_manifest.manifest_key)
+            connection = self._new_manifest_connection()
+            connection.row_factory = sqlite3.Row
+            try:
+                if not hasattr(connection, "deserialize"):
+                    raise VerificationError(
+                        "Python SQLite lacks in-memory database deserialization; refusing plaintext disk fallback"
+                    )
+                connection.deserialize(decrypted)
+                manifest_db = ManifestDbSqlite3.__new__(ManifestDbSqlite3)
+                manifest_db.path = backup_directory / "Manifest.db"
+                manifest_db._conn = connection
+            except BaseException:
+                connection.close()
+                connection = None
+                raise
 
             backup = Backup(backup_directory, manifest_db, parsed_manifest, status, info, keybag)
             if backup.target_identifier.casefold() != expected_udid.casefold():
