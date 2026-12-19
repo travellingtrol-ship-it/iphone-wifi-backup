@@ -42,6 +42,9 @@ class FakeVerifier:
         assert device_udid == self.config.device_udid
         return nullcontext(SimpleNamespace(iter_files=lambda: iter(())))
 
+    def verify_candidate(self, path, device_udid=None):
+        return self.verify(path, device_udid)
+
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return VerificationEvidence(
@@ -170,6 +173,12 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     active_b = config.backup_root / "Backup-B" / config.device_udid
     assert (active_a / ".iphone-backup-generation.json").is_file()
     assert (active_b / ".iphone-backup-generation.json").is_file()
+    receipt = json.loads((active_a / ".backup-complete.json").read_text(encoding="utf-8"))
+    assert receipt["schema"] == 1
+    assert receipt["writer_exit"] == 0
+    assert receipt["backup_udid"] == config.device_udid
+    assert isinstance(receipt["manifest_sha256"], str)
+    assert len(receipt["manifest_sha256"]) == 64
 
 
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
@@ -1001,3 +1010,61 @@ def test_completion_receipt_creation_does_not_follow_symlink(
 
     assert target.read_bytes() == b"must remain unchanged"
     assert not symlink_path.is_symlink()
+
+
+def test_candidate_symlink_is_rejected_without_publishing_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.backup_tool import BackupToolError
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    target = tmp_path / "symlink-target"
+
+    def symlink_run(self, destination_parent, *, full, storage_mount):
+        target.mkdir()
+        (target / "Info.plist").write_bytes(b"new-info")
+        (target / "Manifest.db").write_bytes(b"manifest-db")
+        (target / "Manifest.plist").write_bytes(b"manifest")
+        (target / "Status.plist").write_bytes(b"status")
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.symlink_to(target, target_is_directory=True)
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+
+    monkeypatch.setattr(FakeBackupTool, "run", symlink_run)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "failed"
+    assert target.is_dir()
+    assert not (target / ".backup-complete.json").exists()
+
+
+def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.backup_tool import BackupToolError
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+
+    def failing_run(self, destination_parent, *, full, storage_mount):
+        partial = Path(destination_parent) / self.config.device_udid
+        partial.mkdir(parents=True, exist_ok=True)
+        (partial / "Info.plist").write_bytes(b"partial-info")
+        (partial / "Manifest.db").write_bytes(b"partial-manifest")
+        if self.on_started:
+            self.on_started(987654)
+        if self.on_stopped:
+            self.on_stopped()
+        raise BackupToolError("simulated mid-transfer failure")
+
+    monkeypatch.setattr(FakeBackupTool, "run", failing_run)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result == "failed"
+    assert not list(config.backup_root.rglob(".backup-complete.json"))
