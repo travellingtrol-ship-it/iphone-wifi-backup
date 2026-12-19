@@ -1129,7 +1129,7 @@ def test_runner_round_trip_real_verifier_checks_committed_receipt(tmp_path: Path
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=config.device_udid))
     @contextmanager
     def open_candidate(path, device_udid=None, *, manifest_bytes=None):
-        yield SimpleNamespace(iter_files=lambda: iter([object()]))
+        yield SimpleNamespace(iter_files=lambda: iter([object(), object()]))
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     runner.verifier = verifier
     def valid_writer(self, destination_parent, *, full, storage_mount):
