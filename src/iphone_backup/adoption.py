@@ -153,8 +153,10 @@ class LegacyGenerationAdopter:
             receipt_info = receipt_path.lstat()
         except FileNotFoundError:
             raise AdoptionError(
-                "this backup was made before completion receipts were required. "
-                "It cannot be adopted automatically. Make a fresh backup or delete the old one."
+                "this backup has no completion receipt and cannot be adopted automatically. "
+                "If it is a pre-receipt legacy backup, choose a new backup root and new state directory, "
+                "initialize, run one full backup, then retire the old root. "
+                "If it is a new backup whose receipt was lost, discard it and start again."
             )
         except OSError as exc:
             raise AdoptionError(f"cannot inspect legacy receipt: {exc}") from exc
