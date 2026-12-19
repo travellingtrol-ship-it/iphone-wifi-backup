@@ -1076,8 +1076,6 @@ def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
         (partial / "Manifest.db").write_bytes(b"partial-manifest")
         if self.on_started:
             self.on_started(987654)
-        if self.on_stopped:
-            self.on_stopped()
         raise BackupToolError("simulated mid-transfer failure")
 
     monkeypatch.setattr(FakeBackupTool, "run", failing_run)
@@ -1085,3 +1083,74 @@ def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
 
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
+
+
+def test_runner_verify_candidate_failure_does_not_publish_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from iphone_backup.verification import VerificationError
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    def reject_candidate(path, device_udid=None):
+        raise VerificationError("candidate rejected")
+    monkeypatch.setattr(runner.verifier, "verify_candidate", reject_candidate)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result == "failed"
+    assert not list(config.backup_root.rglob(".backup-complete.json"))
+
+
+def test_runner_verifies_candidate_before_writing_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    calls = []
+    original_verify = runner.verifier.verify_candidate
+    original_write = runner._write_completion_marker
+    def verify_candidate(path, device_udid=None):
+        calls.append("verify_candidate")
+        return original_verify(path, device_udid)
+    def write_receipt(*args, **kwargs):
+        calls.append("write_receipt")
+        return original_write(*args, **kwargs)
+    monkeypatch.setattr(runner.verifier, "verify_candidate", verify_candidate)
+    monkeypatch.setattr(runner, "_write_completion_marker", write_receipt)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result.startswith("backup-complete:A:full")
+    assert calls == ["verify_candidate", "write_receipt"]
+
+
+def test_runner_round_trip_real_verifier_checks_committed_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import plistlib
+    import sqlite3
+    from contextlib import contextmanager
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=config.device_udid))
+    @contextmanager
+    def open_candidate(path, device_udid=None, *, manifest_bytes=None):
+        yield SimpleNamespace(iter_files=lambda: iter([object()]))
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    runner.verifier = verifier
+    def valid_writer(self, destination_parent, *, full, storage_mount):
+        if self.on_started:
+            self.on_started(987654)
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.mkdir(parents=True, exist_ok=True)
+        (device_path / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True, "Version": "17.0"}))
+        (device_path / "Info.plist").write_bytes(plistlib.dumps({"Unique Identifier": self.config.device_udid, "Target Identifier": self.config.device_udid}))
+        (device_path / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+        db = sqlite3.connect(device_path / "Manifest.db")
+        db.execute("CREATE TABLE Files (fileID TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO Files (fileID) VALUES ('one')")
+        db.commit()
+        db.close()
+        if self.on_stopped:
+            self.on_stopped()
+    monkeypatch.setattr(FakeBackupTool, "run", valid_writer)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result.startswith("backup-complete:A:full")
+    committed = config.backup_root / "Backup-A" / config.device_udid
+    evidence = verifier.verify(committed, config.device_udid)
+    assert evidence.manifest_ok is True
+    assert evidence.file_count == 1
