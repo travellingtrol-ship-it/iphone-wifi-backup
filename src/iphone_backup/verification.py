@@ -315,19 +315,10 @@ class EncryptedBackupVerifier:
         if manifest_bytes is None:
             manifest_bytes = self._read_manifest_bytes(backup_directory)
 
-        from packaging.version import Version
-        try:
-            product_version = Version(manifest["Lockdown"]["ProductVersion"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise VerificationError("backup manifest has an invalid product version") from exc
-        if product_version <= Version("10.2"):
-            raise VerificationError(
-                "backup format uses the legacy MBDB manifest; only SQLite manifest backups are supported"
-            )
-
         manifest_db = None
         connection = None
         try:
+            from packaging.version import Version
             from pyiosbackup.backup import Backup
             from pyiosbackup.keybag import Keybag
             from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
@@ -335,6 +326,10 @@ class EncryptedBackupVerifier:
 
             # Reuse descriptor-pinned plist data; never reopen Manifest.plist by path.
             parsed_manifest = ManifestPlist(manifest)
+            if parsed_manifest.product_version <= Version("10.2"):
+                raise VerificationError(
+                    "backup format uses the legacy MBDB manifest; only SQLite manifest backups are supported"
+                )
             password = self._password()
             keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
             decrypted = manifest_bytes
