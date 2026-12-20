@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import xml.parsers.expat
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -98,17 +99,6 @@ class EncryptedBackupVerifier:
         return password
 
     @staticmethod
-    def _load_plist(path: Path) -> dict:
-        try:
-            with path.open("rb") as stream:
-                value = plistlib.load(stream)
-        except (OSError, plistlib.InvalidFileException, ValueError) as exc:
-            raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
-        if not isinstance(value, dict):
-            raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
-        return value
-
-    @staticmethod
     def _load_plist_safe(path: Path) -> dict:
         fd = -1
         try:
@@ -130,18 +120,27 @@ class EncryptedBackupVerifier:
             while True:
                 try:
                     piece = os.read(fd, 65536)
+                except BlockingIOError as exc:
+                    raise VerificationError("unexpected EAGAIN reading regular file") from exc
                 except InterruptedError:
                     continue
                 if not piece:
                     break
                 chunks.append(piece)
             raw = b"".join(chunks)
+        except VerificationError:
+            raise
+        except OSError as exc:
+            raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
         finally:
             if fd >= 0:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
         try:
             value = plistlib.loads(raw)
-        except (plistlib.InvalidFileException, ValueError) as exc:
+        except (plistlib.InvalidFileException, ValueError, xml.parsers.expat.ExpatError) as exc:
             raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
         if not isinstance(value, dict):
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
@@ -181,6 +180,8 @@ class EncryptedBackupVerifier:
             while True:
                 try:
                     piece = os.read(fd, 65536)
+                except BlockingIOError as exc:
+                    raise VerificationError("unexpected EAGAIN reading regular file") from exc
                 except InterruptedError:
                     continue
                 if not piece:
@@ -248,6 +249,8 @@ class EncryptedBackupVerifier:
             while True:
                 try:
                     piece = os.read(manifest_fd, 1024 * 1024)
+                except BlockingIOError as exc:
+                    raise VerificationError("unexpected EAGAIN reading regular file") from exc
                 except InterruptedError:
                     continue
                 if not piece:
@@ -293,7 +296,10 @@ class EncryptedBackupVerifier:
             if info.st_nlink != 1:
                 raise VerificationError(f"backup metadata must be a single-link file: {name}")
         if missing:
-            raise VerificationError(f"backup is missing required files: {', '.join(missing)}")
+            message = f"backup is missing required files: {', '.join(missing)}"
+            if "Manifest.db" in missing:
+                message += "; old MBDB-format backups (iOS <= 10.2) are not supported"
+            raise VerificationError(message)
 
         manifest = self._load_plist_safe(backup_directory / "Manifest.plist")
         if manifest.get("IsEncrypted") is not True:
@@ -309,7 +315,6 @@ class EncryptedBackupVerifier:
         if manifest_bytes is None:
             manifest_bytes = self._read_manifest_bytes(backup_directory)
 
-        password = self._password()
         manifest_db = None
         connection = None
         try:
@@ -319,11 +324,13 @@ class EncryptedBackupVerifier:
             from pyiosbackup.manifest_dbs.sqlite3 import ManifestDbSqlite3
             from pyiosbackup.manifest_plist import ManifestPlist
 
-            parsed_manifest = ManifestPlist.from_path(backup_directory / "Manifest.plist")
+            # Reuse descriptor-pinned plist data; never reopen Manifest.plist by path.
+            parsed_manifest = ManifestPlist(manifest)
             if parsed_manifest.product_version <= Version("10.2"):
                 raise VerificationError(
                     "backup format uses the legacy MBDB manifest; only SQLite manifest backups are supported"
                 )
+            password = self._password()
             keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
             decrypted = manifest_bytes
             if parsed_manifest.is_encrypted:
