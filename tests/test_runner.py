@@ -1118,7 +1118,7 @@ def test_runner_verifies_candidate_before_writing_receipt(tmp_path: Path, monkey
     assert calls == ["verify_candidate", "write_receipt"]
 
 
-def test_runner_round_trip_real_verifier_checks_committed_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import plistlib
     import sqlite3
     from contextlib import contextmanager
@@ -1171,3 +1171,64 @@ def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pyt
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
+
+
+def test_open_candidate_uses_descriptor_loaded_manifest_plist_without_reopening_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real _open_candidate path; only keybag decryption is stubbed."""
+    import plistlib
+    import sqlite3
+    from pyiosbackup.keybag import Keybag
+    from pyiosbackup.manifest_plist import ManifestPlist
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+
+    device_udid = "0123456789abcdef0123456789abcdef01234567"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    manifest_data = {
+        "IsEncrypted": True,
+        "BackupKeyBag": b"test-keybag",
+        "ManifestKey": b"test-manifest-key",
+        "Lockdown": {"ProductVersion": "17.0"},
+    }
+    (backup_dir / "Manifest.plist").write_bytes(plistlib.dumps(manifest_data))
+    (backup_dir / "Info.plist").write_bytes(
+        plistlib.dumps({"Unique Identifier": device_udid, "Target Identifier": device_udid})
+    )
+    (backup_dir / "Status.plist").write_bytes(
+        plistlib.dumps({"SnapshotState": "finished"})
+    )
+    database = sqlite3.connect(":memory:")
+    database.execute("CREATE TABLE Files (fileID TEXT PRIMARY KEY)")
+    serialized_database = database.serialize()
+    database.close()
+    (backup_dir / "Manifest.db").write_bytes(serialized_database)
+
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
+    monkeypatch.setattr(verifier, "_password", lambda: "test-password")
+    monkeypatch.setattr(
+        ManifestPlist,
+        "from_path",
+        staticmethod(lambda path: pytest.fail("Manifest.plist was reopened by pathname")),
+    )
+    captured = {}
+
+    class FakeKeybag:
+        def decrypt(self, ciphertext, manifest_key):
+            assert manifest_key == b"test-manifest-key"
+            return serialized_database
+
+    def fake_from_manifest(cls, parsed_manifest, password):
+        captured["manifest"] = parsed_manifest
+        captured["password"] = password
+        return FakeKeybag()
+
+    monkeypatch.setattr(Keybag, "from_manifest", classmethod(fake_from_manifest))
+
+    with verifier._open_candidate(backup_dir, device_udid) as backup:
+        assert backup.target_identifier == device_udid
+
+    assert captured["password"] == "test-password"
+    assert isinstance(captured["manifest"], ManifestPlist)
+    assert captured["manifest"]._plist_data == manifest_data
