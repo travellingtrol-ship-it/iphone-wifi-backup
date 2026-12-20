@@ -489,6 +489,41 @@ def test_mbdb_version_rejected_before_password_lookup(tmp_path: Path, monkeypatc
         plistlib.dumps({"SnapshotState": "finished"})
     )
     (backup_dir / "Manifest.db").write_bytes(b"not-used")
+    import sys
+    import types
+    from packaging.version import Version
+
+    class FakeManifestPlist:
+        def __init__(self, data):
+            self._data = data
+
+        @property
+        def product_version(self):
+            return Version(self._data["Lockdown"]["ProductVersion"])
+
+        @property
+        def is_encrypted(self):
+            return self._data["IsEncrypted"]
+
+    package = types.ModuleType("pyiosbackup")
+    package.__path__ = []
+    backup_module = types.ModuleType("pyiosbackup.backup")
+    backup_module.Backup = object
+    keybag_module = types.ModuleType("pyiosbackup.keybag")
+    keybag_module.Keybag = object
+    manifest_dbs_module = types.ModuleType("pyiosbackup.manifest_dbs")
+    manifest_dbs_module.__path__ = []
+    sqlite_module = types.ModuleType("pyiosbackup.manifest_dbs.sqlite3")
+    sqlite_module.ManifestDbSqlite3 = object
+    manifest_plist_module = types.ModuleType("pyiosbackup.manifest_plist")
+    manifest_plist_module.ManifestPlist = FakeManifestPlist
+    monkeypatch.setitem(sys.modules, "pyiosbackup", package)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.backup", backup_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.keybag", keybag_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_dbs", manifest_dbs_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_dbs.sqlite3", sqlite_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_plist", manifest_plist_module)
+
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
     monkeypatch.setattr(
         verifier, "_password",
