@@ -1179,9 +1179,68 @@ def test_open_candidate_uses_descriptor_loaded_manifest_plist_without_reopening_
     """Exercise the real _open_candidate path; only keybag decryption is stubbed."""
     import plistlib
     import sqlite3
-    from pyiosbackup.keybag import Keybag
-    from pyiosbackup.manifest_plist import ManifestPlist
+    import sys
+    import types
+    from packaging.version import Version
     from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+
+    # The clean-rebuild CI job intentionally omits production dependencies.
+    # Stub only pyiosbackup's adapter classes; filesystem reads and SQLite
+    # deserialization in _open_candidate remain real.
+    class FakeManifestPlist:
+        def __init__(self, data):
+            self._plist_data = data
+
+        @property
+        def is_encrypted(self):
+            return self._plist_data["IsEncrypted"]
+
+        @property
+        def product_version(self):
+            return Version(self._plist_data["Lockdown"]["ProductVersion"])
+
+        @property
+        def keybag(self):
+            return self._plist_data["BackupKeyBag"]
+
+        @property
+        def manifest_key(self):
+            return self._plist_data["ManifestKey"]
+
+    class FakeKeybag:
+        def decrypt(self, ciphertext, manifest_key):
+            assert manifest_key == b"test-manifest-key"
+            return serialized_database
+
+    class FakeBackup:
+        def __init__(self, path, manifest_db, manifest_plist, status, info, keybag):
+            self.target_identifier = info["Target Identifier"]
+
+    class FakeManifestDbSqlite3:
+        pass
+
+    package = types.ModuleType("pyiosbackup")
+    package.__path__ = []
+    backup_module = types.ModuleType("pyiosbackup.backup")
+    backup_module.Backup = FakeBackup
+    keybag_module = types.ModuleType("pyiosbackup.keybag")
+    keybag_module.Keybag = types.SimpleNamespace(
+        from_manifest=lambda parsed_manifest, password: (
+            captured.update(manifest=parsed_manifest, password=password) or FakeKeybag()
+        )
+    )
+    manifest_dbs_module = types.ModuleType("pyiosbackup.manifest_dbs")
+    manifest_dbs_module.__path__ = []
+    sqlite_module = types.ModuleType("pyiosbackup.manifest_dbs.sqlite3")
+    sqlite_module.ManifestDbSqlite3 = FakeManifestDbSqlite3
+    manifest_plist_module = types.ModuleType("pyiosbackup.manifest_plist")
+    manifest_plist_module.ManifestPlist = FakeManifestPlist
+    monkeypatch.setitem(sys.modules, "pyiosbackup", package)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.backup", backup_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.keybag", keybag_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_dbs", manifest_dbs_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_dbs.sqlite3", sqlite_module)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.manifest_plist", manifest_plist_module)
 
     device_udid = "0123456789abcdef0123456789abcdef01234567"
     backup_dir = tmp_path / "backup"
@@ -1207,28 +1266,11 @@ def test_open_candidate_uses_descriptor_loaded_manifest_plist_without_reopening_
 
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
     monkeypatch.setattr(verifier, "_password", lambda: "test-password")
-    monkeypatch.setattr(
-        ManifestPlist,
-        "from_path",
-        staticmethod(lambda path: pytest.fail("Manifest.plist was reopened by pathname")),
-    )
     captured = {}
-
-    class FakeKeybag:
-        def decrypt(self, ciphertext, manifest_key):
-            assert manifest_key == b"test-manifest-key"
-            return serialized_database
-
-    def fake_from_manifest(cls, parsed_manifest, password):
-        captured["manifest"] = parsed_manifest
-        captured["password"] = password
-        return FakeKeybag()
-
-    monkeypatch.setattr(Keybag, "from_manifest", classmethod(fake_from_manifest))
 
     with verifier._open_candidate(backup_dir, device_udid) as backup:
         assert backup.target_identifier == device_udid
 
     assert captured["password"] == "test-password"
-    assert isinstance(captured["manifest"], ManifestPlist)
+    assert isinstance(captured["manifest"], FakeManifestPlist)
     assert captured["manifest"]._plist_data == manifest_data
