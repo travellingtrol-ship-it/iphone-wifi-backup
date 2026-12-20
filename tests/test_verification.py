@@ -426,3 +426,74 @@ def test_verifier_rejects_legacy_mbdb_manifest(tmp_path: Path, monkeypatch: pyte
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
     with pytest.raises(VerificationError, match="legacy MBDB manifest"):
         verifier.verify_candidate(backup_path)
+
+
+def test_truncated_xml_plist_is_normalized_to_verification_error(tmp_path: Path) -> None:
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+    path = tmp_path / "Manifest.plist"
+    path.write_bytes(b"<?xml version='1.0'?><plist><dict><key>broken</key>")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    with pytest.raises(VerificationError, match="metadata is unreadable"):
+        verifier._load_plist_safe(path)
+
+
+def test_nonblocking_plist_read_eagain_is_normalized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.verification as verification
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+    path = tmp_path / "Info.plist"
+    path.write_bytes(b"regular plist")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    monkeypatch.setattr(verification.os, "read", lambda *args: (_ for _ in ()).throw(BlockingIOError()))
+    with pytest.raises(VerificationError, match="unexpected EAGAIN"):
+        verifier._load_plist_safe(path)
+
+
+def test_missing_manifest_db_reports_unsupported_mbdb_hint(tmp_path: Path) -> None:
+    import plistlib
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+    device_udid = "0123456789abcdef0123456789abcdef01234567"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    (backup_dir / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True}))
+    (backup_dir / "Info.plist").write_bytes(
+        plistlib.dumps({"Unique Identifier": device_udid})
+    )
+    (backup_dir / "Status.plist").write_bytes(
+        plistlib.dumps({"SnapshotState": "finished"})
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
+    with pytest.raises(VerificationError, match="MBDB-format backups"):
+        with verifier._open_candidate(backup_dir, device_udid):
+            pass
+
+
+def test_mbdb_version_rejected_before_password_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import plistlib
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+
+    device_udid = "0123456789abcdef0123456789abcdef01234567"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    (backup_dir / "Manifest.plist").write_bytes(
+        plistlib.dumps({"IsEncrypted": True, "Lockdown": {"ProductVersion": "10.2"}})
+    )
+    (backup_dir / "Info.plist").write_bytes(
+        plistlib.dumps({"Unique Identifier": device_udid})
+    )
+    (backup_dir / "Status.plist").write_bytes(
+        plistlib.dumps({"SnapshotState": "finished"})
+    )
+    (backup_dir / "Manifest.db").write_bytes(b"not-used")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
+    monkeypatch.setattr(
+        verifier, "_password",
+        lambda: pytest.fail("password lookup must not occur for unsupported MBDB backups"),
+    )
+    with pytest.raises(VerificationError, match="legacy MBDB"):
+        with verifier._open_candidate(backup_dir, device_udid):
+            pass
