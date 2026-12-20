@@ -159,10 +159,16 @@ class BackupRunner:
             "finished_at": now.astimezone(timezone.utc).isoformat(),
             "manifest_sha256": manifest_sha256,
         }
-        tmp_path = backup_dir / f".backup-complete.json.tmp.{uuid4().hex}"
+        tmp_name = f".backup-complete.json.tmp.{uuid4().hex}"
+        marker_name = ".backup-complete.json"
         data = json.dumps(payload).encode("utf-8")
+        dir_fd = -1
         fd = -1
         try:
+            dir_fd = os.open(
+                backup_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
             flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -170,7 +176,7 @@ class BackupRunner:
                 | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0)
             )
-            fd = os.open(tmp_path, flags, 0o600)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
@@ -180,20 +186,14 @@ class BackupRunner:
             os.fsync(fd)
             os.close(fd)
             fd = -1
-            dir_fd = os.open(
-                backup_dir,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-            )
-            try:
-                os.replace(tmp_path, marker_path)
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
         except OSError as exc:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            if dir_fd >= 0:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
             raise BackupToolError(f"could not write completion receipt: {exc}") from exc
         finally:
             if fd >= 0:
@@ -201,6 +201,8 @@ class BackupRunner:
                     os.close(fd)
                 except OSError:
                     pass
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
     def _path_exists(self, path: Path) -> bool:
         try:
@@ -715,7 +717,7 @@ class BackupRunner:
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
-            candidate_evidence = self.verifier.verify_candidate(candidate_path, device_udid)
+            self.verifier.verify_candidate(candidate_path, device_udid)
 
             manifest_db = candidate_path / "Manifest.db"
             import hashlib
