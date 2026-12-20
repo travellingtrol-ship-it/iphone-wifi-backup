@@ -1,4 +1,5 @@
 reviews:
-  base_branches:
-    - main
-    - implementation/clean-rebuild-v1
+  auto_review:
+    base_branches:
+      - main
+      - implementation/clean-rebuild-v1
