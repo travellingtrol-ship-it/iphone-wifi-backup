@@ -1176,7 +1176,7 @@ def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pyt
 def test_open_candidate_uses_descriptor_loaded_manifest_plist_without_reopening_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Exercise the real _open_candidate path; only keybag decryption is stubbed."""
+    """Exercise real candidate file reads and SQLite loading with pyiosbackup adapters stubbed."""
     import plistlib
     import sqlite3
     import sys
