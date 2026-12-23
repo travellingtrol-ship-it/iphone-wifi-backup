@@ -1,5 +1,6 @@
 import shutil
 import json
+import os
 import hashlib
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -1435,6 +1436,7 @@ def test_inherited_receipt_unlink_stays_pinned_during_candidate_symlink_swap(
     runner = make_runner(config)
     first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
     assert runner.run_once(first).startswith("backup-complete:A")
+    assert runner.run_once(first + timedelta(days=5)).startswith("backup-complete:B")
 
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -1454,8 +1456,8 @@ def test_inherited_receipt_unlink_stays_pinned_during_candidate_symlink_swap(
         return real_unlink(path, *args, **kwargs)
 
     monkeypatch.setattr(runner_module.os, "unlink", swap_then_unlink)
-    runner.transaction_manager.clock = lambda: first + timedelta(days=5)
-    result = runner.run_once(first + timedelta(days=5))
+    runner.transaction_manager.clock = lambda: first + timedelta(days=10)
+    result = runner.run_once(first + timedelta(days=10))
     assert result == "failed"
     assert swapped["done"] is True
     assert outside_receipt.read_text(encoding="utf-8") == "outside receipt must survive"
