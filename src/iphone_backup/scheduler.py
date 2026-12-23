@@ -47,10 +47,10 @@ def add_calendar_months(value: datetime, months: int) -> datetime:
 
 
 def next_slot(state: SchedulerState) -> Slot:
-    if state.last_full_a_at is None:
-        return Slot.A
     if state.pending_slot is not None:
         return state.pending_slot
+    if state.last_full_a_at is None:
+        return Slot.A
     return Slot.B if state.last_slot is Slot.A else Slot.A
 
 
