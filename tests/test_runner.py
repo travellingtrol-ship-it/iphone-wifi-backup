@@ -1527,7 +1527,8 @@ def test_runner_reverifies_candidate_after_receipt_publication(
         return original_write_receipt(*args, **kwargs)
 
     def verify_after_receipt(path, device_udid=None):
-        events.append("post-receipt-verification")
+        if (Path(path) / ".backup-complete.json").is_file():
+            events.append("post-receipt-verification")
         return original_verify(path, device_udid)
 
     monkeypatch.setattr(runner.verifier, "verify_candidate", verify_candidate)
