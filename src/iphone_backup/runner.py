@@ -247,6 +247,7 @@ class BackupRunner:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
             )
         )
 
@@ -362,6 +363,7 @@ class BackupRunner:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=None,
+                last_fallback_warning=state.last_fallback_warning,
             )
 
         try:
