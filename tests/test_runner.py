@@ -1463,3 +1463,82 @@ def test_inherited_receipt_unlink_stays_pinned_during_candidate_symlink_swap(
     assert result == "failed"
     assert swapped["done"] is True
     assert outside_receipt.read_text(encoding="utf-8") == "outside receipt must survive"
+
+
+
+def test_runner_manifest_receipt_digest_reads_in_bounded_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.runner as runner_module
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    real_run = FakeBackupTool.run
+    manifest_bytes = b"m" * (3 * 1024 * 1024 + 17)
+
+    def write_large_manifest(self, destination_parent, *, full, storage_mount):
+        real_run(self, destination_parent, full=full, storage_mount=storage_mount)
+        device_path = Path(destination_parent) / self.config.device_udid
+        (device_path / "Manifest.db").write_bytes(manifest_bytes)
+
+    monkeypatch.setattr(FakeBackupTool, "run", write_large_manifest)
+    real_read = os.read
+    manifest_reads = []
+
+    def observe_reads(fd: int, size: int) -> bytes:
+        try:
+            descriptor_path = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            descriptor_path = ""
+        if descriptor_path.endswith("/Manifest.db"):
+            manifest_reads.append(size)
+        return real_read(fd, size)
+
+    monkeypatch.setattr(runner_module.os, "read", observe_reads)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert manifest_reads
+    assert max(manifest_reads) <= 1024 * 1024
+    receipt = json.loads(
+        (config.backup_root / "Backup-A" / config.device_udid / ".backup-complete.json").read_text()
+    )
+    assert receipt["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def test_runner_reverifies_candidate_after_receipt_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    events = []
+    original_candidate_verify = runner.verifier.verify_candidate
+    original_verify = runner.verifier.verify
+    original_write_receipt = runner._write_completion_marker
+
+    def verify_candidate(path, device_udid=None):
+        events.append("pre-receipt-audit")
+        return original_candidate_verify(path, device_udid)
+
+    def write_receipt(*args, **kwargs):
+        events.append("receipt-published")
+        return original_write_receipt(*args, **kwargs)
+
+    def verify_after_receipt(path, device_udid=None):
+        events.append("post-receipt-verification")
+        return original_verify(path, device_udid)
+
+    monkeypatch.setattr(runner.verifier, "verify_candidate", verify_candidate)
+    monkeypatch.setattr(runner, "_write_completion_marker", write_receipt)
+    monkeypatch.setattr(runner.verifier, "verify", verify_after_receipt)
+
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert events == [
+        "pre-receipt-audit",
+        "receipt-published",
+        "post-receipt-verification",
+    ]
