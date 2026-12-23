@@ -41,13 +41,13 @@ The package is split by responsibility:
 
 Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a writer-exit receipt. Before the receipt is written, the candidate verifier decrypts and enumerates the manifest, resolves every regular-file entry by its 40-character file identifier to the MobileBackup2 payload path `<first-two-id-characters>/<file-id>`, opens each payload without following symlinks, requires a single-link regular file on the backup filesystem, decrypts it, and compares the plaintext length with the manifest's recorded size. It also inventories the two-character payload directories and rejects missing, extra/orphan, symlinked, hard-linked or special payload entries. An unresolved identifier or unsafe path fails the whole audit; no entries are silently skipped.
 
-The current `pyiosbackup` manifest adapter exposes the per-file identifier and plaintext size but no per-file content digest. The audit therefore checks a digest only if the manifest adapter supplies one; it does not pretend the receipt's Manifest.db digest authenticates payload contents. The receipt proves writer exit and binds Manifest.db, not payload completeness. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed.
+The current `pyiosbackup` manifest adapter exposes the per-file identifier and plaintext size but no per-file content digest. Payload integrity is therefore verified by reading/decrypting each payload and checking its recorded plaintext size; no per-file content hash is available. The completion receipt is an integrity consistency check (writer-exit status plus the Manifest.db digest), not cryptographic authentication: a local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed. Full end-to-end restore success is proven only by the hardware restore test.
 
 A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before a new target slot is parked/promoted, the other A/B slot is independently re-verified to PAYLOAD_AUDIT standard. The non-target slot is read for verification only and is never modified by the run. A failed candidate is not receipted or promoted; the other accepted backup remains available.
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
-Restore is manual and never starts automatically after a backup. Running `iphone-backup restore` without `--slot` displays the accepted A/B slots, their dates and verification levels, then stops without restoring. The operator must explicitly re-run with `--slot A` or `--slot B`; the latest accepted slot is never auto-selected, and the previous accepted slot remains selectable. If only one accepted backup is available, add `--confirm-only-backup` to confirm that sole choice. Slots involved in a failed/incomplete latest attempt, missing generations, and generations below PAYLOAD_AUDIT are not offered.
+Restore is manual and never starts automatically after a backup. Running `iphone-backup restore` without `--slot` displays the accepted A/B slots, their dates and verification levels, then stops without restoring. The operator must explicitly re-run with `--slot A` or `--slot B`; the latest accepted slot is never auto-selected, and the previous accepted slot remains selectable. If only one accepted backup is available, add `--confirm-only-backup` to confirm that sole choice. Each slot's eligibility depends only on that slot's own generation marker and a fresh PAYLOAD_AUDIT verification; a pending or failed attempt in the other slot does not veto an otherwise accepted generation.
 
 Before restore, the chosen generation is freshly verified to PAYLOAD_AUDIT level, copied to a private temporary directory on the internal disk, and verified again from that read-only snapshot. Later changes to the external generation cannot alter the restore source. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. A failed/incomplete backup transaction does not itself block restoring the other accepted slot; the shared operation lock and full audit still apply. **No physical restore has yet been performed.**
 
@@ -105,7 +105,7 @@ iphone-backup --config ~/.config/iphone-backup/config.toml resolve \
 
 A committed transaction must use `--action resume` after the underlying verification problem is corrected.
 
-A merge-base journal can leave an unapplied swap with a staged candidate that has no completion receipt. Recovery records `NEEDS_OPERATOR` with the reason `staged candidate lacks completion receipt; swap not applied`. Resolve it with `--action abandon-unapplied-swap` using the transaction ID confirmation shown by `status`. This action verifies that the active predecessor is still present and unchanged, preserves that active backup, and removes only the staged candidate.
+A merge-base (pre-receipt) journal can leave an unapplied swap with a staged candidate that has no completion receipt. Under strict PAYLOAD_AUDIT acceptance, that legacy journal cannot be cleared with `abandon-unapplied-swap`; migrate it using the documented fresh-root procedure with a new backup root and a new internal `state_directory`. For supported receipt-era journals, abandonment intent is persisted before candidate deletion so an interrupted deletion can be retried. The active predecessor is verified and left untouched.
 
 ## Commands
 
@@ -122,6 +122,7 @@ A restore is destructive to the destination device and requires the exact target
 ```bash
 iphone-backup --config ~/.config/iphone-backup/config.toml restore \
   --slot A \
+  --expected-generation-uuid "<generation-uuid-from-the-listing>" \
   --target-udid "<destination-iphone-udid>" \
   --confirm-target-udid "<destination-iphone-udid>"
 ```
