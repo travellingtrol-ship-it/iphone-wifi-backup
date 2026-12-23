@@ -173,12 +173,11 @@ class AlertService:
         )
 
     def fallback_warning_alert(self, message: str, now: datetime):
-        return self._send(
-            Notification("iPhone backup fallback needs attention", message, 3),
-            now,
-            storage_due=False,
-            full_due=False,
+        """Send fallback warning without consuming or being suppressed by daily alert throttle."""
+        notification = Notification(
+            "iPhone backup fallback needs attention", message, 3
         )
+        return self.dispatcher.send(notification, channels={"email", "iphone"})
 
     def storage_alert(self, free_bytes: int, now: datetime):
         state = self.state_store.load()
