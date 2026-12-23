@@ -1206,7 +1206,7 @@ def test_registration_refuses_previous_generation_without_fresh_payload_audit(tm
     with pytest.raises(NeedsOperatorError, match="previous generation failed fresh"):
         manager.register_candidate(tx)
     state_tx = store.load().transaction
-    assert state_tx is not None and state_tx.phase is TransactionPhase.PREPARING
+    assert state_tx is not None and state_tx.phase is TransactionPhase.NEEDS_OPERATOR
     assert candidate_path.is_dir()
     assert active_path.is_dir()
     assert not rollback_path.exists()
