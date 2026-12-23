@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import plistlib
+import re
 import shutil
 import sqlite3
 import stat
@@ -418,51 +419,208 @@ class EncryptedBackupVerifier:
         ) as backup:
             yield backup
 
+    @staticmethod
+    def _payload_path(backup_directory: Path, entry: object) -> Path:
+        file_id = getattr(entry, "file_id", None)
+        if not isinstance(file_id, str) or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None:
+            raise VerificationError("manifest file entry has an invalid or unresolved file identifier")
+        return backup_directory / file_id[:2] / file_id
+
+    @staticmethod
+    def _read_payload_file(path: Path, backup: object, entry: object, root_device: int) -> tuple[int, str]:
+        fd = -1
+        try:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(path, flags)
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                raise VerificationError(f"payload is not a regular file: {path.name}")
+            if opened.st_nlink != 1:
+                raise VerificationError(f"payload must be a single-link file: {path.name}")
+            if opened.st_dev != root_device:
+                raise VerificationError(f"payload crosses the backup filesystem boundary: {path.name}")
+            try:
+                current = path.lstat()
+            except OSError as exc:
+                raise VerificationError(f"payload changed while opening: {path.name}") from exc
+            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                raise VerificationError(f"payload changed while opening: {path.name}")
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    piece = os.read(fd, 1024 * 1024)
+                except InterruptedError:
+                    continue
+                except BlockingIOError as exc:
+                    raise VerificationError(f"unexpected EAGAIN reading payload: {path.name}") from exc
+                if not piece:
+                    break
+                chunks.append(piece)
+            raw = b"".join(chunks)
+        except VerificationError:
+            raise
+        except OSError as exc:
+            raise VerificationError(f"payload is missing or unreadable: {path.name}") from exc
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        try:
+            if getattr(backup, "is_encrypted", False):
+                decrypted = backup.keybag.decrypt(raw, getattr(entry, "encryption_key", b""))
+                from cryptography.hazmat.primitives import padding
+                unpadder = padding.PKCS7(128).unpadder()
+                plaintext = unpadder.update(decrypted) + unpadder.finalize()
+            else:
+                plaintext = raw
+        except Exception as exc:
+            raise VerificationError(f"payload decryption failed: {path.name}") from exc
+
+        expected_size = getattr(entry, "size", None)
+        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
+            raise VerificationError(f"manifest has an invalid payload size: {path.name}")
+        if len(plaintext) != expected_size:
+            raise VerificationError(f"payload size differs from manifest: {path.name}")
+
+        digest = hashlib.sha256(plaintext).hexdigest()
+        expected_digest = None
+        for attribute in ("sha256", "content_sha256", "content_hash", "digest"):
+            value = getattr(entry, attribute, None)
+            if value is not None:
+                expected_digest = value
+                break
+        if expected_digest is not None:
+            if isinstance(expected_digest, bytes):
+                expected_digest = expected_digest.hex()
+            if not isinstance(expected_digest, str) or expected_digest.casefold() != digest:
+                raise VerificationError(f"payload content hash differs from manifest: {path.name}")
+        return len(plaintext), digest
+
+    def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str]:
+        """Read and decrypt every regular-file entry and reject unreferenced payload files.
+
+        pyiosbackup exposes the per-file identifier and plaintext size from the
+        decrypted Files table. Its current MBFile schema has no content digest;
+        if a future manifest adapter exposes one, it is checked above.
+        """
+        root_info = backup_directory.lstat()
+        if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
+            raise VerificationError("backup directory is not a real directory")
+        expected_paths: set[str] = set()
+        file_count = 0
+        total_plaintext = 0
+        entries = getattr(backup, "iter_entries", None)
+        if not callable(entries):
+            raise VerificationError("decrypted manifest adapter cannot enumerate every entry")
+
+        try:
+            for entry in entries():
+                mode = getattr(entry, "mode", None)
+                if not isinstance(mode, int):
+                    raise VerificationError("manifest entry has no valid file mode")
+                kind = stat.S_IFMT(mode)
+                if kind == stat.S_IFDIR or kind == stat.S_IFLNK:
+                    continue
+                if kind != stat.S_IFREG:
+                    raise VerificationError("manifest contains an unsupported special-file entry")
+                payload_path = self._payload_path(backup_directory, entry)
+                relative = payload_path.relative_to(backup_directory).as_posix()
+                if relative in expected_paths:
+                    raise VerificationError("manifest contains duplicate payload file identifiers")
+                expected_paths.add(relative)
+                size, _digest = self._read_payload_file(
+                    payload_path, backup, entry, root_info.st_dev
+                )
+                total_plaintext += size
+                file_count += 1
+        except VerificationError:
+            raise
+        except Exception as exc:
+            raise VerificationError(f"manifest payload audit could not enumerate entries ({type(exc).__name__})") from exc
+
+        actual_paths: set[str] = set()
+        try:
+            with os.scandir(backup_directory) as top_entries:
+                for top in top_entries:
+                    if re.fullmatch(r"[0-9a-fA-F]{2}", top.name) is None:
+                        continue
+                    top_info = top.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(top_info.st_mode) or not stat.S_ISDIR(top_info.st_mode):
+                        raise VerificationError(f"payload hash directory is not a real directory: {top.name}")
+                    if top_info.st_dev != root_info.st_dev:
+                        raise VerificationError(f"payload hash directory crosses filesystems: {top.name}")
+                    with os.scandir(top.path) as payload_entries:
+                        for item in payload_entries:
+                            item_info = item.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(item_info.st_mode) or not stat.S_ISREG(item_info.st_mode):
+                                raise VerificationError(f"payload tree contains a non-regular entry: {item.name}")
+                            if item_info.st_nlink != 1 or item_info.st_dev != root_info.st_dev:
+                                raise VerificationError(f"payload tree contains an unsafe file: {item.name}")
+                            actual_paths.add(f"{top.name}/{item.name}")
+        except VerificationError:
+            raise
+        except OSError as exc:
+            raise VerificationError("payload directory inventory is unreadable") from exc
+
+        missing = expected_paths - actual_paths
+        extra = actual_paths - expected_paths
+        if missing:
+            raise VerificationError(f"manifest payload file is missing: {sorted(missing)[0]}")
+        if extra:
+            raise VerificationError(f"unreferenced payload file is present: {sorted(extra)[0]}")
+        if file_count <= 0:
+            raise VerificationError("decrypted backup manifest contains no files")
+        details = (
+            f"Full payload audit passed: {file_count} manifest files decrypted and size-checked; "
+            f"{total_plaintext} plaintext bytes audited; no orphan payload files. "
+            "The current pyiosbackup manifest schema provides no per-file content digest."
+        )
+        return file_count, total_plaintext, details
+
     def verify_candidate(
         self, backup_directory: Path, device_udid: str | None = None
     ) -> VerificationEvidence:
-        """Verify a candidate backup before its receipt exists.
-
-        Skips the completion receipt requirement and the manifest digest
-        binding (the receipt is written only after this method succeeds).
-        Everything else — required files, encryption flag, device identity,
-        SnapshotState == finished, decryptability, non-empty manifest — is
-        enforced exactly as in verify().
-        """
+        """Require a complete payload audit before a candidate can receive its receipt."""
         try:
             with self._open_candidate(backup_directory, device_udid) as backup:
-                file_count = sum(1 for _ in backup.iter_files())
+                file_count, _total_size, details = self._audit_payload(
+                    backup, Path(backup_directory)
+                )
         except VerificationError:
             raise
         except Exception as exc:
-            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
-        if file_count <= 0:
-            raise VerificationError("decrypted backup manifest contains no files")
+            raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
-            details="Candidate manifest verified before receipt; payload not audited.",
+            details=details,
         )
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
-        """Return encrypted-manifest evidence; this is not a full payload audit or restore test."""
+        """Require receipt integrity and a complete payload audit for accepted backups."""
         try:
             with self.open_backup(backup_directory, device_udid) as backup:
-                file_count = sum(1 for _ in backup.iter_files())
+                file_count, _total_size, details = self._audit_payload(
+                    backup, Path(backup_directory)
+                )
         except VerificationError:
             raise
         except Exception as exc:
-            raise VerificationError(f"encrypted manifest could not be iterated ({type(exc).__name__})") from exc
-        if file_count <= 0:
-            raise VerificationError("decrypted backup manifest contains no files")
-
-        from datetime import datetime, timezone
+            raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
-            details="Encrypted Manifest.db decrypted and iterated; payload contents not fully audited.",
+            details=details,
         )
