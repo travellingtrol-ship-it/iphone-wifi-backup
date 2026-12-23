@@ -215,6 +215,7 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
     config = make_config(tmp_path)
     runner = make_runner(config)
     first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    runner.transaction_manager.clock = lambda: first
     assert runner.run_once(first).startswith("backup-complete:A")
     previous = config.backup_root / "Backup-A" / config.device_udid
     before = {
@@ -387,7 +388,7 @@ def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
     active = config.backup_root / "Backup-A" / config.device_udid
     active.mkdir(parents=True)
     evidence = VerificationEvidence(
-        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        level=VerificationLevel.PAYLOAD_AUDIT,
         verified_at=now,
         file_count=1,
         manifest_ok=True,
@@ -976,6 +977,45 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         (legacy_path / name).write_bytes(data)
     write_completion_receipt(legacy_path, config.device_udid)
 
+    # Keep a verified non-target generation so replacing the legacy A slot
+    # follows the A/B fallback rule while still exercising its legacy spelling.
+    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"fallback-manifest"),
+        ("Manifest.db", b"fallback-database"),
+        ("Info.plist", b"fallback-info"),
+        ("Status.plist", b"fallback-status"),
+    ):
+        (fallback / name).write_bytes(data)
+    write_completion_receipt(fallback, config.device_udid)
+    write_marker(
+        fallback,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.PAYLOAD_AUDIT,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=datetime.now(timezone.utc),
+            ),
+        ),
+    )
+
     runner.initialize_state(
         confirm_device_udid=config.device_udid,
         confirm_backup_root=str(config.backup_root),
@@ -1173,6 +1213,10 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     def open_candidate(path, device_udid=None, *, manifest_bytes=None):
         yield SimpleNamespace(iter_files=lambda: iter([object(), object()]))
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(
+        verifier, "_audit_payload",
+        lambda backup, backup_directory: (2, 20, "test payload audit"),
+    )
     runner.verifier = verifier
     def valid_writer(self, destination_parent, *, full, storage_mount):
         if self.on_started:
