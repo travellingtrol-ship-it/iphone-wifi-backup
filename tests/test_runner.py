@@ -964,6 +964,12 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
+    import iphone_backup.adoption as adoption_module
+    class FrozenAdoptionDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 20, 12, 0, tzinfo=tz or timezone.utc)
+    monkeypatch.setattr(adoption_module, "datetime", FrozenAdoptionDateTime)
     config = make_config(tmp_path)
     runner = make_runner(config)
     legacy_name = config.device_udid.lower()
@@ -1507,47 +1513,28 @@ def test_runner_manifest_receipt_digest_reads_in_bounded_chunks(
     assert receipt["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
 
 
-def test_runner_reverifies_candidate_after_receipt_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    install_fakes(monkeypatch)
-    config = make_config(tmp_path)
-    runner = make_runner(config)
-    events = []
-    candidate_path = {"value": None}
-    original_candidate_verify = runner.verifier.verify_candidate
-    original_verify = runner.verifier.verify
-    original_write_receipt = runner._write_completion_marker
-
-    def verify_candidate(path, device_udid=None):
-        candidate_path["value"] = Path(path)
-        events.append("pre-receipt-audit")
-        return original_candidate_verify(path, device_udid)
-
-    def write_receipt(*args, **kwargs):
-        events.append("receipt-published")
-        return original_write_receipt(*args, **kwargs)
-
-    def verify_after_receipt(path, device_udid=None):
-        if (
-            candidate_path["value"] == Path(path)
-            and (Path(path) / ".backup-complete.json").is_file()
-        ):
-            events.append("post-receipt-verification")
-        return original_verify(path, device_udid)
-
-    monkeypatch.setattr(runner.verifier, "verify_candidate", verify_candidate)
-    monkeypatch.setattr(runner, "_write_completion_marker", write_receipt)
-    monkeypatch.setattr(runner.verifier, "verify", verify_after_receipt)
-
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
-
-    assert result.startswith("backup-complete:A:full")
-    assert events == [
-        "pre-receipt-audit",
-        "receipt-published",
-        "post-receipt-verification",
-    ]
+def test_runner_reverifies_candidate_after_receipt_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from iphone_backup.verification import VerificationError
+    install_fakes(monkeypatch); config=make_config(tmp_path); runner=make_runner(config)
+    events=[]; candidate_path={"value":None}
+    evidence=VerificationEvidence(level=VerificationLevel.PAYLOAD_AUDIT,verified_at=datetime.now(timezone.utc),file_count=2,manifest_ok=True,details="stubbed candidate audit")
+    original_write_receipt=runner._write_completion_marker
+    def verify_candidate(path,device_udid=None):
+        candidate_path["value"]=Path(path); events.append("pre-receipt-audit"); return evidence
+    def write_receipt(*args,**kwargs):
+        events.append("receipt-published"); return original_write_receipt(*args,**kwargs)
+    def verify_after_receipt(path,device_udid=None):
+        if candidate_path["value"]==Path(path):
+            assert (Path(path)/".backup-complete.json").is_file()
+            events.append("post-receipt-verification-saw-receipt")
+            raise VerificationError("post-receipt verification rejected candidate")
+        return runner.verifier.verify(path,device_udid)
+    monkeypatch.setattr(runner.verifier,"verify_candidate",verify_candidate)
+    monkeypatch.setattr(runner,"_write_completion_marker",write_receipt)
+    monkeypatch.setattr(runner.verifier,"verify",verify_after_receipt)
+    result=runner.run_once(datetime(2026,12,17,10,0,tzinfo=timezone.utc))
+    assert result=="failed"
+    assert events==["pre-receipt-audit","receipt-published","post-receipt-verification-saw-receipt"]
 
 
 def test_runner_pending_slot_update_preserves_fallback_warning(tmp_path: Path) -> None:
