@@ -1602,7 +1602,9 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
 @pytest.mark.parametrize("failure",["unresolvable","missing"])
 def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_path: Path, failure: str) -> None:
     manager,store,root,tx=setup_transaction(tmp_path,with_previous=False)
-    if failure=="unresolvable": (root/"Backup-B"/"other-device").mkdir()
+    if failure=="unresolvable":
+        (root/"Backup-B"/"test-device").mkdir(parents=True)
+        (root/"Backup-B"/"other-device").mkdir()
     else:
         import shutil
         shutil.rmtree(root/"Backup-B"/"test-device")
