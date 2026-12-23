@@ -1282,3 +1282,84 @@ def test_needs_operator_resume_rejects_encrypted_manifest_only_active_candidate(
     with pytest.raises(NeedsOperatorError):
         manager.resolve_operator_state(tx.transaction_id, "resume")
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_fresh_candidate_encrypted_manifest_only_evidence_is_rejected(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    encrypted_only = VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+    )
+    manager.verification_runner = lambda path, udid: encrypted_only
+    with pytest.raises(NeedsOperatorError, match="fresh PAYLOAD_AUDIT"):
+        manager._verify_candidate(tx, tx.candidate_path)
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    fallback = root / "Backup-B" / "test-device"
+    marker = read_marker(fallback)
+    update_marker(
+        fallback,
+        replace(marker, verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+        )),
+        expected_generation_uuid=marker.generation_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    with pytest.raises(NeedsOperatorError, match="not recorded as PAYLOAD_AUDIT"):
+        manager._verify_other_slot_fallback(tx)
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_needs_operator_rollback_rejects_encrypted_manifest_only_previous_generation(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    with pytest.raises(NeedsOperatorError, match="simulated operator state"):
+        manager._operator(current, "simulated operator state")
+    active = Path(tx.active_path)
+    marker = read_marker(active)
+    update_marker(
+        active,
+        replace(marker, verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+        )),
+        expected_generation_uuid=tx.previous_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    with pytest.raises(NeedsOperatorError, match="previous generation lacks required verification"):
+        manager.resolve_operator_state(tx.transaction_id, "rollback")
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+def test_abandon_unapplied_swap_rejects_encrypted_manifest_only_previous_generation(tmp_path: Path) -> None:
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError, match="staged candidate lacks completion receipt"):
+        manager.recover()
+    active = Path(tx.active_path)
+    marker = read_marker(active)
+    update_marker(
+        active,
+        replace(marker, verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+        )),
+        expected_generation_uuid=tx.previous_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
+    with pytest.raises(NeedsOperatorError, match="previous generation lacks required verification"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    assert Path(tx.candidate_path).is_dir()
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
