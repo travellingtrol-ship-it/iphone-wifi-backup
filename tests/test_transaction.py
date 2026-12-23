@@ -1307,12 +1307,14 @@ def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Pa
         expected_generation_uuid=marker.generation_uuid,
         expected_transaction_id=marker.transaction_id,
     )
-    manager._verify_other_slot_fallback(tx)
     current = store.load().transaction
     assert current is not None
-    assert current.recovery_note is not None
-    assert "needs attention" in current.recovery_note
-    assert current.phase is tx.phase
+    manager._verify_other_slot_fallback(current)
+    after = store.load().transaction
+    assert after is not None
+    assert after.recovery_note is not None
+    assert "needs attention" in after.recovery_note
+    assert after.phase is current.phase
 
 
 def test_needs_operator_rollback_rejects_encrypted_manifest_only_previous_generation(tmp_path: Path) -> None:
@@ -1409,3 +1411,49 @@ def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
     assert manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap") == "unapplied-swap-abandoned"
     assert Path(tx.active_path).is_dir()
     assert store.load().transaction is None
+
+
+def test_fallback_resolution_failure_is_attention_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.transaction as transaction_module
+    manager, store, _root, _tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    monkeypatch.setattr(transaction_module, "resolve_device_backup_path",
+                        lambda *_args: (_ for _ in ()).throw(RuntimeError("ambiguous sibling layout")))
+    manager._verify_other_slot_fallback(current)
+    after = store.load().transaction
+    assert after is not None and after.phase is current.phase
+    assert after.recovery_note and "cannot resolve non-target slot path" in after.recovery_note
+
+
+def test_fallback_warning_survives_phase_changes_and_journal_clear(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    warned = replace(current, recovery_note="non-target slot B needs attention: damaged")
+    manager._persist(warned)
+    state = store.load()
+    assert state.last_fallback_warning == warned.recovery_note
+    advanced = manager._phase(warned, TransactionPhase.SWAP_INTENT)
+    assert advanced.recovery_note == warned.recovery_note
+    manager._clear_done(advanced)
+    cleared = store.load()
+    assert cleared.transaction is None
+    assert cleared.last_fallback_warning == warned.recovery_note
+
+
+def test_abandonment_note_survives_predecessor_verification_failure(tmp_path: Path) -> None:
+    from iphone_backup.verification import CompletionReceiptMissingError
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path) else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    manager.verification_runner = lambda *_args: (_ for _ in ()).throw(RuntimeError("predecessor audit failed"))
+    with pytest.raises(NeedsOperatorError):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    pending = store.load().transaction
+    assert pending is not None
+    assert pending.recovery_note == "staged candidate lacks completion receipt; swap not applied"

@@ -120,7 +120,7 @@ def test_resolve_parser_accepts_explicit_writer_stop_confirmation() -> None:
 
 
 
-def test_restore_parser_requires_generation_identity() -> None:
+def test_restore_parser_accepts_optional_generation_identity() -> None:
     args = cli_module._parser().parse_args([
         "restore",
         "--expected-generation-uuid", "11111111-2222-4333-8444-555555555555",
@@ -129,3 +129,55 @@ def test_restore_parser_requires_generation_identity() -> None:
         "--confirm-target-udid", "target-device",
     ])
     assert args.expected_generation_uuid == "11111111-2222-4333-8444-555555555555"
+
+
+def test_restore_listing_needs_no_generation_uuid(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda _path: config)
+    class FakeVerifier:
+        def __init__(self, *args, **kwargs): pass
+    class FakeRestorer:
+        def __init__(self, *args): pass
+        def list_accepted_backups(self): return [{"slot": "A", "accepted": True, "generation_uuid": "uuid-a"}]
+        def restore(self, *args, **kwargs): pytest.fail("listing must not restore")
+    monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FakeVerifier)
+    monkeypatch.setattr(cli_module, "BackupRestorer", FakeRestorer)
+    assert cli_module.main(["--config", str(tmp_path / "config.toml"), "restore"]) == 2
+    assert "uuid-a" in capsys.readouterr().out
+
+
+def test_restore_slot_without_uuid_is_refused(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda _path: config)
+    class FakeVerifier:
+        def __init__(self, *args, **kwargs): pass
+    class FakeRestorer:
+        def __init__(self, *args): pass
+        def list_accepted_backups(self): return [{"slot": "A", "accepted": True, "generation_uuid": "uuid-a"}]
+        def restore(self, *args, **kwargs): pytest.fail("UUID gate must run before restore")
+    monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FakeVerifier)
+    monkeypatch.setattr(cli_module, "BackupRestorer", FakeRestorer)
+    result = cli_module.main(["--config", str(tmp_path / "config.toml"), "restore", "--slot", "A",
+                              "--target-udid", "target", "--confirm-target-udid", "target",
+                              "--confirm-only-backup"])
+    assert result == 2
+    assert "expected-generation-uuid is required" in capsys.readouterr().out
+
+
+def test_restore_with_uuid_reaches_restore_path(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda _path: config)
+    class FakeVerifier:
+        def __init__(self, *args, **kwargs): pass
+    calls = []
+    class FakeRestorer:
+        def __init__(self, *args): pass
+        def list_accepted_backups(self): return [{"slot": "A", "accepted": True, "generation_uuid": "uuid-a"}]
+        def restore(self, *args, **kwargs): calls.append(kwargs)
+    monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FakeVerifier)
+    monkeypatch.setattr(cli_module, "BackupRestorer", FakeRestorer)
+    result = cli_module.main(["--config", str(tmp_path / "config.toml"), "restore", "--slot", "A",
+                              "--expected-generation-uuid", "uuid-a", "--target-udid", "target",
+                              "--confirm-target-udid", "target", "--confirm-only-backup"])
+    assert result == 0
+    assert calls and calls[0]["expected_generation_uuid"] == "uuid-a"

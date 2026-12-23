@@ -929,3 +929,110 @@ assert EncryptedBackupVerifier._read_payload_file(
         preexec_fn=limit_address_space,
         timeout=30,
     )
+
+
+def test_candidate_cache_does_not_bypass_receipt_requirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    backup = tmp_path / "receipt-cache"
+    backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
+        yield object()
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", lambda *_args: (1, 1, "ok"))
+    verifier.verify_candidate(backup)
+    with pytest.raises(VerificationError, match="no completion receipt"):
+        verifier.verify(backup)
+
+
+def test_audit_cache_invalidates_payload_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    backup = tmp_path / "payload-cache"
+    backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest")
+    payload_dir = backup / "aa"
+    payload_dir.mkdir()
+    payload = payload_dir / ("aa" + "1" * 38)
+    payload.write_bytes(b"valid")
+    _write_completion_marker(backup)
+    udid = "00008110-001234567890001E"
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=udid))
+    calls = {"audit": 0}
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
+        yield object()
+    def audit(_backup, _path):
+        calls["audit"] += 1
+        if payload.stat().st_size != 5:
+            raise VerificationError("payload plaintext size mismatch")
+        return 1, 5, "ok"
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+    verifier.verify(backup)
+    verifier.verify(backup)
+    assert calls["audit"] == 1
+    payload.write_bytes(b"changed-size")
+    with pytest.raises(VerificationError, match="payload plaintext size mismatch"):
+        verifier.verify(backup)
+    assert calls["audit"] == 2
+
+
+def test_verify_rejects_device_mismatch_before_cache_lookup(tmp_path: Path) -> None:
+    backup = tmp_path / "device-cache"
+    backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-one"))
+    with pytest.raises(VerificationError, match="device identity differs"):
+        verifier.verify(backup, "device-two")
+
+
+def test_encrypted_payload_streams_under_bounded_address_space(tmp_path: Path) -> None:
+    import subprocess
+    import struct
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.keywrap import aes_key_wrap
+    from cryptography.hazmat.primitives.padding import PKCS7
+    wrapping_key = b"w" * 32
+    file_key = b"k" * 32
+    wrapped_key = aes_key_wrap(wrapping_key, file_key)
+    size = 48 * 1024 * 1024
+    payload_dir = tmp_path / "bb"
+    payload_dir.mkdir()
+    payload = payload_dir / ("bb" + "5" * 38)
+    padder = PKCS7(128).padder()
+    encryptor = Cipher(algorithms.AES(file_key), modes.CBC(b"\\x00" * 16)).encryptor()
+    with payload.open("wb") as stream:
+        remaining = size
+        while remaining:
+            amount = min(1024 * 1024, remaining)
+            padded = padder.update(b"x" * amount)
+            if padded:
+                stream.write(encryptor.update(padded))
+            remaining -= amount
+        stream.write(encryptor.update(padder.finalize()) + encryptor.finalize())
+    script = """
+import struct, sys, types
+from pathlib import Path
+from types import SimpleNamespace
+from iphone_backup.verification import EncryptedBackupVerifier
+wrapped = bytes.fromhex(sys.argv[2])
+keybag = types.ModuleType("pyiosbackup.keybag")
+keybag.encryption_key_struct = SimpleNamespace(parse=lambda _blob: SimpleNamespace(class_=1, key=wrapped))
+package = types.ModuleType("pyiosbackup"); package.__path__ = []
+sys.modules["pyiosbackup"] = package
+sys.modules["pyiosbackup.keybag"] = keybag
+payload = Path(sys.argv[1]); size = int(sys.argv[3])
+entry = SimpleNamespace(file_id=payload.name, mode=0o100600, size=size, encryption_key=struct.pack("<I", 1) + wrapped)
+backup = SimpleNamespace(is_encrypted=True, keybag=SimpleNamespace(get_key=lambda _class: b"w"*32))
+assert EncryptedBackupVerifier._read_payload_file(payload, backup, entry, payload.parent.stat().st_dev)[0] == size
+"""
+    def limit_address_space() -> None:
+        import resource
+        limit = 192 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    subprocess.run([sys.executable, "-c", script, str(payload), wrapped_key.hex(), str(size)],
+                   check=True, env=env, preexec_fn=limit_address_space, timeout=60)

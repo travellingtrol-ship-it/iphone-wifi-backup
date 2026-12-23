@@ -43,7 +43,13 @@ def legacy_backup(root: Path, device_udid: str = "device-1") -> Path:
     return path
 
 
-def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path) -> None:
+def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import iphone_backup.adoption as adoption_module
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2025, 1, 2, tzinfo=tz or timezone.utc)
+    monkeypatch.setattr(adoption_module, "datetime", FrozenDateTime)
     root = tmp_path / "ssd"
     root.mkdir()
     path = legacy_backup(root)
@@ -62,6 +68,7 @@ def test_adoption_marks_legacy_mode_unknown_and_durably_verifies(tmp_path: Path)
     assert read_marker(path).generation_uuid == marker.generation_uuid
     assert read_marker(path).durability == marker.durability
     assert len(verifier_calls) == 2
+    assert marker.created_at == datetime(2025, 1, 2, tzinfo=timezone.utc)
 
 
 def test_adoption_refuses_unverified_legacy_backup(tmp_path: Path) -> None:

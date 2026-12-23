@@ -278,6 +278,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+               last_fallback_warning=state.last_fallback_warning,
                 last_fallback_warning=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else state.last_fallback_warning),
             )
         try:
@@ -370,6 +371,7 @@ class TransactionManager:
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
                 )
             )
         except StateStoreError as exc:
@@ -474,6 +476,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+               last_fallback_warning=state.last_fallback_warning,
                 last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
@@ -546,6 +549,7 @@ class TransactionManager:
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
                 )
             )
         except StateStoreError as exc:
@@ -614,6 +618,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+            last_fallback_warning=state.last_fallback_warning,
             ))
             return "unapplied-swap-abandoned"
 
@@ -1168,6 +1173,7 @@ class TransactionManager:
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=state.pending_settings_audit,
+                    last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(finish_rollback)
                 tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
@@ -1191,6 +1197,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+            last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
         return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"
