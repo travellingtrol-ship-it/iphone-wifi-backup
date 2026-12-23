@@ -82,7 +82,7 @@ def make_generation(
 
 def setup_transaction(
     tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True,
-    verification_runner=None,
+    verification_runner=None, register: bool = True,
 ):
     root = tmp_path / "ssd"
     root.mkdir()
@@ -144,7 +144,8 @@ def setup_transaction(
         full_backup=full_backup,
         parent_uuid=previous_uuid if not full_backup else None,
     )
-    manager.register_candidate(tx)
+    if register:
+        manager.register_candidate(tx)
     return manager, store, root, tx
 
 
@@ -1413,17 +1414,20 @@ def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
     assert store.load().transaction is None
 
 
-def test_fallback_resolution_failure_is_attention_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import iphone_backup.transaction as transaction_module
-    manager, store, _root, _tx = setup_transaction(tmp_path)
+def test_fallback_resolution_failure_is_attention_only(tmp_path: Path) -> None:
+    manager, store, root, _tx = setup_transaction(tmp_path)
+    # A second sibling makes the slot layout ambiguous for the configured device.
+    (root / "Backup-B" / "other-device").mkdir()
     current = store.load().transaction
     assert current is not None
-    monkeypatch.setattr(transaction_module, "resolve_device_backup_path",
-                        lambda *_args: (_ for _ in ()).throw(RuntimeError("ambiguous sibling layout")))
     manager._verify_other_slot_fallback(current)
     after = store.load().transaction
     assert after is not None and after.phase is current.phase
     assert after.recovery_note and "cannot resolve non-target slot path" in after.recovery_note
+    # The damaged non-target slot is diagnostic only; target promotion still works.
+    assert manager.promote() == "committed"
+    assert (root / "Backup-A").is_dir()
+    assert store.load().last_fallback_warning == after.recovery_note
 
 
 def test_fallback_warning_survives_phase_changes_and_journal_clear(tmp_path: Path) -> None:
@@ -1460,12 +1464,9 @@ def test_abandonment_note_survives_predecessor_verification_failure(tmp_path: Pa
 
 
 def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    manager, store, _root, _tx = setup_transaction(tmp_path)
-    current = store.load().transaction
-    assert current is not None
-    store.update(lambda state: replace(state, transaction=replace(state.transaction, phase=TransactionPhase.PREPARING)))
+    manager, store, _root, _tx = setup_transaction(tmp_path, register=False)
     preparing = store.load().transaction
-    assert preparing is not None
+    assert preparing is not None and preparing.phase is TransactionPhase.PREPARING
     def warn(_tx):
         manager._persist(replace(_tx, recovery_note="non-target slot B needs attention: ambiguous layout"))
     monkeypatch.setattr(manager, "_verify_other_slot_fallback", warn)
