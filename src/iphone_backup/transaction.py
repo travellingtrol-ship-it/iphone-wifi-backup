@@ -163,7 +163,7 @@ class TransactionManager:
             evidence.level is VerificationLevel.PAYLOAD_AUDIT
             or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
         ) or not evidence.manifest_ok:
-            self._operator(tx, f"candidate lacks encrypted-manifest verification at {path_value}")
+            self._operator(tx, f"candidate lacks PAYLOAD_AUDIT verification at {path_value}")
         if require_durability and marker.durability is None:
             self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
         if tx.durability is not None and marker.durability != tx.durability:
@@ -192,7 +192,7 @@ class TransactionManager:
             actual.level is VerificationLevel.PAYLOAD_AUDIT
             or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
         ) or not actual.manifest_ok:
-            self._operator(tx, "fresh encrypted-manifest verification failed")
+            self._operator(tx, "fresh PAYLOAD_AUDIT verification failed")
         if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
             self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
 
@@ -226,13 +226,13 @@ class TransactionManager:
         if (
             not isinstance(actual, VerificationEvidence)
             or not (
-            actual.level is VerificationLevel.PAYLOAD_AUDIT
-            or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
-        )
+                actual.level is VerificationLevel.PAYLOAD_AUDIT
+                or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
+            )
             or not actual.manifest_ok
             or actual.file_count != marker.verification.file_count
         ):
-            self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
+            self._operator(tx, f"previous generation failed fresh PAYLOAD_AUDIT verification at {path_value}")
 
     def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
         """Prove the non-target A/B slot remains a restore-ready fallback."""
@@ -253,9 +253,9 @@ class TransactionManager:
             marker.slot is not other_slot
             or marker.device_udid.casefold() != tx.device_udid.casefold()
             or not (
-            marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
-            or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
-        )
+                marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
+                or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
+            )
             or not marker.verification.manifest_ok
             or marker.durability is None
         ):
