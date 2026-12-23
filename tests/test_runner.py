@@ -1514,11 +1514,13 @@ def test_runner_reverifies_candidate_after_receipt_publication(
     config = make_config(tmp_path)
     runner = make_runner(config)
     events = []
+    candidate_path = {"value": None}
     original_candidate_verify = runner.verifier.verify_candidate
     original_verify = runner.verifier.verify
     original_write_receipt = runner._write_completion_marker
 
     def verify_candidate(path, device_udid=None):
+        candidate_path["value"] = Path(path)
         events.append("pre-receipt-audit")
         return original_candidate_verify(path, device_udid)
 
@@ -1527,7 +1529,10 @@ def test_runner_reverifies_candidate_after_receipt_publication(
         return original_write_receipt(*args, **kwargs)
 
     def verify_after_receipt(path, device_udid=None):
-        if (Path(path) / ".backup-complete.json").is_file():
+        if (
+            candidate_path["value"] == Path(path)
+            and (Path(path) / ".backup-complete.json").is_file()
+        ):
             events.append("post-receipt-verification")
         return original_verify(path, device_udid)
 
