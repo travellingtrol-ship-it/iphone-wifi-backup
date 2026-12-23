@@ -73,7 +73,7 @@ def test_adoption_refuses_unverified_legacy_backup(tmp_path: Path) -> None:
         FakeGuard(),
         lambda directory, udid: VerificationEvidence(),
     )
-    with pytest.raises(AdoptionError, match="lacks encrypted-manifest"):
+    with pytest.raises(AdoptionError, match="lacks PAYLOAD_AUDIT"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
     assert not (path / ".iphone-backup-generation.json").exists()
 
