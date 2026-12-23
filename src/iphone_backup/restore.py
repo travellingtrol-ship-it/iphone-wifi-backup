@@ -155,28 +155,39 @@ class BackupRestorer:
                     "generation_uuid": marker.generation_uuid,
                 }
                 accepted.append((marker.created_at, record))
-            except Exception as exc:
+            except (RestoreError, GenerationError, VerificationError, StorageOperationError, OSError) as exc:
                 records.append({
                     "slot": slot.value,
                     "accepted": False,
                     "reason": str(exc) or type(exc).__name__,
                 })
         accepted.sort(key=lambda item: item[0], reverse=True)
+        ordered: list[dict[str, object]] = []
         for index, (_created, record) in enumerate(accepted):
             record["position"] = "latest accepted" if index == 0 else "previous accepted"
-            records.append(record)
-        return records
+            ordered.append(record)
+        ordered.extend(records)
+        return ordered
 
     def list_accepted_backups(self) -> list[dict[str, object]]:
         """Show available accepted slots with dates and verification levels."""
         try:
-            filesystem_type = self.storage_guard.validate()
-            validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
-            if callable(validate_backup_path):
-                validate_backup_path(self.config.backup_root)
-        except Exception as exc:
-            raise RestoreError("external backup SSD identity check failed") from exc
-        return self._inspect_restore_slots(filesystem_type)
+            self.lock.acquire()
+        except LockBusyError as exc:
+            raise RestoreError("another backup or restore operation currently holds the lock") from exc
+        except LockError as exc:
+            raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
+        try:
+            try:
+                filesystem_type = self.storage_guard.validate()
+                validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+                if callable(validate_backup_path):
+                    validate_backup_path(self.config.backup_root)
+            except Exception as exc:
+                raise RestoreError("external backup SSD identity check failed") from exc
+            return self._inspect_restore_slots(filesystem_type)
+        finally:
+            self.lock.release()
 
     def restore(
         self,
