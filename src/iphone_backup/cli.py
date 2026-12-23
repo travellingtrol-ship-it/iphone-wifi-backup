@@ -41,8 +41,7 @@ def _parser() -> argparse.ArgumentParser:
     restore.add_argument("--target-udid", help="UDID of the destination iPhone")
     restore.add_argument(
         "--expected-generation-uuid",
-        required=True,
-        help="generation UUID printed by the backup listing; pins the chosen restore point",
+        help="generation UUID printed by the backup listing; required before an actual restore starts",
     )
     restore.add_argument(
         "--confirm-only-backup",
@@ -133,6 +132,7 @@ def _status(config: BackupConfig) -> int:
         "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
         "transaction_phase": state.transaction.phase.value if state.transaction else None,
         "recovery_note": state.transaction.recovery_note if state.transaction else None,
+        "last_fallback_warning": state.last_fallback_warning,
         "transaction_id": state.transaction.transaction_id if state.transaction else None,
         "operator_resume_phase": (
             state.transaction.operator_resume_phase.value
@@ -286,6 +286,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             if len(accepted) == 1 and not args.confirm_only_backup:
                 print("Only one accepted backup is available. Re-run with --confirm-only-backup to confirm.")
+                return 2
+            if not args.expected_generation_uuid:
+                print("Restore refused: --expected-generation-uuid is required to start a restore. Run restore without --slot to list accepted backups and their UUIDs.")
                 return 2
             if not args.target_udid or not args.confirm_target_udid:
                 print("Supply --target-udid and --confirm-target-udid to authorize the selected restore.")

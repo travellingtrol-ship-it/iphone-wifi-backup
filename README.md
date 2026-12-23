@@ -144,3 +144,8 @@ The systemd user units in `systemd/` check for a due backup every 15 minutes. Th
 ## Licence
 
 GPL-3.0-or-later. See `LICENSE`, `LICENSING.md` and `LEGAL-NOTICE.md`. The legal notice is informational and is not legal advice.
+
+
+## Binary rollback boundary
+
+Generation markers written by this version include `payload_audit_ok` in the verification evidence. The previous (merge-base) version's marker reader rejects that key, so it cannot read markers written after the upgrade. If you roll the binary back, restore only from backups in the old backup root — do not point the old binary at the new backup root. Data safety rests on the A/B slot alternation (the other slot's previous backup is always intact) and on any independent pre-upgrade backup, not on binary rollback of the new root.

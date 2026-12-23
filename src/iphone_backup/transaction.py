@@ -225,43 +225,46 @@ class TransactionManager:
     def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
         """Verify the non-target slot, but never let a damaged fallback block replacement."""
         other_slot = Slot.B if tx.slot is Slot.A else Slot.A
-        other_slot_root = self.root / f"Backup-{other_slot.value}"
-        fallback_dir = resolve_device_backup_path(self.root, other_slot_root, tx.device_udid)
-        fallback_value = str(fallback_dir)
 
         def note_attention(reason: str) -> None:
-            self._persist(replace(
-                tx,
-                recovery_note=f"non-target slot {other_slot.value} needs attention: {reason}",
-            ))
+            self._persist(replace(tx, recovery_note=f"non-target slot {other_slot.value} needs attention: {reason}"))
 
-        if not self._exists(fallback_value):
+        try:
+            other_slot_root = self.root / f"Backup-{other_slot.value}"
+            fallback_dir = resolve_device_backup_path(self.root, other_slot_root, tx.device_udid)
+            fallback_value = str(fallback_dir)
+        except Exception as exc:
             if tx.previous_uuid is None:
                 return
-            note_attention("fallback generation is missing")
+            note_attention(f"cannot resolve non-target slot path ({type(exc).__name__})")
+            return
+        try:
+            fallback_exists = self._exists(fallback_value)
+        except Exception as exc:
+            if tx.previous_uuid is None:
+                return
+            note_attention(f"cannot inspect non-target slot ({type(exc).__name__})")
+            return
+        if not fallback_exists:
+            if tx.previous_uuid is None:
+                return
+            note_attention(f"non-target fallback slot {other_slot.value} is missing")
             return
         try:
             marker = self._marker(fallback_value)
-            if (
-                marker.slot is not other_slot
-                or marker.device_udid.casefold() != tx.device_udid.casefold()
-                or not has_payload_audit_evidence(marker.verification)
-                or marker.durability is None
-            ):
-                note_attention("fallback marker is not PAYLOAD_AUDIT restore-ready")
-                return
-            actual = self.verification_runner(
-                self._path(fallback_value, must_exist=True), tx.device_udid
-            )
-            if (
-                not isinstance(actual, VerificationEvidence)
-                or not has_payload_audit_evidence(actual)
-                or actual.file_count != marker.verification.file_count
-            ):
-                note_attention("fresh fallback PAYLOAD_AUDIT did not match its marker")
-                return
+        except NeedsOperatorError as exc:
+            note_attention(f"non-target fallback slot {other_slot.value} has no valid generation marker: {exc}")
+            return
+        if marker.slot is not other_slot or marker.device_udid.casefold() != tx.device_udid.casefold() or not has_payload_audit_evidence(marker.verification) or marker.durability is None:
+            note_attention(f"non-target fallback slot {other_slot.value} is not recorded as PAYLOAD_AUDIT restore-ready")
+            return
+        try:
+            actual = self.verification_runner(self._path(fallback_value, must_exist=True), tx.device_udid)
         except Exception as exc:
-            note_attention(f"fallback verification failed ({type(exc).__name__})")
+            note_attention(f"non-target fallback slot {other_slot.value} failed full payload verification: {exc}")
+            return
+        if not isinstance(actual, VerificationEvidence) or not has_payload_audit_evidence(actual) or actual.file_count != marker.verification.file_count:
+            note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
@@ -275,6 +278,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else state.last_fallback_warning),
             )
         try:
             self.state_store.update(transform)
@@ -283,7 +287,9 @@ class TransactionManager:
 
     def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
         updated = replace(
-            tx, phase=phase, recovery_note=None, operator_resume_phase=None
+            tx, phase=phase,
+            recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None),
+            operator_resume_phase=None
         )
         self._persist(updated)
         return updated
@@ -468,6 +474,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
         return "aborted"
@@ -525,12 +532,10 @@ class TransactionManager:
             # restore-ready before any promotion namespace change.
             self._verify_previous_generation(tx, tx.active_path)
         self._verify_other_slot_fallback(tx)
+        fallback_note = tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None
         ready = replace(
-            tx,
-            phase=TransactionPhase.CANDIDATE_READY,
-            recovery_note=None,
-            verification=candidate_marker.verification,
-            durability=durability,
+            tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=fallback_note,
+            verification=candidate_marker.verification, durability=durability,
         )
         try:
             self.state_store.update(
@@ -592,20 +597,17 @@ class TransactionManager:
                 raise NeedsOperatorError("unapplied swap has no recorded active predecessor")
             if not self._exists(tx.active_path) or self._exists(tx.rollback_path):
                 raise NeedsOperatorError("active predecessor is missing or swap state is ambiguous; refusing to abandon")
-            self._verify_previous_generation(tx, tx.active_path)
-            if tx.recovery_note != "abandonment in progress":
-                if not self._exists(tx.candidate_path):
-                    raise NeedsOperatorError("staged candidate is missing; refusing to abandon")
-                self._assert_candidate(tx, tx.candidate_path)
-                intent = replace(
-                    tx,
-                    phase=TransactionPhase.NEEDS_OPERATOR,
-                    operator_resume_phase=resume_phase,
-                    recovery_note="abandonment in progress",
-                )
-                self._persist(intent)
-                tx = intent
+            try:
+                self._verify_previous_generation(tx, tx.active_path)
+            except NeedsOperatorError:
+                current = self.state_store.load().transaction
+                if current is not None and current.transaction_id == tx.transaction_id:
+                    self._persist(replace(current, recovery_note=tx.recovery_note))
+                raise
+            intent = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, operator_resume_phase=resume_phase, recovery_note="abandonment in progress")
+            self._persist(intent)
             if self._exists(tx.candidate_path):
+                self._assert_candidate(tx, tx.candidate_path)
                 self._delete_generation_tree(Path(tx.candidate_path), tx.candidate_uuid, tx.slot)
             self.state_store.update(lambda state: PersistentState(
                 revision=state.revision, scheduler=state.scheduler, transaction=None,
@@ -867,7 +869,7 @@ class TransactionManager:
                     return PersistentState(
                         revision=state.revision,
                         scheduler=scheduler,
-                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
+                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None)),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=PendingSettingsAudit(
@@ -878,7 +880,7 @@ class TransactionManager:
                         ),
                     )
                 self.state_store.update(commit)
-                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None)
+                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None))
                 return self._continue_retirement(tx)
 
             if tx.phase in {

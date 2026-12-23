@@ -416,6 +416,7 @@ class PersistentState:
     last_storage_alert_at: datetime | None = None
     last_full_backup_alert_at: datetime | None = None
     pending_settings_audit: PendingSettingsAudit | None = None
+    last_fallback_warning: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scheduler, SchedulerState):
@@ -424,6 +425,8 @@ class PersistentState:
             raise ModelError("transaction must be TransactionRecord or null")
         if self.pending_settings_audit is not None and not isinstance(self.pending_settings_audit, PendingSettingsAudit):
             raise ModelError("pending_settings_audit must be PendingSettingsAudit or null")
+        if self.last_fallback_warning is not None and not isinstance(self.last_fallback_warning, str):
+            raise ModelError("last_fallback_warning must be a string or null")
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
             raise ModelError("revision must be a non-negative integer")
 
@@ -436,12 +439,14 @@ class PersistentState:
             "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
             "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
             "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
+            "last_fallback_warning": self.last_fallback_warning,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
         _keys(data, {"schema_version", "revision", "scheduler", "transaction",
-                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit"}, "state")
+                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit",
+                     "last_fallback_warning"}, "state")
         if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
         revision = data.get("revision")
@@ -460,6 +465,7 @@ class PersistentState:
             last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
             last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
             pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
+            last_fallback_warning=data.get("last_fallback_warning"),
         )
 
 

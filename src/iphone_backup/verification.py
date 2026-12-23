@@ -67,7 +67,8 @@ class EncryptedBackupVerifier:
 
     def __init__(self, config: VerificationConfig):
         self.config = config
-        self._audit_cache: dict[tuple[str, str, str], VerificationEvidence] = {}
+        self._audit_cache: dict[tuple[str, str, str, str, bool, str], VerificationEvidence] = {}
+        self._audit_cache_limit = 32
 
     def _secret_tool_path(self) -> str:
         path = self.config.secret_tool or shutil.which("secret-tool")
@@ -664,30 +665,50 @@ class EncryptedBackupVerifier:
         self, backup_directory: Path, device_udid: str | None = None
     ) -> VerificationEvidence:
         """Require a complete payload audit before a candidate can receive its receipt."""
-        try:
-            cache_key = self._audit_cache_key(Path(backup_directory), require_receipt=False)
-            cached = self._audit_cache.get(cache_key)
-            if cached is not None:
-                return cached
-            with self._open_candidate(backup_directory, device_udid) as backup:
-                file_count, _total_size, details = self._audit_payload(
-                    backup, Path(backup_directory)
-                )
-        except VerificationError:
-            raise
-        except Exception as exc:
-            raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
-        evidence = VerificationEvidence(
-            level=VerificationLevel.PAYLOAD_AUDIT,
-            verified_at=datetime.now(timezone.utc),
-            file_count=file_count,
-            manifest_ok=True,
-            details=details,
-        )
+        backup_directory = Path(backup_directory)
+        expected_udid = device_udid or self.config.device_udid
+        if expected_udid.casefold() != self.config.device_udid.casefold():
+            raise VerificationError("requested device identity differs from verifier configuration")
+        if not backup_directory.is_dir() or backup_directory.is_symlink():
+            raise VerificationError("backup directory is missing or is not a real directory")
+        cache_key = self._audit_cache_key(backup_directory, require_receipt=False, device_udid=expected_udid)
+        cached = self._audit_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        with self._open_candidate(backup_directory, expected_udid) as backup:
+            file_count, _total_size, details = self._audit_payload(backup, backup_directory)
+        evidence = VerificationEvidence(level=VerificationLevel.PAYLOAD_AUDIT, verified_at=datetime.now(timezone.utc), file_count=file_count, manifest_ok=True, details=details)
+        if len(self._audit_cache) >= self._audit_cache_limit:
+            self._audit_cache.clear()
         self._audit_cache[cache_key] = evidence
         return evidence
 
-    def _audit_cache_key(self, backup_directory: Path, *, require_receipt: bool) -> tuple[str, str, str]:
+    def _payload_tree_fingerprint(self, backup_directory: Path) -> str:
+        """Cheap fingerprint of payload paths and file metadata; no decryption."""
+        digest = hashlib.sha256()
+        try:
+            with os.scandir(backup_directory) as top_entries:
+                names = sorted(entry.name for entry in top_entries if re.fullmatch(r"[0-9a-fA-F]{2}", entry.name) is not None)
+            for name in names:
+                top_path = backup_directory / name
+                top_info = top_path.lstat()
+                if stat.S_ISLNK(top_info.st_mode) or not stat.S_ISDIR(top_info.st_mode):
+                    raise VerificationError(f"payload hash directory is unsafe: {name}")
+                with os.scandir(top_path) as items:
+                    item_names = sorted(item.name for item in items)
+                for item_name in item_names:
+                    item_path = top_path / item_name
+                    info = item_path.lstat()
+                    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                        raise VerificationError(f"payload tree contains a non-regular entry: {item_name}")
+                    digest.update(f"{name}/{item_name}|{info.st_size}|{info.st_mtime_ns}|{info.st_ctime_ns}|{info.st_ino}\n".encode("utf-8"))
+        except VerificationError:
+            raise
+        except OSError as exc:
+            raise VerificationError("payload tree fingerprint is unreadable") from exc
+        return digest.hexdigest()
+
+    def _audit_cache_key(self, backup_directory: Path, *, require_receipt: bool, device_udid: str) -> tuple[str, str, str, str, bool, str]:
         resolved = str(backup_directory.resolve())
         manifest_digest = hashlib.sha256(self._read_manifest_bytes(backup_directory)).hexdigest()
         identities: list[str] = []
@@ -695,35 +716,32 @@ class EncryptedBackupVerifier:
             marker_path = backup_directory / marker_name
             try:
                 marker_info = marker_path.stat(follow_symlinks=False)
-                identities.append(":".join(str(value) for value in (
-                    marker_info.st_dev, marker_info.st_ino, marker_info.st_size,
-                    marker_info.st_mtime_ns, marker_info.st_ctime_ns,
-                )))
+                identities.append(":".join(str(value) for value in (marker_info.st_dev, marker_info.st_ino, marker_info.st_size, marker_info.st_mtime_ns, marker_info.st_ctime_ns)))
             except FileNotFoundError:
                 identities.append("missing")
-        return resolved, manifest_digest, "|".join(identities)
+        return (resolved, manifest_digest, "|".join(identities), self._payload_tree_fingerprint(backup_directory), require_receipt, device_udid)
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Require receipt integrity and a complete payload audit for accepted backups."""
-        try:
-            cache_key = self._audit_cache_key(Path(backup_directory), require_receipt=True)
-            cached = self._audit_cache.get(cache_key)
-            if cached is not None:
-                return cached
-            with self.open_backup(backup_directory, device_udid) as backup:
-                file_count, _total_size, details = self._audit_payload(
-                    backup, Path(backup_directory)
-                )
-        except VerificationError:
-            raise
-        except Exception as exc:
-            raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
-        evidence = VerificationEvidence(
-            level=VerificationLevel.PAYLOAD_AUDIT,
-            verified_at=datetime.now(timezone.utc),
-            file_count=file_count,
-            manifest_ok=True,
-            details=details,
-        )
+        backup_directory = Path(backup_directory)
+        expected_udid = device_udid or self.config.device_udid
+        if expected_udid.casefold() != self.config.device_udid.casefold():
+            raise VerificationError("requested device identity differs from verifier configuration")
+        if not backup_directory.is_dir() or backup_directory.is_symlink():
+            raise VerificationError("backup directory is missing or is not a real directory")
+        expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+        manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
+        actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+        if actual_digest != expected_manifest_digest:
+            raise VerificationError("backup completion receipt does not match Manifest.db contents")
+        cache_key = self._audit_cache_key(backup_directory, require_receipt=True, device_udid=expected_udid)
+        cached = self._audit_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        with self._open_candidate(backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest) as backup:
+            file_count, _total_size, details = self._audit_payload(backup, backup_directory)
+        evidence = VerificationEvidence(level=VerificationLevel.PAYLOAD_AUDIT, verified_at=datetime.now(timezone.utc), file_count=file_count, manifest_ok=True, details=details)
+        if len(self._audit_cache) >= self._audit_cache_limit:
+            self._audit_cache.clear()
         self._audit_cache[cache_key] = evidence
         return evidence
