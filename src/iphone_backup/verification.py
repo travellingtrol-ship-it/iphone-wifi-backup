@@ -27,6 +27,22 @@ class CompletionReceiptMissingError(VerificationError):
     """Candidate backup has no writer-exit completion receipt."""
 
 
+def has_payload_audit_evidence(evidence: VerificationEvidence) -> bool:
+    """Acceptance requires manifest_ok, a recorded file count, and PAYLOAD_AUDIT
+    or PHYSICAL_RESTORE with explicit payload_audit_ok."""
+    return (
+        evidence.manifest_ok
+        and evidence.file_count is not None
+        and (
+            evidence.level is VerificationLevel.PAYLOAD_AUDIT
+            or (
+                evidence.level is VerificationLevel.PHYSICAL_RESTORE
+                and evidence.payload_audit_ok
+            )
+        )
+    )
+
+
 @dataclass(frozen=True)
 class VerificationConfig:
     device_udid: str
@@ -51,6 +67,7 @@ class EncryptedBackupVerifier:
 
     def __init__(self, config: VerificationConfig):
         self.config = config
+        self._audit_cache: dict[tuple[str, str, str], VerificationEvidence] = {}
 
     def _secret_tool_path(self) -> str:
         path = self.config.secret_tool or shutil.which("secret-tool")
@@ -104,7 +121,7 @@ class EncryptedBackupVerifier:
         return password
 
     @staticmethod
-    def _load_plist_safe(path: Path) -> dict:
+    def _load_plist_safe(path: Path, *, max_size: int = 4 * 1024 * 1024) -> dict:
         fd = -1
         try:
             try:
@@ -121,7 +138,6 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"backup metadata is not a regular file: {path.name}")
             if info.st_nlink != 1:
                 raise VerificationError(f"backup metadata must be a single-link file: {path.name}")
-            max_size = 4 * 1024 * 1024
             if info.st_size > max_size:
                 raise VerificationError(f"backup metadata is unexpectedly large: {path.name}")
             chunks: list[bytes] = []
@@ -322,7 +338,7 @@ class EncryptedBackupVerifier:
         manifest = self._load_plist_safe(backup_directory / "Manifest.plist")
         if manifest.get("IsEncrypted") is not True:
             raise VerificationError("backup manifest does not declare encryption enabled")
-        info = self._load_plist_safe(backup_directory / "Info.plist")
+        info = self._load_plist_safe(backup_directory / "Info.plist", max_size=64 * 1024 * 1024)
         backup_udid = info.get("Unique Identifier") or info.get("Target Identifier")
         if not isinstance(backup_udid, str) or backup_udid.casefold() != expected_udid.casefold():
             raise VerificationError("backup Info.plist does not identify the expected iPhone")
@@ -437,20 +453,16 @@ class EncryptedBackupVerifier:
         fd = -1
         try:
             directory_flags = (
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             )
             directory_fd = os.open(path.parent, directory_flags)
             directory_info = os.fstat(directory_fd)
             if not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_dev != root_device:
                 raise VerificationError(f"payload hash directory is unsafe: {path.parent.name}")
             flags = (
-                os.O_RDONLY
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NONBLOCK", 0)
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
             )
             fd = os.open(path.name, flags, dir_fd=directory_fd)
             opened = os.fstat(fd)
@@ -468,8 +480,26 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"payload changed while opening: {path.name}") from exc
             if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
                 raise VerificationError(f"payload changed while opening: {path.name}")
-            chunks: list[bytes] = []
-            bytes_read = 0
+
+            total_disk = 0
+            plaintext_total = 0
+            pending = b""
+            last_decrypted_block = b""
+            decryptor = None
+            if encrypted:
+                # pyiosbackup 0.2.4 uses AES-CBC with a zero IV and returns
+                # raw padded plaintext. Reproduce that streaming operation while
+                # retaining only one ciphertext fragment and the final plaintext block.
+                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                from cryptography.hazmat.primitives.keywrap import aes_key_unwrap
+                from pyiosbackup.keybag import encryption_key_struct
+
+                wrapped = encryption_key_struct.parse(getattr(entry, "encryption_key", b""))
+                file_key = aes_key_unwrap(backup.keybag.get_key(wrapped.class_), wrapped.key)
+                decryptor = Cipher(
+                    algorithms.AES(file_key), modes.CBC(b"\\x00" * 16)
+                ).decryptor()
+
             eagain_count = 0
             while True:
                 try:
@@ -477,8 +507,6 @@ class EncryptedBackupVerifier:
                 except InterruptedError:
                     continue
                 except BlockingIOError as exc:
-                    # O_NONBLOCK is required for safe opening. Retry transient
-                    # EAGAIN, but fail closed rather than spin indefinitely.
                     eagain_count += 1
                     if eagain_count > 3:
                         raise VerificationError(
@@ -488,15 +516,52 @@ class EncryptedBackupVerifier:
                 eagain_count = 0
                 if not piece:
                     break
-                chunks.append(piece)
-                bytes_read += len(piece)
-            if bytes_read != expected_disk_size:
+                total_disk += len(piece)
+                if not encrypted:
+                    plaintext_total += len(piece)
+                    continue
+                pending += piece
+                usable = (len(pending) // 16) * 16
+                if usable:
+                    decrypted_piece = decryptor.update(pending[:usable])
+                    pending = pending[usable:]
+                    combined = last_decrypted_block + decrypted_piece
+                    if len(combined) >= 16:
+                        plaintext_total += len(combined) - 16
+                        last_decrypted_block = combined[-16:]
+                    else:
+                        last_decrypted_block = combined
+
+            if total_disk != expected_disk_size:
                 raise VerificationError(f"payload byte count differs from manifest size: {path.name}")
-            raw = b"".join(chunks)
+            if encrypted:
+                if pending:
+                    raise VerificationError(f"encrypted payload has a partial final block: {path.name}")
+                tail = decryptor.finalize()
+                combined = last_decrypted_block + tail
+                if len(combined) < 16:
+                    raise VerificationError(f"encrypted payload produced no decrypted block: {path.name}")
+                if len(combined) > 16:
+                    plaintext_total += len(combined) - 16
+                    last_decrypted_block = combined[-16:]
+                else:
+                    last_decrypted_block = combined
+                padding_size = last_decrypted_block[-1]
+                if (
+                    padding_size < 1 or padding_size > 16
+                    or last_decrypted_block[-padding_size:] != bytes([padding_size]) * padding_size
+                ):
+                    raise VerificationError(f"decrypted payload has invalid PKCS7 padding: {path.name}")
+                plaintext_total += len(last_decrypted_block) - padding_size
+            if plaintext_total != expected_size:
+                raise VerificationError(f"payload size differs from manifest: {path.name}")
+            return plaintext_total, ""
         except VerificationError:
             raise
-        except OSError as exc:
-            raise VerificationError(f"payload is missing or unreadable: {path.name}") from exc
+        except Exception as exc:
+            if isinstance(exc, OSError):
+                raise VerificationError(f"payload is missing or unreadable: {path.name}") from exc
+            raise VerificationError(f"payload decryption failed: {path.name}") from exc
         finally:
             if fd >= 0:
                 try:
@@ -508,31 +573,6 @@ class EncryptedBackupVerifier:
                     os.close(directory_fd)
                 except OSError:
                     pass
-
-        try:
-            if encrypted:
-                decrypted = backup.keybag.decrypt(raw, getattr(entry, "encryption_key", b""))
-                if not decrypted or len(decrypted) % 16:
-                    raise ValueError("decrypted payload is not block-aligned")
-                padding_size = decrypted[-1]
-                if (
-                    padding_size < 1
-                    or padding_size > 16
-                    or decrypted[-padding_size:] != bytes([padding_size]) * padding_size
-                ):
-                    raise ValueError("decrypted payload has invalid PKCS7 padding")
-                plaintext = decrypted[:-padding_size]
-            else:
-                plaintext = raw
-        except Exception as exc:
-            raise VerificationError(f"payload decryption failed: {path.name}") from exc
-
-        if len(plaintext) != expected_size:
-            raise VerificationError(f"payload size differs from manifest: {path.name}")
-
-        # pyiosbackup 0.2.4 exposes no per-file content hash. Acceptance is
-        # therefore based on successful read/decryption and the recorded size.
-        return len(plaintext), ""
 
     def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str]:
         """Read and decrypt every regular-file entry and reject unreferenced payload files.
@@ -625,6 +665,10 @@ class EncryptedBackupVerifier:
     ) -> VerificationEvidence:
         """Require a complete payload audit before a candidate can receive its receipt."""
         try:
+            cache_key = self._audit_cache_key(Path(backup_directory), require_receipt=False)
+            cached = self._audit_cache.get(cache_key)
+            if cached is not None:
+                return cached
             with self._open_candidate(backup_directory, device_udid) as backup:
                 file_count, _total_size, details = self._audit_payload(
                     backup, Path(backup_directory)
@@ -633,17 +677,37 @@ class EncryptedBackupVerifier:
             raise
         except Exception as exc:
             raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
-        return VerificationEvidence(
+        evidence = VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
             details=details,
         )
+        self._audit_cache[cache_key] = evidence
+        return evidence
+
+    def _audit_cache_key(self, backup_directory: Path, *, require_receipt: bool) -> tuple[str, str, str]:
+        resolved = str(backup_directory.resolve())
+        manifest_digest = hashlib.sha256(self._read_manifest_bytes(backup_directory)).hexdigest()
+        marker_path = backup_directory / (self.COMPLETION_MARKER if require_receipt else ".iphone-backup-generation.json")
+        try:
+            marker_info = marker_path.stat(follow_symlinks=False)
+            marker_identity = ":".join(str(value) for value in (
+                marker_info.st_dev, marker_info.st_ino, marker_info.st_size,
+                marker_info.st_mtime_ns, marker_info.st_ctime_ns,
+            ))
+        except FileNotFoundError:
+            marker_identity = "missing"
+        return resolved, manifest_digest, marker_identity
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Require receipt integrity and a complete payload audit for accepted backups."""
         try:
+            cache_key = self._audit_cache_key(Path(backup_directory), require_receipt=True)
+            cached = self._audit_cache.get(cache_key)
+            if cached is not None:
+                return cached
             with self.open_backup(backup_directory, device_udid) as backup:
                 file_count, _total_size, details = self._audit_payload(
                     backup, Path(backup_directory)
@@ -652,10 +716,12 @@ class EncryptedBackupVerifier:
             raise
         except Exception as exc:
             raise VerificationError(f"encrypted manifest payload audit failed ({type(exc).__name__})") from exc
-        return VerificationEvidence(
+        evidence = VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
             details=details,
         )
+        self._audit_cache[cache_key] = evidence
+        return evidence
