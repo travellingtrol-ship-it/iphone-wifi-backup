@@ -286,10 +286,12 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
         Slot.A,
         target_udid="target-device",
         confirmed_target_udid="target-device",
+        confirm_only_backup=True,
     )
 
-    assert len(verifier.verified) == 1
-    assert verifier.verified[0][0] != backup_path
+    assert len(verifier.verified) == 2
+    assert verifier.verified[0][0] == backup_path
+    assert verifier.verified[1][0] != backup_path
     assert verifier.verified[0][1] == "source-device"
     assert verifier.password_reads == 1
     assert calls["host"] == "192.0.2.22"
@@ -356,6 +358,7 @@ def test_restore_refuses_unavailable_target_device(tmp_path: Path) -> None:
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
     assert verifier.password_reads == 0
 
