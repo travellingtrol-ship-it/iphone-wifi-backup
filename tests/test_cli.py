@@ -6,6 +6,8 @@ from pathlib import Path
 import iphone_backup.cli as cli_module
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.storage import StorageOperationError
+from iphone_backup.models import PersistentState
+from iphone_backup.state_store import StateStore
 
 
 def make_config(tmp_path: Path) -> BackupConfig:
@@ -181,3 +183,30 @@ def test_restore_with_uuid_reaches_restore_path(tmp_path: Path, monkeypatch) -> 
                               "--confirm-target-udid", "target", "--confirm-only-backup"])
     assert result == 0
     assert calls and calls[0]["expected_generation_uuid"] == "uuid-a"
+
+
+def test_status_stops_reporting_fallback_warning_after_explicit_clear(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config = make_config(tmp_path)
+
+    class ValidGuard:
+        def __init__(self, *args):
+            pass
+        def validate(self):
+            return "ext4"
+
+    monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
+    monkeypatch.setattr(cli_module, "available_bytes", lambda _path: 1024)
+    store = StateStore(config.state_directory / "state.json")
+    warning = "non-target slot B needs attention: damaged"
+    store.save(PersistentState(last_fallback_warning=warning), expected_revision=None)
+
+    assert cli_module._status(config) == 0
+    assert json.loads(capsys.readouterr().out)["last_fallback_warning"] == warning
+
+    store.update(lambda state: __import__("dataclasses").replace(
+        state, last_fallback_warning=None
+    ))
+    assert cli_module._status(config) == 0
+    assert json.loads(capsys.readouterr().out)["last_fallback_warning"] is None
