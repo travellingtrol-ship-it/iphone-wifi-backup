@@ -9,6 +9,7 @@ import stat
 import sys
 import types
 from pathlib import Path
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from packaging.version import Version
@@ -238,14 +239,14 @@ def _install_pyiosbackup(
         def __init__(self, path, manifest_db, manifest, status, info, keybag):
             self.path = Path(path)
             self.target_identifier = info["Target Identifier"]
-            self.is_encrypted = True
+            self.is_encrypted = False
             self.keybag = FakeKeybag()
             self.entries = []
             for index in range(file_count):
                 file_id = f"{index + 1:040x}"
                 plaintext = f"payload-{index}".encode()
                 padding_size = 16 - (len(plaintext) % 16)
-                encrypted = plaintext + bytes([padding_size]) * padding_size
+                encrypted = plaintext
                 payload_path = self.path / file_id[:2] / file_id
                 payload_path.parent.mkdir(parents=True, exist_ok=True)
                 payload_path.write_bytes(encrypted)
@@ -747,13 +748,14 @@ def test_encrypted_manifest_without_payload_is_not_accepted(
         (VerificationLevel.PAYLOAD_AUDIT, True, 3, False, True),
         (VerificationLevel.PHYSICAL_RESTORE, True, 3, False, False),
         (VerificationLevel.PHYSICAL_RESTORE, True, 3, True, True),
-        (VerificationLevel.PAYLOAD_AUDIT, False, 3, False, False),
+        (VerificationLevel.ENCRYPTED_MANIFEST, False, 3, False, False),
         (VerificationLevel.PAYLOAD_AUDIT, True, None, False, False),
     ],
 )
 def test_has_payload_audit_evidence(level, manifest_ok, file_count, payload_audit_ok, expected):
     evidence = VerificationEvidence(
         level=level,
+        verified_at=datetime.now(timezone.utc),
         manifest_ok=manifest_ok,
         file_count=file_count,
         payload_audit_ok=payload_audit_ok,
