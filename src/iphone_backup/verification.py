@@ -497,7 +497,7 @@ class EncryptedBackupVerifier:
                 wrapped = encryption_key_struct.parse(getattr(entry, "encryption_key", b""))
                 file_key = aes_key_unwrap(backup.keybag.get_key(wrapped.class_), wrapped.key)
                 decryptor = Cipher(
-                    algorithms.AES(file_key), modes.CBC(b"\\x00" * 16)
+                    algorithms.AES(file_key), modes.CBC(b"\x00" * 16)
                 ).decryptor()
 
             eagain_count = 0
