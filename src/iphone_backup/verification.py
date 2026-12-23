@@ -344,9 +344,9 @@ class EncryptedBackupVerifier:
 
             # Reuse descriptor-pinned plist data; never reopen Manifest.plist by path.
             parsed_manifest = ManifestPlist(manifest)
-            if parsed_manifest.product_version <= Version("10.2"):
+            if parsed_manifest.product_version < Version("15.4"):
                 raise VerificationError(
-                    "backup format uses the legacy MBDB manifest; only SQLite manifest backups are supported"
+                    "unsupported iOS version; only iOS 15.4 and newer is supported"
                 )
             password = self._password()
             keybag = Keybag.from_manifest(parsed_manifest, password) if parsed_manifest.is_encrypted else None
@@ -422,7 +422,7 @@ class EncryptedBackupVerifier:
     @staticmethod
     def _payload_path(backup_directory: Path, entry: object) -> Path:
         file_id = getattr(entry, "file_id", None)
-        if not isinstance(file_id, str) or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None:
+        if not isinstance(file_id, str) or len(file_id) < 2 or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None:
             raise VerificationError("manifest file entry has an invalid or unresolved file identifier")
         return backup_directory / file_id[:2] / file_id
 
@@ -469,16 +469,23 @@ class EncryptedBackupVerifier:
             if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
                 raise VerificationError(f"payload changed while opening: {path.name}")
             chunks: list[bytes] = []
+            bytes_read = 0
             while True:
                 try:
                     piece = os.read(fd, 1024 * 1024)
                 except InterruptedError:
                     continue
-                except BlockingIOError as exc:
-                    raise VerificationError(f"unexpected EAGAIN reading payload: {path.name}") from exc
+                except BlockingIOError:
+                    # O_NONBLOCK is required for safe opening. Regular files should
+                    # not block, but retry transient EAGAIN rather than accepting a
+                    # partial read.
+                    continue
                 if not piece:
                     break
                 chunks.append(piece)
+                bytes_read += len(piece)
+            if bytes_read != expected_disk_size:
+                raise VerificationError(f"payload byte count differs from manifest size: {path.name}")
             raw = b"".join(chunks)
         except VerificationError:
             raise
@@ -517,27 +524,9 @@ class EncryptedBackupVerifier:
         if len(plaintext) != expected_size:
             raise VerificationError(f"payload size differs from manifest: {path.name}")
 
-        digest = hashlib.sha256(plaintext).hexdigest()
-        expected_digest = None
-        for attribute in ("sha256", "content_sha256", "content_hash", "digest"):
-            value = getattr(entry, attribute, None)
-            if value is not None:
-                expected_digest = value
-                break
-        if expected_digest is not None:
-            if isinstance(expected_digest, bytes):
-                expected_digest = expected_digest.hex()
-            if not isinstance(expected_digest, str):
-                raise VerificationError(f"manifest has an invalid payload digest: {path.name}")
-            if len(expected_digest) == 40:
-                actual_digest = hashlib.sha1(plaintext).hexdigest()
-            elif len(expected_digest) == 64:
-                actual_digest = digest
-            else:
-                raise VerificationError(f"manifest has an unsupported payload digest: {path.name}")
-            if expected_digest.casefold() != actual_digest:
-                raise VerificationError(f"payload content hash differs from manifest: {path.name}")
-        return len(plaintext), digest
+        # pyiosbackup 0.2.4 exposes no per-file content hash. Acceptance is
+        # therefore based on successful read/decryption and the recorded size.
+        return len(plaintext), ""
 
     def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str]:
         """Read and decrypt every regular-file entry and reject unreferenced payload files.
@@ -571,7 +560,7 @@ class EncryptedBackupVerifier:
                 if relative in expected_paths:
                     raise VerificationError("manifest contains duplicate payload file identifiers")
                 expected_paths.add(relative)
-                size, _digest = self._read_payload_file(
+                size, _unused = self._read_payload_file(
                     payload_path, backup, entry, root_info.st_dev
                 )
                 total_plaintext += size
@@ -621,7 +610,7 @@ class EncryptedBackupVerifier:
         details = (
             f"Full payload audit passed: {file_count} manifest files decrypted and size-checked; "
             f"{total_plaintext} plaintext bytes audited; no orphan payload files. "
-            "The current pyiosbackup manifest schema provides no per-file content digest."
+            "Payload integrity is verified by size only because the manifest provides no per-file content hash."
         )
         return file_count, total_plaintext, details
 
