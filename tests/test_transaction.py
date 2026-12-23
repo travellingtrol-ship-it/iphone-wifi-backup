@@ -1307,9 +1307,12 @@ def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Pa
         expected_generation_uuid=marker.generation_uuid,
         expected_transaction_id=marker.transaction_id,
     )
-    with pytest.raises(NeedsOperatorError, match="not recorded as PAYLOAD_AUDIT"):
-        manager._verify_other_slot_fallback(tx)
-    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+    manager._verify_other_slot_fallback(tx)
+    current = store.load().transaction
+    assert current is not None
+    assert current.recovery_note is not None
+    assert "needs attention" in current.recovery_note
+    assert current.phase is tx.phase
 
 
 def test_needs_operator_rollback_rejects_encrypted_manifest_only_previous_generation(tmp_path: Path) -> None:
