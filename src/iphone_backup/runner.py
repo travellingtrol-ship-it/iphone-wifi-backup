@@ -105,7 +105,14 @@ class BackupRunner:
             self.state_store,
             self.storage_guard,
             verification_runner=self.verifier.verify,
+            alert_on_fallback_warning=self._send_fallback_alert,
         )
+
+    def _send_fallback_alert(self, message: str) -> None:
+        try:
+            self.alerts.fallback_warning_alert(message, datetime.now(timezone.utc))
+        except Exception:
+            self.logger.exception("could not deliver fallback-warning alert")
 
     def _validated_free_space(self, path: Path, now: datetime | None = None) -> int:
         """Revalidate SSD identity and send a throttled warning if transfer space is low."""
