@@ -468,6 +468,7 @@ class BackupRunner:
                     "backup root contains transaction or unknown entries; manual reconciliation is required"
                 )
 
+            adopted_markers = {}
             for slot in (Slot.A, Slot.B):
                 slot_root = self.config.backup_root / f"Backup-{slot.value}"
                 try:
@@ -482,7 +483,7 @@ class BackupRunner:
                 )
                 if not device_path.exists():
                     continue
-                self.adopter.adopt(
+                adopted_markers[slot] = self.adopter.adopt(
                     device_path,
                     slot=slot,
                     device_udid=self.config.device_udid,
@@ -490,7 +491,30 @@ class BackupRunner:
 
             legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
             if legacy_state is None:
-                scheduler = SchedulerState(pending_slot=Slot.A)
+                if adopted_markers:
+                    latest_slot = max(
+                        adopted_markers,
+                        key=lambda item: adopted_markers[item].created_at,
+                    )
+                    next_slot = Slot.B if latest_slot is Slot.A else Slot.A
+                    marker_a = adopted_markers.get(Slot.A)
+                    marker_b = adopted_markers.get(Slot.B)
+                    scheduler = SchedulerState(
+                        last_slot=latest_slot,
+                        last_full_a_at=(
+                            marker_a.created_at
+                            if marker_a is not None and marker_a.full_backup is True
+                            else None
+                        ),
+                        last_full_b_at=(
+                            marker_b.created_at
+                            if marker_b is not None and marker_b.full_backup is True
+                            else None
+                        ),
+                        pending_slot=next_slot,
+                    )
+                else:
+                    scheduler = SchedulerState(pending_slot=Slot.A)
             else:
                 def legacy_time(value: str | None) -> datetime | None:
                     return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
@@ -506,9 +530,12 @@ class BackupRunner:
             initial = PersistentState(scheduler=scheduler)
             self.state_store.save(initial, expected_revision=None)
             self.logger.info(
-                "initialized journal after verifying existing generations; next scheduled backup is a full A"
+                "initialized journal after verifying existing generations; next scheduled slot is %s",
+                scheduler.pending_slot.value if scheduler.pending_slot else "unspecified"
             )
-            return "initialized:legacy-state-imported" if legacy_state is not None else "initialized:full-A-pending"
+            if legacy_state is not None:
+                return "initialized:legacy-state-imported"
+            return "initialized:full-A-pending" if not adopted_markers else f"initialized:next-slot-{scheduler.pending_slot.value}-pending"
         finally:
             self.lock.release()
 
@@ -609,6 +636,7 @@ class BackupRunner:
             )
             device_directory_name = active_path.name
             previous_uuid = None
+            previous_full_backup = None
             if self._path_exists(active_path):
                 previous_marker = self.adopter.adopt(
                     active_path,
@@ -616,8 +644,11 @@ class BackupRunner:
                     device_udid=device_udid,
                 )
                 previous_uuid = previous_marker.generation_uuid
+                previous_full_backup = previous_marker.full_backup
 
-            full = plan.full or previous_uuid is None
+            # An adopted legacy generation with unknown full/incremental lineage
+            # is not a safe incremental base; force a full replacement.
+            full = plan.full or previous_uuid is None or previous_full_backup is None
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
             candidate_parent = self.config.backup_root / ".staging" / transaction_id
