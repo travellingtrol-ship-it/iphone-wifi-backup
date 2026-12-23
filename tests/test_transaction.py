@@ -1475,3 +1475,97 @@ def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkey
     assert ready is not None and ready.phase is TransactionPhase.CANDIDATE_READY
     assert ready.recovery_note == "non-target slot B needs attention: ambiguous layout"
     assert store.load().last_fallback_warning == ready.recovery_note
+
+
+def test_clean_fallback_recheck_explicitly_clears_persisted_warning(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    warning = "non-target slot B needs attention: damaged"
+    store.update(lambda state: replace(state, last_fallback_warning=warning))
+    current = store.load().transaction
+    assert current is not None
+    manager._verify_other_slot_fallback(current)
+    assert store.load().last_fallback_warning is None
+
+
+@pytest.mark.parametrize("failure", ["open", "fsync"])
+def test_abandon_absent_candidate_fails_closed_when_parent_barrier_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import shutil
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    def delete_then_interrupt(path, generation_uuid, slot):
+        shutil.rmtree(path)
+        raise OSError("interrupted after candidate removal")
+
+    monkeypatch.setattr(manager, "_delete_generation_tree", delete_then_interrupt)
+    with pytest.raises(OSError, match="interrupted after candidate removal"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    assert not Path(tx.candidate_path).exists()
+    assert store.load().transaction is not None
+
+    if failure == "open":
+        def fail_open(_parent):
+            raise OSError("parent open denied")
+        monkeypatch.setattr(manager, "_open_parent_for_generation", fail_open)
+    else:
+        def open_parent(parent):
+            return os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        monkeypatch.setattr(manager, "_open_parent_for_generation", open_parent)
+        def fail_fsync(_fd):
+            raise OSError("parent fsync denied")
+        monkeypatch.setattr("iphone_backup.transaction.os.fsync", fail_fsync)
+
+    with pytest.raises(NeedsOperatorError, match="parent durability|durably sync"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    pending = store.load().transaction
+    assert pending is not None
+    assert pending.recovery_note == "abandonment in progress"
+
+
+def test_abandon_retry_finishes_empty_markerless_candidate_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    original_rmdir = os.rmdir
+    interrupted = False
+    def interrupt_final_rmdir(path, *args, **kwargs):
+        nonlocal interrupted
+        if not interrupted and Path(path) == Path(tx.candidate_path).name:
+            interrupted = True
+            raise OSError("interrupted after marker unlink")
+        return original_rmdir(path, *args, **kwargs)
+
+    monkeypatch.setattr("iphone_backup.transaction.os.rmdir", interrupt_final_rmdir)
+    with pytest.raises(NeedsOperatorError, match="cannot safely retire"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    candidate = Path(tx.candidate_path)
+    assert candidate.is_dir()
+    assert list(candidate.iterdir()) == []
+    pending = store.load().transaction
+    assert pending is not None and pending.recovery_note == "abandonment in progress"
+
+    monkeypatch.setattr("iphone_backup.transaction.os.rmdir", original_rmdir)
+    assert manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap") == "unapplied-swap-abandoned"
+    assert not candidate.exists()
+    assert store.load().transaction is None
