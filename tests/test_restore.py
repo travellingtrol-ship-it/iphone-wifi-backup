@@ -664,3 +664,20 @@ def test_restore_slot_inspection_does_not_swallow_unexpected_programming_errors(
     )
     with pytest.raises(RuntimeError, match="unexpected bug"):
         restorer._inspect_restore_slots("ext4")
+
+
+def test_restore_listing_rejects_fresh_file_count_mismatch(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, slot=Slot.A, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    verifier = FakeVerifier()
+    verifier.verify = lambda _path, _udid: VerificationEvidence(
+        level=VerificationLevel.PAYLOAD_AUDIT,
+        verified_at=datetime.now(timezone.utc),
+        file_count=99,
+        manifest_ok=True,
+    )
+    restorer = BackupRestorer(config, verifier, storage_guard=FakeGuard())
+    records = restorer.list_accepted_backups()
+    accepted = next(item for item in records if item["slot"] == "A")
+    assert accepted["accepted"] is False
+    assert "did not match the generation marker" in str(accepted["reason"])
