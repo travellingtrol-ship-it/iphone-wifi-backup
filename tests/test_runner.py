@@ -1403,3 +1403,22 @@ def test_runner_rejects_encrypted_manifest_only_evidence_before_receipt(tmp_path
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
+
+
+
+def test_runner_rejects_missing_post_receipt_file_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    monkeypatch.setattr(
+        runner.verifier,
+        "verify",
+        lambda path, device_udid=None: VerificationEvidence(
+            level=VerificationLevel.PAYLOAD_AUDIT,
+            verified_at=datetime.now(timezone.utc),
+            file_count=None,
+            manifest_ok=True,
+        ),
+    )
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result == "failed"
