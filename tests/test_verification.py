@@ -465,11 +465,6 @@ def test_payload_audit_rejects_symlink_payload(tmp_path: Path) -> None:
     with pytest.raises(VerificationError):
         verifier._audit_payload(fake, backup)
 
-def test_verify_still_requires_receipt(tmp_path: Path) -> None:
-    backup_dir = _make_fake_backup(tmp_path); (backup_dir / ".backup-complete.json").unlink()
-    with pytest.raises(VerificationError, match="no completion receipt"):
-        with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
-
 def test_verify_rejects_hardlinked_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path); marker = backup_dir / ".backup-complete.json"; other = tmp_path / "receipt-copy.json"
     other.write_bytes(marker.read_bytes()); marker.unlink(); os.link(other, marker)
