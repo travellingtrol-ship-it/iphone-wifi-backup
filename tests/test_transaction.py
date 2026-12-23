@@ -1521,8 +1521,13 @@ def test_abandon_absent_candidate_fails_closed_when_parent_barrier_fails(
         def open_parent(parent):
             return os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         monkeypatch.setattr(manager, "_open_parent_for_generation", open_parent)
-        def fail_fsync(_fd):
-            raise OSError("parent fsync denied")
+        expected_parent = Path(tx.candidate_path).parent.stat()
+        original_fsync = os.fsync
+        def fail_fsync(fd):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (expected_parent.st_dev, expected_parent.st_ino):
+                raise OSError("parent fsync denied")
+            return original_fsync(fd)
         monkeypatch.setattr("iphone_backup.transaction.os.fsync", fail_fsync)
 
     with pytest.raises(NeedsOperatorError, match="parent durability|durably sync"):
@@ -1551,7 +1556,7 @@ def test_abandon_retry_finishes_empty_markerless_candidate_directory(
     interrupted = False
     def interrupt_final_rmdir(path, *args, **kwargs):
         nonlocal interrupted
-        if not interrupted and Path(path) == Path(tx.candidate_path).name:
+        if not interrupted and str(path) == Path(tx.candidate_path).name:
             interrupted = True
             raise OSError("interrupted after marker unlink")
         return original_rmdir(path, *args, **kwargs)
