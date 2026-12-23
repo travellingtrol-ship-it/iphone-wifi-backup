@@ -838,7 +838,7 @@ def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(t
     corrupted = bytearray(ciphertext)
     corrupted[-1] ^= 0x01
     payload.write_bytes(corrupted)
-    with pytest.raises(VerificationError, match="payload decryption failed"):
+    with pytest.raises(VerificationError, match="invalid PKCS7 padding"):
         EncryptedBackupVerifier._read_payload_file(
             payload, backup, entry, root.stat().st_dev
         )
