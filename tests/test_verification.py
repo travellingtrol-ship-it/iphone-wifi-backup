@@ -15,11 +15,12 @@ from packaging.version import Version
 
 import pytest
 
-from iphone_backup.models import VerificationLevel
+from iphone_backup.models import VerificationEvidence, VerificationLevel
 from iphone_backup.verification import (
     EncryptedBackupVerifier,
     VerificationConfig,
     VerificationError,
+    has_payload_audit_evidence,
 )
 
 
@@ -736,3 +737,64 @@ def test_encrypted_manifest_without_payload_is_not_accepted(
     )
     with pytest.raises(VerificationError, match="contains no files"):
         verifier.verify_candidate(backup_path, "device-1")
+
+
+
+@pytest.mark.parametrize(
+    ("level", "manifest_ok", "file_count", "payload_audit_ok", "expected"),
+    [
+        (VerificationLevel.ENCRYPTED_MANIFEST, True, 3, False, False),
+        (VerificationLevel.PAYLOAD_AUDIT, True, 3, False, True),
+        (VerificationLevel.PHYSICAL_RESTORE, True, 3, False, False),
+        (VerificationLevel.PHYSICAL_RESTORE, True, 3, True, True),
+        (VerificationLevel.PAYLOAD_AUDIT, False, 3, False, False),
+        (VerificationLevel.PAYLOAD_AUDIT, True, None, False, False),
+    ],
+)
+def test_has_payload_audit_evidence(level, manifest_ok, file_count, payload_audit_ok, expected):
+    evidence = VerificationEvidence(
+        level=level,
+        manifest_ok=manifest_ok,
+        file_count=file_count,
+        payload_audit_ok=payload_audit_ok,
+    )
+    assert has_payload_audit_evidence(evidence) is expected
+
+
+def test_info_plist_can_use_expanded_size_limit(tmp_path: Path) -> None:
+    path = tmp_path / "Info.plist"
+    _write_plist(path, {"padding": "x" * (4 * 1024 * 1024 + 128)})
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    with pytest.raises(VerificationError, match="unexpectedly large"):
+        verifier._load_plist_safe(path)
+    assert len(verifier._load_plist_safe(path, max_size=64 * 1024 * 1024)["padding"]) > 4 * 1024 * 1024
+
+
+def test_audit_cache_reuses_matching_manifest_and_invalidates_changed_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    backup = tmp_path / "cache-backup"
+    backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest-one")
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    calls = {"audit": 0}
+
+    @contextmanager
+    def open_candidate(_path, _device_udid=None):
+        yield object()
+
+    def audit(_backup, _path):
+        calls["audit"] += 1
+        return 2, 10, "ok"
+
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+    first = verifier.verify_candidate(backup)
+    second = verifier.verify_candidate(backup)
+    assert first == second
+    assert calls["audit"] == 1
+    (backup / "Manifest.db").write_bytes(b"manifest-two")
+    verifier.verify_candidate(backup)
+    assert calls["audit"] == 2
