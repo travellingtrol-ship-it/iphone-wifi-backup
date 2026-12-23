@@ -297,10 +297,8 @@ class BackupRestorer:
                             raise RestoreError("private restore snapshot has a different generation identity")
                         evidence = self.verifier.verify(snapshot_backup, source_udid)
                         if (
-                            not (
-                                evidence.level is VerificationLevel.PAYLOAD_AUDIT
-                                or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
-                            )
+                            not has_payload_audit_evidence(evidence)
+                            or not evidence.manifest_ok
                             or evidence.file_count != marker.verification.file_count
                         ):
                             raise RestoreError("private restore snapshot failed PAYLOAD_AUDIT or differs from its generation marker")
