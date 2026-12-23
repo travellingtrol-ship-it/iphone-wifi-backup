@@ -564,3 +564,49 @@ def test_restore_accepts_physical_restore_only_when_payload_audit_evidence_is_pr
     )
     available = restorer.list_accepted_backups()
     assert any(item.get("accepted") is True for item in available)
+
+
+
+def test_restore_refuses_stale_generation_uuid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="generation is no longer at this slot"):
+        restorer.restore(
+            Slot.A,
+            expected_generation_uuid=str(uuid4()),
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+            confirm_only_backup=True,
+        )
+
+
+def test_restore_snapshot_requires_manifest_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+
+    class SnapshotManifestFalseVerifier(FakeVerifier):
+        def verify(self, path, device_udid):
+            evidence = super().verify(path, device_udid)
+            if len(self.verified) == 2:
+                return replace(evidence, manifest_ok=False)
+            return evidence
+
+    restorer = BackupRestorer(
+        config, SnapshotManifestFalseVerifier(),
+        storage_guard=FakeGuard(), discovery_factory=FakeDiscovery,
+    )
+    with pytest.raises(RestoreError, match="private restore snapshot"):
+        restorer.restore(
+            Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+            confirm_only_backup=True,
+        )
