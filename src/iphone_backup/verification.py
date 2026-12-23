@@ -428,15 +428,31 @@ class EncryptedBackupVerifier:
 
     @staticmethod
     def _read_payload_file(path: Path, backup: object, entry: object, root_device: int) -> tuple[int, str]:
+        expected_size = getattr(entry, "size", None)
+        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
+            raise VerificationError(f"manifest has an invalid payload size: {path.name}")
+        encrypted = bool(getattr(backup, "is_encrypted", False))
+        expected_disk_size = ((expected_size // 16) + 1) * 16 if encrypted else expected_size
+        directory_fd = -1
         fd = -1
         try:
+            directory_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            directory_fd = os.open(path.parent, directory_flags)
+            directory_info = os.fstat(directory_fd)
+            if not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_dev != root_device:
+                raise VerificationError(f"payload hash directory is unsafe: {path.parent.name}")
             flags = (
                 os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0)
                 | getattr(os, "O_NONBLOCK", 0)
             )
-            fd = os.open(path, flags)
+            fd = os.open(path.name, flags, dir_fd=directory_fd)
             opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode):
                 raise VerificationError(f"payload is not a regular file: {path.name}")
@@ -444,8 +460,10 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"payload must be a single-link file: {path.name}")
             if opened.st_dev != root_device:
                 raise VerificationError(f"payload crosses the backup filesystem boundary: {path.name}")
+            if opened.st_size != expected_disk_size:
+                raise VerificationError(f"payload on-disk size differs from manifest: {path.name}")
             try:
-                current = path.lstat()
+                current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
             except OSError as exc:
                 raise VerificationError(f"payload changed while opening: {path.name}") from exc
             if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
@@ -472,9 +490,14 @@ class EncryptedBackupVerifier:
                     os.close(fd)
                 except OSError:
                     pass
+            if directory_fd >= 0:
+                try:
+                    os.close(directory_fd)
+                except OSError:
+                    pass
 
         try:
-            if getattr(backup, "is_encrypted", False):
+            if encrypted:
                 decrypted = backup.keybag.decrypt(raw, getattr(entry, "encryption_key", b""))
                 from cryptography.hazmat.primitives import padding
                 unpadder = padding.PKCS7(128).unpadder()
@@ -484,9 +507,6 @@ class EncryptedBackupVerifier:
         except Exception as exc:
             raise VerificationError(f"payload decryption failed: {path.name}") from exc
 
-        expected_size = getattr(entry, "size", None)
-        if not isinstance(expected_size, int) or isinstance(expected_size, bool) or expected_size < 0:
-            raise VerificationError(f"manifest has an invalid payload size: {path.name}")
         if len(plaintext) != expected_size:
             raise VerificationError(f"payload size differs from manifest: {path.name}")
 
@@ -500,7 +520,15 @@ class EncryptedBackupVerifier:
         if expected_digest is not None:
             if isinstance(expected_digest, bytes):
                 expected_digest = expected_digest.hex()
-            if not isinstance(expected_digest, str) or expected_digest.casefold() != digest:
+            if not isinstance(expected_digest, str):
+                raise VerificationError(f"manifest has an invalid payload digest: {path.name}")
+            if len(expected_digest) == 40:
+                actual_digest = hashlib.sha1(plaintext).hexdigest()
+            elif len(expected_digest) == 64:
+                actual_digest = digest
+            else:
+                raise VerificationError(f"manifest has an unsupported payload digest: {path.name}")
+            if expected_digest.casefold() != actual_digest:
                 raise VerificationError(f"payload content hash differs from manifest: {path.name}")
         return len(plaintext), digest
 
@@ -548,10 +576,15 @@ class EncryptedBackupVerifier:
 
         actual_paths: set[str] = set()
         try:
+            allowed_metadata = set(self.REQUIRED_FILES) | {
+                self.COMPLETION_MARKER, ".iphone-backup-generation.json"
+            }
             with os.scandir(backup_directory) as top_entries:
                 for top in top_entries:
-                    if re.fullmatch(r"[0-9a-fA-F]{2}", top.name) is None:
+                    if top.name in allowed_metadata:
                         continue
+                    if re.fullmatch(r"[0-9a-fA-F]{2}", top.name) is None:
+                        raise VerificationError(f"unaccounted backup entry is present: {top.name}")
                     top_info = top.stat(follow_symlinks=False)
                     if stat.S_ISLNK(top_info.st_mode) or not stat.S_ISDIR(top_info.st_mode):
                         raise VerificationError(f"payload hash directory is not a real directory: {top.name}")
