@@ -80,7 +80,10 @@ def make_generation(
     )
 
 
-def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True):
+def setup_transaction(
+    tmp_path: Path, *, with_previous: bool = True, full_backup: bool = True,
+    verification_runner=None,
+):
     root = tmp_path / "ssd"
     root.mkdir()
     slot = Slot.A
@@ -109,7 +112,11 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
     store = StateStore(tmp_path / "internal" / "state.json")
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
-        verification_runner=lambda path, device_udid: read_marker(path).verification,
+        verification_runner=(
+            verification_runner
+            if verification_runner is not None
+            else lambda path, device_udid: read_marker(path).verification
+        ),
     )
     tx = TransactionRecord(
         transaction_id=txid,
@@ -1131,3 +1138,75 @@ def test_abandon_unapplied_swap_refuses_missing_or_ambiguous_predecessor(
     assert store.load().transaction is not None
     if ambiguity == "rollback-present":
         assert Path(tx.rollback_path).is_dir()
+
+
+def test_registration_refuses_previous_generation_without_fresh_payload_audit(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    txid = str(uuid4())
+    candidate_uuid = str(uuid4())
+    previous_uuid = str(uuid4())
+    candidate_path = root / ".staging" / txid
+    active_path = root / "Backup-A"
+    rollback_path = root / ".rollback" / txid
+    rejected_path = root / ".rejected" / txid
+    quarantine_path = root / ".quarantine" / txid
+    make_generation(
+        active_path,
+        generation_uuid=previous_uuid,
+        transaction_id=str(uuid4()),
+        full_backup=True,
+    )
+    make_generation(
+        root / "Backup-B" / "test-device",
+        generation_uuid=str(uuid4()),
+        transaction_id=str(uuid4()),
+        slot=Slot.B,
+        full_backup=True,
+    )
+    store = StateStore(tmp_path / "internal" / "state.json")
+
+    def verifier(path: Path, _device_udid: str):
+        if Path(path) == active_path:
+            return VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            )
+        return read_marker(Path(path)).verification
+
+    manager = TransactionManager(root, store, FakeStorageGuard(root), verification_runner=verifier)
+    tx = TransactionRecord(
+        transaction_id=txid,
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(rollback_path),
+        rejected_path=str(rejected_path),
+        quarantine_path=str(quarantine_path),
+        candidate_uuid=candidate_uuid,
+        device_udid="test-device",
+        full_backup=True,
+        previous_uuid=previous_uuid,
+    )
+    manager.begin_preparing(tx)
+    manager.mark_writer_starting(tx.transaction_id)
+    manager.mark_writer_running(tx.transaction_id, 12345)
+    manager.mark_writer_stopped(tx.transaction_id)
+    candidate_path.parent.mkdir(parents=True)
+    make_generation(
+        candidate_path,
+        generation_uuid=candidate_uuid,
+        transaction_id=txid,
+        full_backup=True,
+    )
+
+    with pytest.raises(NeedsOperatorError, match="previous generation failed fresh"):
+        manager.register_candidate(tx)
+    state_tx = store.load().transaction
+    assert state_tx is not None and state_tx.phase is TransactionPhase.PREPARING
+    assert candidate_path.is_dir()
+    assert active_path.is_dir()
+    assert not rollback_path.exists()
