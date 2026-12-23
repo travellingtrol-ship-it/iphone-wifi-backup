@@ -201,7 +201,9 @@ def test_verify_rejects_manifest_modified_after_receipt(tmp_path: Path) -> None:
 
 
 # Restored regression coverage from the pre-receipt verifier test suite.
-def _install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3):
+def _install_pyiosbackup(
+    monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3, product_version: str = "17.0"
+):
     package = types.ModuleType("pyiosbackup"); package.__path__ = []
     backup_module = types.ModuleType("pyiosbackup.backup")
     keybag_module = types.ModuleType("pyiosbackup.keybag")
@@ -213,7 +215,7 @@ def _install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3
     class FakeManifestPlist:
         def __init__(self, data):
             self.is_encrypted = data["IsEncrypted"]
-            self.product_version = Version("17.0")
+            self.product_version = Version(product_version)
             self.manifest_key = b"manifest-key"
         @classmethod
         def from_path(cls, path):
@@ -418,12 +420,14 @@ def test_payload_audit_rejects_truncated_payload(tmp_path: Path) -> None:
         verifier._audit_payload(fake, backup)
 
 
-def test_payload_audit_rejects_manifest_hash_mismatch(tmp_path: Path) -> None:
+def test_payload_audit_does_not_compare_unavailable_manifest_hash(tmp_path: Path) -> None:
     verifier, backup, fake = _payload_audit_fixture(tmp_path)
     entry = next(fake.iter_entries())
     entry.sha256 = "0" * 64
-    with pytest.raises(VerificationError, match="content hash differs"):
-        verifier._audit_payload(fake, backup)
+    count, total, details = verifier._audit_payload(fake, backup)
+    assert count == 1 and total == len(b"payload")
+    assert "verified by size only" in details
+    assert "no per-file content hash" in details
 
 
 def test_payload_audit_rejects_unreadable_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -672,3 +676,63 @@ def test_plist_close_error_does_not_mask_primary_parse_error(
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
     with pytest.raises(VerificationError, match="metadata is unreadable"):
         verifier._load_plist_safe(path)
+
+
+def test_payload_audit_rejects_hardlinked_payload(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    payload = next(backup.glob("ab/*"))
+    os.link(payload, tmp_path / "outside-hardlink")
+    with pytest.raises(VerificationError, match="single-link"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_invalid_file_identifier(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    next(fake.iter_entries()).file_id = "x"
+    with pytest.raises(VerificationError, match="invalid or unresolved"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_skips_directory_and_symlink_manifest_entries(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    regular = next(fake.iter_entries())
+    directory = SimpleNamespace(file_id="directory-entry", mode=stat.S_IFDIR | 0o700, size=0)
+    symlink = SimpleNamespace(file_id="symlink-entry", mode=stat.S_IFLNK | 0o777, size=0)
+    fake.iter_entries = lambda: iter([regular, directory, symlink])
+    count, total, _details = verifier._audit_payload(fake, backup)
+    assert count == 1 and total == len(b"payload")
+
+
+def test_verifier_rejects_ios_below_15_4_before_keyring_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    _install_pyiosbackup(monkeypatch, product_version="15.3")
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: pytest.fail("unsupported iOS must fail before keyring lookup"),
+    )
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool")
+    )
+    with pytest.raises(
+        VerificationError,
+        match="unsupported iOS version; only iOS 15.4 and newer is supported",
+    ):
+        verifier.verify_candidate(backup_path, "device-1")
+
+
+def test_encrypted_manifest_without_payload_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_path = _legacy_test_backup(tmp_path / "backup")
+    _install_pyiosbackup(monkeypatch, file_count=0)
+    monkeypatch.setattr(
+        "iphone_backup.verification.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+    )
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool")
+    )
+    with pytest.raises(VerificationError, match="contains no files"):
+        verifier.verify_candidate(backup_path, "device-1")
