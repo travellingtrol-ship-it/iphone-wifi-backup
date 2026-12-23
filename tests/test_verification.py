@@ -886,3 +886,46 @@ def test_physical_restore_evidence_cannot_be_constructed_without_payload_audit()
             manifest_ok=True,
             payload_audit_ok=False,
         )
+
+
+
+def test_128_mib_payload_streams_under_bounded_address_space(tmp_path: Path) -> None:
+    import subprocess
+
+    file_id = "aa" + "4" * 38
+    root = tmp_path / "bounded"
+    payload = root / file_id[:2] / file_id
+    payload.parent.mkdir(parents=True)
+    size = 128 * 1024 * 1024
+    with payload.open("wb") as stream:
+        stream.truncate(size)
+
+    script = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from iphone_backup.verification import EncryptedBackupVerifier
+payload = Path(sys.argv[1])
+size = int(sys.argv[2])
+backup = SimpleNamespace(is_encrypted=False)
+entry = SimpleNamespace(size=size)
+assert EncryptedBackupVerifier._read_payload_file(
+    payload, backup, entry, payload.parents[1].stat().st_dev
+)[0] == size
+"""
+
+    def limit_address_space() -> None:
+        import resource
+        limit = 192 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+    env = os.environ.copy()
+    source_root = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = source_root + os.pathsep + env.get("PYTHONPATH", "")
+    subprocess.run(
+        [sys.executable, "-c", script, str(payload), str(size)],
+        check=True,
+        env=env,
+        preexec_fn=limit_address_space,
+        timeout=30,
+    )
