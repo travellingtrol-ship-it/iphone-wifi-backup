@@ -553,7 +553,7 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
             full_backup=True,
             parent_uuid=None,
             verification=VerificationEvidence(
-                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                level=VerificationLevel.PAYLOAD_AUDIT,
                 verified_at=now,
                 file_count=2,
                 manifest_ok=True,
@@ -621,7 +621,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
         confirm_writer_stopped=True,
     )
 
-    assert result == "initialized:full-A-pending"
+    assert result == "initialized:next-slot-A-pending"
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.A
     assert state.scheduler.last_success_at is None
@@ -684,7 +684,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
             full_backup=True,
             parent_uuid=None,
             verification=VerificationEvidence(
-                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                level=VerificationLevel.PAYLOAD_AUDIT,
                 verified_at=now - timedelta(days=20),
                 file_count=2,
                 manifest_ok=True,
@@ -813,7 +813,7 @@ def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_r
             full_backup=True,
             parent_uuid=None,
             verification=VerificationEvidence(
-                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                level=VerificationLevel.PAYLOAD_AUDIT,
                 verified_at=now,
                 file_count=2,
                 manifest_ok=True,
