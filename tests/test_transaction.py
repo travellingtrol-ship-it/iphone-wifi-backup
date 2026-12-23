@@ -480,7 +480,12 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
 
 def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    manager.verification_runner = lambda path, device_udid: VerificationEvidence()
+    def candidate_fails(path: Path, device_udid: str):
+        marker = read_marker(path)
+        if marker.generation_uuid == tx.candidate_uuid:
+            return VerificationEvidence()
+        return marker.verification
+    manager.verification_runner = candidate_fails
     with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
         manager.promote()
     # Candidate verification occurs before parking, so the active generation
@@ -1062,8 +1067,10 @@ def test_receiptless_unapplied_candidate_latches_needs_operator_once(
 
     def missing_receipt(path: Path, device_udid: str):
         nonlocal calls
-        calls += 1
-        raise CompletionReceiptMissingError("receipt absent")
+        if Path(path) == Path(tx.candidate_path):
+            calls += 1
+            raise CompletionReceiptMissingError("receipt absent")
+        return read_marker(path).verification
 
     manager.verification_runner = missing_receipt
     with pytest.raises(NeedsOperatorError, match="staged candidate lacks completion receipt"):
@@ -1083,8 +1090,10 @@ def test_abandon_unapplied_swap_removes_only_candidate_and_clears_journal(tmp_pa
     from iphone_backup.verification import CompletionReceiptMissingError
 
     manager, store, _root, tx = setup_transaction(tmp_path)
-    manager.verification_runner = lambda path, udid: (_ for _ in ()).throw(
-        CompletionReceiptMissingError("receipt absent")
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
     )
     with pytest.raises(NeedsOperatorError):
         manager.recover()
