@@ -617,3 +617,50 @@ def test_restore_snapshot_requires_manifest_ok(tmp_path: Path, monkeypatch: pyte
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
         )
+
+
+def test_restore_listing_sorts_accepted_before_rejected_and_validates_under_lock(
+    tmp_path: Path,
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, slot=Slot.A, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    verifier = FakeVerifier()
+    restorer = BackupRestorer(config, verifier, storage_guard=FakeGuard())
+    lock_state = {"held": False}
+
+    class ObservedLock:
+        def acquire(self):
+            assert not lock_state["held"]
+            lock_state["held"] = True
+        def release(self):
+            assert lock_state["held"]
+            lock_state["held"] = False
+
+    class Guard:
+        def validate(self):
+            assert lock_state["held"]
+            return "ext4"
+        def validate_path_on_mount(self, _path):
+            assert lock_state["held"]
+
+    restorer.lock = ObservedLock()
+    restorer.storage_guard = Guard()
+    records = restorer.list_accepted_backups()
+    assert records[0]["slot"] == "A" and records[0]["accepted"] is True
+    assert records[1]["slot"] == "B" and records[1]["accepted"] is False
+    assert lock_state["held"] is False
+
+
+def test_restore_slot_inspection_does_not_swallow_unexpected_programming_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.restore as restore_module
+
+    config = make_config(tmp_path)
+    restorer = BackupRestorer(config, FakeVerifier(), storage_guard=FakeGuard())
+    monkeypatch.setattr(
+        restore_module, "resolve_device_backup_path",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("unexpected bug")),
+    )
+    with pytest.raises(RuntimeError, match="unexpected bug"):
+        restorer._inspect_restore_slots("ext4")
