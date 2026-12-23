@@ -770,17 +770,18 @@ class BackupRunner:
             manifest_db = candidate_path / "Manifest.db"
             import hashlib
             manifest_fd = -1
+            manifest_hasher = hashlib.sha256()
             try:
                 manifest_fd = os.open(
                     manifest_db,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
                 )
                 manifest_info = os.fstat(manifest_fd)
                 if not stat.S_ISREG(manifest_info.st_mode):
                     raise BackupToolError("Manifest.db is not a regular file")
                 if manifest_info.st_nlink != 1:
                     raise BackupToolError("Manifest.db must be a single-link file")
-                chunks: list[bytes] = []
                 while True:
                     try:
                         piece = os.read(manifest_fd, 1024 * 1024)
@@ -790,8 +791,8 @@ class BackupRunner:
                         continue
                     if not piece:
                         break
-                    chunks.append(piece)
-                manifest_digest = hashlib.sha256(b"".join(chunks)).hexdigest()
+                    manifest_hasher.update(piece)
+                manifest_digest = manifest_hasher.hexdigest()
             except OSError as exc:
                 raise BackupToolError(f"cannot read Manifest.db for receipt: {exc}") from exc
             finally:
