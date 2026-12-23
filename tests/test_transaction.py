@@ -1598,3 +1598,49 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
     manager._verify_other_slot_fallback(current)
     assert len(sent) == 1
     assert store.load().last_fallback_warning is None
+
+@pytest.mark.parametrize("failure",["unresolvable","missing"])
+def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_path: Path, failure: str) -> None:
+    manager,store,root,tx=setup_transaction(tmp_path,with_previous=False)
+    if failure=="unresolvable": (root/"Backup-B"/"other-device").mkdir()
+    else:
+        import shutil
+        shutil.rmtree(root/"Backup-B"/"test-device")
+    current=store.load().transaction
+    assert current is not None and current.previous_uuid is None
+    manager._verify_other_slot_fallback(current)
+    warning=store.load().last_fallback_warning
+    assert warning is not None and "non-target slot B needs attention" in warning
+    assert ("cannot resolve" in warning) if failure=="unresolvable" else ("is missing" in warning)
+
+
+def test_successful_fallback_recheck_clears_warning_across_next_phase_change(tmp_path: Path) -> None:
+    manager,store,_root,_tx=setup_transaction(tmp_path)
+    current=store.load().transaction; assert current is not None
+    manager._persist(replace(current,recovery_note="non-target slot B needs attention: stale warning"))
+    manager._verify_other_slot_fallback(store.load().transaction)
+    assert store.load().last_fallback_warning is None
+    clean_tx=store.load().transaction; assert clean_tx is not None and clean_tx.recovery_note is None
+    manager._phase(clean_tx,TransactionPhase.SWAP_INTENT)
+    assert store.load().last_fallback_warning is None
+
+
+def test_rollback_refused_while_abandonment_interrupted_and_retry_can_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    from iphone_backup.verification import CompletionReceiptMissingError
+    manager,store,_root,tx=setup_transaction(tmp_path)
+    manager.verification_runner=lambda path,udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path)==Path(tx.candidate_path) else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError): manager.recover()
+    def delete_then_interrupt(path,generation_uuid,slot):
+        shutil.rmtree(path); raise OSError("interrupted after deletion")
+    monkeypatch.setattr(manager,"_delete_generation_tree",delete_then_interrupt)
+    with pytest.raises(OSError,match="interrupted after deletion"):
+        manager.resolve_operator_state(tx.transaction_id,"abandon-unapplied-swap")
+    assert not Path(tx.candidate_path).exists()
+    with pytest.raises(NeedsOperatorError,match="re-run resolve.*abandon-unapplied-swap"):
+        manager.resolve_operator_state(tx.transaction_id,"rollback")
+    monkeypatch.undo()
+    assert manager.resolve_operator_state(tx.transaction_id,"abandon-unapplied-swap")=="unapplied-swap-abandoned"
