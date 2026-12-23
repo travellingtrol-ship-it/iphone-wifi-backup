@@ -846,6 +846,12 @@ def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(
     )
     assert result == len(plaintext)
 
+    payload.write_bytes(ciphertext[:-16])
+    with pytest.raises(VerificationError):
+        EncryptedBackupVerifier._read_payload_file(
+            payload, backup, entry, root.stat().st_dev
+        )
+
     corrupted = bytearray(ciphertext)
     corrupted[-1] ^= 0x01
     payload.write_bytes(corrupted)
