@@ -1387,3 +1387,19 @@ def test_runner_manifest_digest_eagain_is_reported_as_backup_tool_error(
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
+
+
+def test_runner_rejects_encrypted_manifest_only_evidence_before_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    encrypted_only = VerificationEvidence(
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        verified_at=datetime.now(timezone.utc),
+        file_count=2,
+        manifest_ok=True,
+    )
+    monkeypatch.setattr(runner.verifier, "verify_candidate", lambda path, device_udid=None: encrypted_only)
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result == "failed"
+    assert not list(config.backup_root.rglob(".backup-complete.json"))
