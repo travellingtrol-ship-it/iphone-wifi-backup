@@ -1107,3 +1107,41 @@ def test_audit_cache_evicts_oldest_entry_at_32_entries(
     verifier.verify_candidate(backup_dir)
     assert len(verifier._audit_cache) == 32
     assert oldest not in verifier._audit_cache
+
+
+def test_payload_audit_count_across_receipt_and_generation_marker_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    backup = _make_fake_backup(tmp_path)
+    (backup / ".backup-complete.json").unlink()
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+    calls = 0
+
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, **_kwargs):
+        yield object()
+
+    def audit(_backup, _path):
+        nonlocal calls
+        calls += 1
+        return 2, 10, "ok"
+
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+
+    verifier.verify_candidate(backup)
+    _write_completion_marker(backup)
+    verifier.verify(backup)
+    verifier.verify(backup)
+    (backup / ".iphone-backup-generation.json").write_text("generation marker")
+    verifier.verify(backup)
+    verifier.verify(backup)
+
+    # Candidate evidence, receipt-backed evidence before marker publication,
+    # and accepted evidence after marker publication: no repeated audit within
+    # either stable publication state.
+    assert calls == 3
