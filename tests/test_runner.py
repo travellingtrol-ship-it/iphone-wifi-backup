@@ -1422,3 +1422,40 @@ def test_runner_rejects_missing_post_receipt_file_count(tmp_path: Path, monkeypa
     )
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
+
+
+
+def test_inherited_receipt_unlink_stays_pinned_during_candidate_symlink_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.runner as runner_module
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert runner.run_once(first).startswith("backup-complete:A")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_receipt = outside / ".backup-complete.json"
+    outside_receipt.write_text("outside receipt must survive", encoding="utf-8")
+    real_unlink = runner_module.os.unlink
+    swapped = {"done": False}
+
+    def swap_then_unlink(path, *args, **kwargs):
+        if path == ".backup-complete.json" and kwargs.get("dir_fd") is not None and not swapped["done"]:
+            directory_fd = kwargs["dir_fd"]
+            candidate_path = Path(os.readlink(f"/proc/self/fd/{directory_fd}"))
+            moved = candidate_path.with_name(candidate_path.name + ".moved")
+            candidate_path.rename(moved)
+            candidate_path.symlink_to(outside, target_is_directory=True)
+            swapped["done"] = True
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(runner_module.os, "unlink", swap_then_unlink)
+    runner.transaction_manager.clock = lambda: first + timedelta(days=5)
+    result = runner.run_once(first + timedelta(days=5))
+    assert result == "failed"
+    assert swapped["done"] is True
+    assert outside_receipt.read_text(encoding="utf-8") == "outside receipt must survive"
