@@ -9,7 +9,7 @@ import pytest
 
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.device_discovery import DiscoveredDevice
-from iphone_backup.generation import GenerationMarker, write_marker
+from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.models import (DurabilityEvidence, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, VerificationEvidence, VerificationLevel, WriterState)
 from iphone_backup.restore import BackupRestorer, RestoreError
 from iphone_backup.verification import VerificationError
@@ -112,6 +112,10 @@ def create_backup(
     return path
 
 
+def generation_uuid(config: BackupConfig, slot: Slot) -> str:
+    return read_marker(config.backup_root / f"Backup-{slot.value}" / config.device_udid).generation_uuid
+
+
 def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
     package = types.ModuleType("pymobiledevice3")
     lockdown_module = types.ModuleType("pymobiledevice3.lockdown")
@@ -164,6 +168,7 @@ def test_restore_requires_single_backup_confirmation(tmp_path: Path) -> None:
     with pytest.raises(RestoreError, match="only one accepted backup"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=False,
@@ -190,6 +195,7 @@ def test_restore_lists_latest_and_previous_and_uses_explicit_previous_choice(
 
     restorer.restore(
         Slot.A,
+        expected_generation_uuid=generation_uuid(config, Slot.A),
         target_udid="target-device",
         confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -197,7 +203,7 @@ def test_restore_lists_latest_and_previous_and_uses_explicit_previous_choice(
     assert calls["snapshot_manifest"] == b"manifest-db-A"
 
 
-def test_failed_latest_attempt_offers_only_previous_and_restore_works_in_operator_state(
+def test_pending_slot_does_not_veto_other_accepted_generation_in_operator_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = make_config(tmp_path)
@@ -233,20 +239,19 @@ def test_failed_latest_attempt_offers_only_previous_and_restore_works_in_operato
     )
     available = restorer.list_accepted_backups()
     by_slot = {item["slot"]: item for item in available}
-    assert by_slot["B"]["accepted"] is False
-    assert "failed or incomplete" in by_slot["B"]["reason"]
+    assert by_slot["B"]["accepted"] is True
     assert by_slot["A"]["accepted"] is True
-    assert by_slot["A"]["position"].startswith("previous accepted")
 
-    with pytest.raises(RestoreError, match="not offered for restore"):
-        restorer.restore(
-            Slot.B,
-            target_udid="target-device",
-            confirmed_target_udid="target-device",
-            confirm_only_backup=True,
-        )
+    restorer.restore(
+        Slot.B,
+        expected_generation_uuid=generation_uuid(config, Slot.B),
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+        confirm_only_backup=True,
+    )
     restorer.restore(
         Slot.A,
+        expected_generation_uuid=generation_uuid(config, Slot.A),
         target_udid="target-device",
         confirmed_target_udid="target-device",
         confirm_only_backup=True,
@@ -263,6 +268,7 @@ def test_restore_refuses_encrypted_manifest_only_generation(tmp_path: Path) -> N
     with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -290,6 +296,7 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
 
     restorer.restore(
         Slot.A,
+        expected_generation_uuid=generation_uuid(config, Slot.A),
         target_udid="target-device",
         confirmed_target_udid="target-device",
         confirm_only_backup=True,
@@ -323,6 +330,7 @@ def test_restore_requires_exact_target_confirmation(tmp_path: Path) -> None:
     with pytest.raises(RestoreError, match="exactly match"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="different-device",
             confirm_only_backup=True,
@@ -339,6 +347,7 @@ def test_restore_refuses_generation_without_durability_evidence(tmp_path: Path) 
     with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -362,6 +371,7 @@ def test_restore_refuses_unavailable_target_device(tmp_path: Path) -> None:
     with pytest.raises(RestoreError, match="not currently discoverable"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -385,6 +395,7 @@ def test_restore_refuses_unexpected_device_on_lockdown_connection(
     with pytest.raises(RestoreError, match="encrypted restore failed"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -439,6 +450,7 @@ def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path)
     with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -465,6 +477,7 @@ def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path
     with pytest.raises(RestoreError, match="password is unavailable from Secret Service"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -484,6 +497,7 @@ def test_restore_accepts_case_variation_in_authenticated_udid(
 
     restorer.restore(
         Slot.A,
+        expected_generation_uuid=generation_uuid(config, Slot.A),
         target_udid="target-device",
         confirmed_target_udid="target-device",
             confirm_only_backup=True,
@@ -531,6 +545,7 @@ def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -
     with pytest.raises(RestoreError, match="lock could not be acquired safely"):
         restorer.restore(
             Slot.A,
+            expected_generation_uuid=generation_uuid(config, Slot.A),
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
