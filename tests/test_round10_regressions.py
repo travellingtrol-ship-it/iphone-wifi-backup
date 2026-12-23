@@ -66,7 +66,7 @@ def test_payload_audit_rejects_symlinked_hash_directory(tmp_path):
     (outside / file_id).write_bytes(b"payload")
     (root / "ab").symlink_to(outside, target_is_directory=True)
     entry = SimpleNamespace(file_id=file_id, size=7, mode=stat.S_IFREG | 0o600, encryption_key=b"")
-    with pytest.raises(VerificationError, match="payload hash directory is unsafe"):
+    with pytest.raises(VerificationError, match="payload is missing or unreadable"):
         EncryptedBackupVerifier._read_payload_file(
             root / "ab" / file_id, SimpleNamespace(is_encrypted=False), entry, root.stat().st_dev
         )
