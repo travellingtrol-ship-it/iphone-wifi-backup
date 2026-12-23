@@ -493,7 +493,7 @@ def test_fresh_verification_failure_blocks_promotion(tmp_path: Path) -> None:
             return VerificationEvidence()
         return marker.verification
     manager.verification_runner = candidate_fails
-    with pytest.raises(NeedsOperatorError, match="fresh encrypted-manifest verification failed"):
+    with pytest.raises(NeedsOperatorError, match="fresh PAYLOAD_AUDIT verification failed"):
         manager.promote()
     # Candidate verification occurs before parking, so the active generation
     # never leaves its slot when the staged candidate fails verification.
