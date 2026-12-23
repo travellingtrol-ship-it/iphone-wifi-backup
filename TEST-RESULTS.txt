@@ -1,9 +1,55 @@
-Release candidate: 0.2.0-rc2
-Python syntax compilation: PASS
-Unittest suite: 44 tests passed
-OnCalendar expression '*-*-* *:00/15:00': parsed by systemd-analyze calendar
-systemd-analyze unit syntax: PASS with a placeholder executable; target user paths/session still require verification on the ThinkPad
-Execution mode: isolated test environment; no physical iPhone, keyring, or SSD used
-License: GPL-3.0-or-later; full LICENSE file included
-Privacy scan: PASS (no personal device UDID, IP, mount path, home path, or keyring secret)
+Release candidate: 0.2.0-rc12
+Python syntax compilation: PASSED (GitHub Actions, Python 3.12)
+Unit test suite: PASSED (85 tests)
+Tested code commit: 893c3931974daf6c44cb2ffcba28392e9ebc0cc6
+CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49734215894
+CI operating system: Ubuntu 26.04.1
+Execution mode: automated unit/simulation tests; temporary directories and mocks only
+Physical iPhone / keyring / backup SSD: NOT USED
+SSD power-loss durability test: NOT RUN
+Restore test: NOT RUN
+Payload-level decryption/integrity verification: NOT IMPLEMENTED
+Incremental interruption on physical device: NOT TESTED
+Unattended systemd operation: NOT TESTED
+License: GPL-3.0-or-later
 
+## RC10 result — failed candidate
+
+- Python syntax compilation: PASSED.
+- Unit-test workflow: FAILED (GitHub Actions run 49656011142).
+- Failure was independently identified by Qodo and CodeRabbit: a patch decorator was displaced from the test requiring its mock argument and attached to a test that did not accept it.
+- Additional review findings included an overly broad exception assertion in the timezone test, an inaccurate RC10 test-results label, and recovery inspection aborting before emitting the recovery ID on a target-marker I/O error.
+- RC10 is superseded by RC11 and was not merged or installed.
+
+## Earlier RC9 baseline (not RC10/RC11 validation)
+
+- 81 automated tests passed on commit 8ec4f0174e8f02ae7b73bbeb812fe4cd2aa22b65.
+- CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49641906748
+- Python 3.12 syntax compilation passed on Ubuntu 26.04.1.
+- Temporary directories and mocks only; no physical iPhone, keyring or backup SSD was used.
+
+## RC11 changes
+
+- Corrected the displaced verify_backup patch decorator.
+- The invalid-timezone test expects ZoneInfoNotFoundError, verifies the verifier is not called, and checks that staging and the recovery journal remain intact.
+- Recovery inspection preserves the transaction ID when the installed target marker is unreadable, reports the affected restored-target check as indeterminate, and continues independent rollback eligibility assessment.
+- Timezone validation is restricted to acceptance paths that need a new timestamp and happens before verification or filesystem mutation; restore_previous is timezone-independent.
+
+## RC11 validation
+
+- Python syntax compilation passed.
+- All 85 automated unit tests passed.
+- Tested commit: 893c3931974daf6c44cb2ffcba28392e9ebc0cc6.
+- GitHub Actions run: 49734215894.
+- This is simulation/unit-test evidence only; it does not validate physical device, SSD, unattended, interruption/resume, or restore behaviour.
+
+Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+
+
+## RC12 validation status
+
+- Source, test expectation, workflow and documentation corrections have been published on branch fix/rc12-review-findings.
+- GitHub Actions: PASSED on 16 December 2026; Python syntax compilation passed and all 85 automated unit tests passed on commit 063f19577f3cfb39119987259ddcd27e03f77b0d (run 49745733114, Ubuntu, Python 3.12).
+- Fresh CodeRabbit and Qodo reviews: REQUESTED after PR creation; completion not yet established.
+- No local test run is claimed for this commit.
+- No physical iPhone, keyring, backup SSD, power-loss, restore, Wi-Fi interruption/resume, or unattended systemd test has been performed.
