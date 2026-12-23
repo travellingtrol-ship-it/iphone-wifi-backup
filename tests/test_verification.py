@@ -1051,7 +1051,7 @@ def test_cache_key_oserror_is_normalized_by_public_verification_entrypoints(
         raise PermissionError("cache metadata denied")
 
     monkeypatch.setattr(verifier, "_audit_cache_key", fail_cache_key)
-    with pytest.raises(VerificationError, match="payload audit failed \(PermissionError\)"):
+    with pytest.raises(VerificationError, match=r"payload audit failed \(PermissionError\)"):
         getattr(verifier, entrypoint)(backup_dir)
 
 
@@ -1069,6 +1069,12 @@ def test_audit_cache_keeps_receipt_validation_before_cache_reuse(
         audits += 1
         return 0, 0, "test audit"
 
+    from contextlib import contextmanager
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
+        yield object()
+
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
     verifier.verify(backup_dir)
     verifier.verify(backup_dir)
