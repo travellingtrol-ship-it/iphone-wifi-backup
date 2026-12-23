@@ -274,6 +274,11 @@ class StateStore:
                 last_storage_alert_at=proposed.last_storage_alert_at,
                 last_full_backup_alert_at=proposed.last_full_backup_alert_at,
                 pending_settings_audit=proposed.pending_settings_audit,
+                last_fallback_warning=(
+                    proposed.last_fallback_warning
+                    if proposed.last_fallback_warning is not None
+                    else current.last_fallback_warning
+                ),
             )
             self._check_encoded_size(updated)
             try:

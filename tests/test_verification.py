@@ -1002,7 +1002,7 @@ def test_encrypted_payload_streams_under_bounded_address_space(tmp_path: Path) -
     payload_dir.mkdir()
     payload = payload_dir / ("bb" + "5" * 38)
     padder = PKCS7(128).padder()
-    encryptor = Cipher(algorithms.AES(file_key), modes.CBC(b"\x00" * 16)).encryptor()
+    encryptor = Cipher(algorithms.AES(file_key), modes.CBC(b"\\x00" * 16)).encryptor()
     with payload.open("wb") as stream:
         remaining = size
         while remaining:
