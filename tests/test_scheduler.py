@@ -98,3 +98,10 @@ def test_set_pending_slot_preserves_success_history() -> None:
     assert updated.pending_slot is Slot.B
     assert updated.last_success_at == state.last_success_at
     assert updated.last_slot is Slot.A
+
+
+
+def test_pending_slot_precedes_first_full_a_default() -> None:
+    state = SchedulerState(pending_slot=Slot.B)
+    plan = plan_next_backup(state, dt(16))
+    assert plan.slot is Slot.B
