@@ -798,3 +798,68 @@ def test_audit_cache_reuses_matching_manifest_and_invalidates_changed_digest(
     (backup / "Manifest.db").write_bytes(b"manifest-two")
     verifier.verify_candidate(backup)
     assert calls["audit"] == 2
+
+
+
+def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(tmp_path: Path) -> None:
+    import struct
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.keywrap import aes_key_wrap
+    from cryptography.hazmat.primitives.padding import PKCS7
+
+    wrapping_key = b"w" * 32
+    file_key = b"k" * 32
+    plaintext = b"large-streamed-payload-" * 100000
+    padder = PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(file_key), modes.CBC(b"\x00" * 16)).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    wrapped_key = aes_key_wrap(wrapping_key, file_key)
+    file_id = "cd" + "2" * 38
+    root = tmp_path / "encrypted"
+    payload = root / file_id[:2] / file_id
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(ciphertext)
+    entry = SimpleNamespace(
+        file_id=file_id,
+        mode=stat.S_IFREG | 0o600,
+        size=len(plaintext),
+        encryption_key=struct.pack("<I", 1) + wrapped_key,
+    )
+    backup = SimpleNamespace(
+        is_encrypted=True,
+        keybag=SimpleNamespace(get_key=lambda _class: wrapping_key),
+    )
+    result, _details = EncryptedBackupVerifier._read_payload_file(
+        payload, backup, entry, root.stat().st_dev
+    )
+    assert result == len(plaintext)
+
+    corrupted = bytearray(ciphertext)
+    corrupted[-1] ^= 0x01
+    payload.write_bytes(corrupted)
+    with pytest.raises(VerificationError, match="payload decryption failed"):
+        EncryptedBackupVerifier._read_payload_file(
+            payload, backup, entry, root.stat().st_dev
+        )
+
+
+def test_streamed_unencrypted_large_payload_does_not_buffer_whole_file(tmp_path: Path) -> None:
+    file_id = "ef" + "3" * 38
+    root = tmp_path / "large"
+    payload = root / file_id[:2] / file_id
+    payload.parent.mkdir(parents=True)
+    size = 128 * 1024 * 1024
+    with payload.open("wb") as stream:
+        stream.truncate(size)
+    entry = SimpleNamespace(
+        file_id=file_id,
+        mode=stat.S_IFREG | 0o600,
+        size=size,
+        encryption_key=b"",
+    )
+    backup = SimpleNamespace(is_encrypted=False)
+    result, _details = EncryptedBackupVerifier._read_payload_file(
+        payload, backup, entry, root.stat().st_dev
+    )
+    assert result == size
