@@ -269,7 +269,7 @@ class TransactionManager:
         self.state_store.update(lambda state: replace(
             state, last_fallback_warning=None
         ))
-            return
+        return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
         def transform(state: PersistentState) -> PersistentState:
