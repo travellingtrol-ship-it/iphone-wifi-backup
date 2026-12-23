@@ -1,6 +1,6 @@
 # Encrypted iPhone Wi-Fi Backup Runner
 
-**Version:** 0.2.0-rc3 — peer-review candidate  
+**Version:** 0.2.0-rc10 — peer-review candidate  
 **Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
 
 A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
@@ -11,7 +11,12 @@ A small Python runner for maintaining two independent encrypted iPhone backup ge
 - Uses incremental backups for ordinary runs.
 - Performs a quarterly full refresh of A, then B five days later.
 - Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
-- Recovers an interrupted full-generation directory swap.
+- Recovers interrupted full-generation swaps using a durable transaction ID and persistent UUID markers; a restored old generation is never credited as a completed full refresh.
+- Synchronises backup-root directory entries after generation renames/deletions and records scheduler completion before clearing the transaction journal.
+- Existing generation markers are directory-synced again on every read before their UUID can be committed to a transaction journal.
+- Operator acceptance preserves the original backup completion timestamp.
+- Recovery inspection reports whether a usable previous-generation rollback is actually available and displays a transaction ID; explicit resolutions require that exact ID, verify the mounted SSD store, and preserve rejected candidates.
+- Dry runs leave pending recovery journals and generation directories untouched; recovery commands return a distinct non-zero status when skipped by lock contention.
 - Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
 - Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
 - Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
@@ -31,13 +36,17 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- 44 automated tests passed in the isolated test environment for the 0.2.0-rc2 technical candidate; the legal-documentation revision does not itself constitute a new test run.
-- Python syntax compilation passed for the previous technical candidate.
-- The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
+- RC7: 73 automated tests passed on GitHub Actions (Python 3.12); Python syntax compilation passed. CI run: https://github.com/travellingtrol-ship-it/iphone-wifi-backup/actions/runs/49562021397
+- Regression tests cover transaction identity, rollback detection, stale resolution IDs, failed staging acceptance, scheduler reconciliation, directory synchronisation, dry-run preservation, mounted-store checks and lock contention.
+- Tests use temporary directories and mocks; they do not prove physical SSD power-loss durability or unattended operation on a physical iPhone.
 - A real restore has not been tested.
-- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file.
+- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file. Incremental runs update their selected generation in place; a failed transfer may leave that generation partially updated, while the other A/B generation remains untouched.
 
 This release is a peer-review candidate, not a claim of production readiness or legal certification.
+
+## RC6/RC7 version transition
+
+Before switching from RC6 to RC7, stop the timer and confirm neither slot has a pending full-transaction journal or staging/previous directory. If a schema-1 RC5 journal exists, use RC5 to inspect and resolve it; if a schema-2 RC6 journal exists, use RC6, then confirm both slots are clear before starting RC7. RC7 can inspect RC5 schema-1 and RC6 schema-2 legacy journals but refuses to reinterpret them. A legacy journal on either slot blocks all RC7 backup activity, including dry runs, until the matching older release resolves it. Do not downgrade to RC6 while any schema-3 RC7 journal exists; first complete or resolve the transaction with RC7.
 
 ## Requirements
 
@@ -139,6 +148,24 @@ A normal invocation performs at most one due backup:
 "$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py"
 ```
 
+### Full-backup recovery
+
+Inspect a held transaction first:
+
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --show-full-recovery A
+```
+
+The JSON output includes a `recovery_id`. Supply that exact ID when resolving the inspected hold:
+
+```bash
+"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" \
+  --resolve-full-recovery A --resolution restore_previous \
+  --recovery-id "<recovery_id>"
+```
+
+Supported resolutions are `restore_previous`, `accept_staging`, and `accept_installed`. If an invalid installed target is present, `restore_previous` preserves it under a transaction-specific rejected name before restoring the previous generation. Operator acceptance of an installed full generation updates the scheduler; restoring the previous generation does not. A recovery command skipped because another process holds the lock exits with status 75.
+
 ## systemd user scheduling
 
 Review `iphone-backup.service` and `iphone-backup.timer` in the repository root. The timer runs a check every 15 minutes; the script itself decides whether a five-day backup is due. A failed or unavailable-device run does not advance the state, so a later timer tick retries the same slot. The keyring must be available to the user service session.
@@ -167,3 +194,25 @@ These are tracked separately so the project does not claim functionality that ha
 Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitised error message, Linux/Python versions, and a minimal reproduction instead.
 
 See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening an issue.
+
+
+## RC9 review corrections
+
+RC9 separates generation-marker parsing from directory fsync errors, keeps recovery inspection available when a generation marker is malformed, and reports rollback availability only when the resolver can validate the recorded previous generation and any staged candidate. Staged acceptance verifies that the staging UUID still matches the transaction journal before it can be installed. Initial scheduler baselines and timezone configuration are read at runtime rather than being frozen at module import.
+
+The verifier still checks encrypted manifest readability, not every payload object's presence, contents or decryptability. Incremental transfers still update the selected generation in place; an interrupted incremental run can leave that slot partially updated. These remain explicit limitations pending a safer incremental design and real restore testing.
+
+
+## RC10 review corrections (2026-12-15)
+
+- Recovery inspection now reads generation markers without creating them; missing/malformed markers make eligibility unavailable, while filesystem I/O errors remain distinguishable and propagate.
+- Rollback availability is limited to schema-3 manual-recovery holds and requires the same previous/staging layout the resolver can act on; an already-restored target is considered only when the previous path is absent.
+- Recovery validates the configured timezone before any mutating resolution, preventing accept-staging from renaming a candidate before timestamp creation fails.
+- Regression tests cover read-only inspection, manual-hold/layout eligibility, and invalid-timezone preflight.
+
+RC10 is a review candidate only. CI and independent review status are tracked in its pull request. Existing limitations remain: incremental backups modify the selected generation in place; verification does not audit every payload; physical-device, unattended, interruption/resume, and restore tests remain outstanding.
+
+
+## RC11 review corrections
+
+RC11 corrects the RC10 test decorator placement and strengthens the timezone regression assertion so it checks the exact configuration error before verification. Recovery inspection retains its transaction ID when a target marker read fails, reports the affected check as indeterminate, and continues independent previous-generation eligibility checks. Timezone preflight is required only when an acceptance path needs to generate a new completion timestamp; rollback remains timezone-independent. RC10's CI failure and RC11's own pending validation are documented separately.
