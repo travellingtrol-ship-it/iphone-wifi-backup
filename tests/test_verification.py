@@ -960,8 +960,6 @@ assert EncryptedBackupVerifier._read_payload_file(payload, backup, entry, payloa
                    check=True, env=env, preexec_fn=limit_address_space, timeout=60)
 
 
-@pytest.mark.parametrize("entrypoint", ["verify_candidate", "verify"])
-
 def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import contextmanager
     backup = tmp_path / "payload-mutation"; backup.mkdir()
