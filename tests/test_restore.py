@@ -683,6 +683,7 @@ def test_restore_listing_rejects_fresh_file_count_mismatch(tmp_path: Path) -> No
     assert "did not match the generation marker" in str(accepted["reason"])
 
 def test_malformed_slot_a_marker_timestamp_does_not_hide_valid_slot_b(tmp_path: Path) -> None:
+    import json
     config=make_config(tmp_path)
     create_backup(config,slot=Slot.A,created_at=datetime(2026,1,1,tzinfo=timezone.utc))
     create_backup(config,slot=Slot.B,created_at=datetime(2026,2,1,tzinfo=timezone.utc))
