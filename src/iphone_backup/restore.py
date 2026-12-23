@@ -17,7 +17,7 @@ from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import Slot, VerificationLevel
 from .state_store import StateStore
 from .storage import StorageGuard, StorageOperationError, path_under_root, resolve_device_backup_path
-from .verification import EncryptedBackupVerifier, VerificationError
+from .verification import EncryptedBackupVerifier, VerificationError, has_payload_audit_evidence
 
 
 class RestoreError(RuntimeError):
@@ -114,30 +114,9 @@ class BackupRestorer:
             state = StateStore(self.config.state_directory / "state.json").load()
         except Exception as exc:
             raise RestoreError("cannot safely determine whether a slot has an incomplete backup attempt") from exc
-        pending_slot = None
-        if state.transaction is not None:
-            transaction = state.transaction
-            resume_phase = (
-                transaction.operator_resume_phase
-                if transaction.phase.value == "NEEDS_OPERATOR"
-                else transaction.phase
-            )
-            post_commit_phases = {"COMMITTED", "RETIRE_INTENT", "RETIRING", "DONE"}
-            if resume_phase is None or resume_phase.value not in post_commit_phases:
-                pending_slot = transaction.slot
-        elif state.scheduler.pending_slot is not None:
-            pending_slot = state.scheduler.pending_slot
-
         records: list[dict[str, object]] = []
         accepted: list[tuple[object, dict[str, object]]] = []
         for slot in (Slot.A, Slot.B):
-            if pending_slot is slot:
-                records.append({
-                    "slot": slot.value,
-                    "accepted": False,
-                    "reason": "latest attempt for this slot is failed or incomplete; it is not offered for restore",
-                })
-                continue
             try:
                 slot_root = self.config.backup_root / f"Backup-{slot.value}"
                 backup_path = resolve_device_backup_path(
@@ -162,20 +141,13 @@ class BackupRestorer:
                 marker = read_marker(backup_path)
                 if marker.slot is not slot or marker.device_udid.casefold() != self.config.device_udid.casefold():
                     raise RestoreError("generation marker does not match the slot/device")
-                if not (
-                    marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
-                    or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
-                ) or not marker.verification.manifest_ok:
+                if not has_payload_audit_evidence(marker.verification):
                     raise RestoreError("generation is not accepted at PAYLOAD_AUDIT level")
                 if marker.durability is None or marker.durability.filesystem_type != filesystem_type:
                     raise RestoreError("generation has no matching filesystem durability evidence")
                 evidence = self.verifier.verify(backup_path, self.config.device_udid)
                 if (
-                    not (
-                        evidence.level is VerificationLevel.PAYLOAD_AUDIT
-                        or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
-                    )
-                    or not evidence.manifest_ok
+                    not has_payload_audit_evidence(evidence)
                     or evidence.file_count != marker.verification.file_count
                 ):
                     raise RestoreError("fresh full payload audit did not match the generation marker")
@@ -217,6 +189,7 @@ class BackupRestorer:
         self,
         slot: Slot,
         *,
+        expected_generation_uuid: str,
         target_udid: str,
         confirmed_target_udid: str,
         confirm_only_backup: bool = False,
@@ -230,12 +203,16 @@ class BackupRestorer:
         except LockError as exc:
             raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
         try:
-            self._restore_locked(slot, target_udid, confirm_only_backup=confirm_only_backup)
+            self._restore_locked(
+                slot, expected_generation_uuid, target_udid,
+                confirm_only_backup=confirm_only_backup,
+            )
         finally:
             self.lock.release()
 
     def _restore_locked(
-        self, slot: Slot, target_udid: str, *, confirm_only_backup: bool = False
+        self, slot: Slot, expected_generation_uuid: str, target_udid: str,
+        *, confirm_only_backup: bool = False
     ) -> None:
         try:
             filesystem_type = self.storage_guard.validate()
@@ -285,12 +262,13 @@ class BackupRestorer:
             marker = read_marker(backup_path)
         except GenerationError as exc:
             raise RestoreError("selected backup has no valid generation marker") from exc
+        if marker.generation_uuid != expected_generation_uuid:
+            raise RestoreError(
+                "selected backup generation is no longer at this slot; re-list and choose again"
+            )
         if marker.slot is not slot or marker.device_udid.casefold() != source_udid.casefold():
             raise RestoreError("selected generation marker does not match the requested backup")
-        if not (
-            marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
-            or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
-        ) or not marker.verification.manifest_ok:
+        if not has_payload_audit_evidence(marker.verification):
             raise RestoreError("selected backup is not accepted at PAYLOAD_AUDIT level")
         if marker.durability is None:
             raise RestoreError("selected backup has no recorded filesystem durability evidence")
