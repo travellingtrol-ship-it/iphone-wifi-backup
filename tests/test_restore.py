@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -9,9 +10,10 @@ import pytest
 from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.generation import GenerationMarker, write_marker
-from iphone_backup.models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
+from iphone_backup.models import (DurabilityEvidence, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, VerificationEvidence, VerificationLevel, WriterState)
 from iphone_backup.restore import BackupRestorer, RestoreError
 from iphone_backup.verification import VerificationError
+from iphone_backup.state_store import StateStore
 
 
 class FakeGuard:
@@ -27,7 +29,7 @@ class FakeVerifier:
     def verify(self, path, device_udid):
         self.verified.append((Path(path), device_udid))
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
@@ -72,23 +74,27 @@ def make_config(tmp_path: Path) -> BackupConfig:
     )
 
 
-def create_backup(config: BackupConfig, *, durable=True) -> Path:
-    path = config.backup_root / "Backup-A" / config.device_udid
+def create_backup(
+    config: BackupConfig, *, durable=True, slot: Slot = Slot.A,
+    created_at: datetime | None = None,
+    verification_level: VerificationLevel = VerificationLevel.PAYLOAD_AUDIT,
+) -> Path:
+    path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
     path.mkdir(parents=True)
     (path / "Manifest.plist").write_bytes(b"manifest")
-    (path / "Manifest.db").write_bytes(b"manifest-db")
+    (path / "Manifest.db").write_bytes(f"manifest-db-{slot.value}".encode())
     marker = GenerationMarker(
         generation_uuid=str(uuid4()),
         transaction_id=str(uuid4()),
-        slot=Slot.A,
+        slot=slot,
         device_udid=config.device_udid,
         backup_format="mobilebackup2",
         tool_version="test",
-        created_at=datetime.now(timezone.utc),
+        created_at=created_at or datetime.now(timezone.utc),
         full_backup=True,
         parent_uuid=None,
         verification=VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=verification_level,
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
@@ -145,6 +151,117 @@ def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
     monkeypatch.setitem(sys.modules, "pymobiledevice3.services.mobilebackup2", backup_module)
 
 
+
+def test_restore_requires_single_backup_confirmation(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config)
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="only one accepted backup"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+        )
+
+
+def test_restore_lists_latest_and_previous_and_uses_explicit_previous_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    verifier = FakeVerifier()
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    available = restorer.list_accepted_backups()
+    by_slot = {item["slot"]: item for item in available}
+    assert by_slot["B"]["position"] == "latest accepted"
+    assert by_slot["A"]["position"] == "previous accepted"
+    assert by_slot["A"]["verification_level"] == VerificationLevel.PAYLOAD_AUDIT.value
+
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+    )
+    assert calls["snapshot_manifest"] == b"manifest-db-A"
+
+
+def test_failed_latest_attempt_offers_only_previous_and_restore_works_in_operator_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    store = StateStore(config.state_directory / "state.json")
+    tx = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.B,
+        phase=TransactionPhase.NEEDS_OPERATOR,
+        candidate_path=str(config.backup_root / ".staging" / "tx" / "source-device"),
+        active_path=str(config.backup_root / "Backup-B" / "source-device"),
+        rollback_path=str(config.backup_root / ".rollback" / "tx" / "source-device"),
+        rejected_path=str(config.backup_root / ".rejected" / "tx" / "source-device"),
+        quarantine_path=str(config.backup_root / ".quarantine" / "tx" / "source-device"),
+        candidate_uuid=str(uuid4()),
+        device_udid="source-device",
+        full_backup=True,
+        recovery_note="simulated incomplete backup",
+        operator_resume_phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.STOPPED,
+    )
+    store.update(lambda state: replace(
+        state,
+        scheduler=replace(state.scheduler, pending_slot=Slot.B),
+        transaction=tx,
+    ))
+    verifier = FakeVerifier()
+    calls = {}
+    install_restore_api(monkeypatch, calls)
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    available = restorer.list_accepted_backups()
+    by_slot = {item["slot"]: item for item in available}
+    assert by_slot["B"]["accepted"] is False
+    assert "failed or incomplete" in by_slot["B"]["reason"]
+    assert by_slot["A"]["accepted"] is True
+
+    with pytest.raises(RestoreError, match="not offered for restore"):
+        restorer.restore(
+            Slot.B,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+            confirm_only_backup=True,
+        )
+    restorer.restore(
+        Slot.A,
+        target_udid="target-device",
+        confirmed_target_udid="target-device",
+        confirm_only_backup=True,
+    )
+    assert calls["snapshot_manifest"] == b"manifest-db-A"
+
+
+def test_restore_refuses_encrypted_manifest_only_generation(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(config, verification_level=VerificationLevel.ENCRYPTED_MANIFEST)
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    with pytest.raises(RestoreError, match="not offered for restore"):
+        restorer.restore(
+            Slot.A,
+            target_udid="target-device",
+            confirmed_target_udid="target-device",
+            confirm_only_backup=True,
+        )
+
 def test_restore_uses_keyring_api_and_preserves_backup_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -178,7 +295,7 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
     assert calls["host"] == "192.0.2.22"
     snapshot_parent = calls["restore_args"]["backup_directory"]
     assert snapshot_parent != config.backup_root / "Backup-A"
-    assert calls["snapshot_manifest"] == b"manifest-db"
+    assert calls["snapshot_manifest"] == b"manifest-db-A"
     assert calls["snapshot_mode"] & 0o222 == 0
     assert not Path(snapshot_parent).exists()
     assert calls["restore_args"]["source"] == "source-device"
@@ -200,6 +317,7 @@ def test_restore_requires_exact_target_confirmation(tmp_path: Path) -> None:
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="different-device",
+            confirm_only_backup=True,
         )
     assert verifier.password_reads == 0
 
@@ -210,11 +328,12 @@ def test_restore_refuses_generation_without_durability_evidence(tmp_path: Path) 
     restorer = BackupRestorer(
         config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
     )
-    with pytest.raises(RestoreError, match="no recorded filesystem durability"):
+    with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
 
 
