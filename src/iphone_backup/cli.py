@@ -40,6 +40,11 @@ def _parser() -> argparse.ArgumentParser:
     restore.add_argument("--slot", choices=("A", "B"), help="explicitly choose the accepted backup slot")
     restore.add_argument("--target-udid", help="UDID of the destination iPhone")
     restore.add_argument(
+        "--expected-generation-uuid",
+        required=True,
+        help="generation UUID printed by the backup listing; pins the chosen restore point",
+    )
+    restore.add_argument(
         "--confirm-only-backup",
         action="store_true",
         help="confirm restoring when only one accepted backup is available",
@@ -291,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             restorer.restore(
                 Slot(args.slot),
+                expected_generation_uuid=args.expected_generation_uuid,
                 target_udid=args.target_udid,
                 confirmed_target_udid=args.confirm_target_udid,
                 confirm_only_backup=args.confirm_only_backup,
