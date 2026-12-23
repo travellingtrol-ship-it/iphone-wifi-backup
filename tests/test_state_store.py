@@ -141,3 +141,22 @@ def test_state_store_save_preserves_last_fallback_warning(tmp_path: Path) -> Non
     saved = store.save(original, expected_revision=None)
     assert saved.last_fallback_warning == original.last_fallback_warning
     assert store.load().last_fallback_warning == original.last_fallback_warning
+
+
+def test_update_explicitly_clears_or_preserves_fallback_warning(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    initial = store.save(
+        PersistentState(last_fallback_warning="non-target slot B needs attention"),
+        expected_revision=None,
+    )
+
+    cleared = store.update(lambda state: replace(state, last_fallback_warning=None))
+    assert cleared.last_fallback_warning is None
+
+    store.update(lambda state: replace(state, last_fallback_warning="warning again"))
+    preserved = store.update(
+        lambda state: replace(state, last_fallback_warning=None),
+        preserve_fallback_warning=True,
+    )
+    assert preserved.last_fallback_warning == "warning again"
+    assert preserved.revision > initial.revision
