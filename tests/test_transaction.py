@@ -1574,3 +1574,27 @@ def test_abandon_retry_finishes_empty_markerless_candidate_directory(
     assert manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap") == "unapplied-swap-abandoned"
     assert not candidate.exists()
     assert store.load().transaction is None
+
+
+def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, _tx = setup_transaction(tmp_path)
+    fallback = root / "Backup-B" / "test-device"
+    original_marker = read_marker(fallback)
+    (fallback / ".iphone-backup-generation.json").unlink()
+    sent: list[str] = []
+    manager.alert_on_fallback_warning = sent.append
+
+    current = store.load().transaction
+    assert current is not None
+    manager._verify_other_slot_fallback(current)
+    assert len(sent) == 1
+    assert store.load().last_fallback_warning is not None
+
+    write_marker(fallback, original_marker)
+    current = store.load().transaction
+    assert current is not None
+    manager._verify_other_slot_fallback(current)
+    assert len(sent) == 1
+    assert store.load().last_fallback_warning is None
