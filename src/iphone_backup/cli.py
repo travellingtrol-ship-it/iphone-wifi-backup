@@ -37,8 +37,13 @@ def _parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify", help="verify the active encrypted backup")
     verify.add_argument("--slot", choices=("A", "B"), required=True)
     restore = subparsers.add_parser("restore", help="restore a verified backup to a paired iPhone")
-    restore.add_argument("--slot", choices=("A", "B"), required=True)
+    restore.add_argument("--slot", choices=("A", "B"), help="explicitly choose the accepted backup slot")
     restore.add_argument("--target-udid", required=True, help="UDID of the destination iPhone")
+    restore.add_argument(
+        "--confirm-only-backup",
+        action="store_true",
+        help="confirm restoring when only one accepted backup is available",
+    )
     restore.add_argument(
         "--confirm-target-udid",
         required=True,
@@ -260,14 +265,28 @@ def main(argv: list[str] | None = None) -> int:
         ))
         restorer = BackupRestorer(config, verifier)
         try:
+            available = restorer.list_accepted_backups()
+            print(json.dumps({"available_backups": available}, indent=2, sort_keys=True))
+            accepted = [item for item in available if item.get("accepted") is True]
+            if args.slot is None:
+                print("No restore started. Choose an accepted slot explicitly with --slot A or --slot B.")
+                return 2
+            selected = next((item for item in available if item.get("slot") == args.slot), None)
+            if selected is None or selected.get("accepted") is not True:
+                print("Restore refused: the requested slot is not an accepted restore-ready backup.")
+                return 2
+            if len(accepted) == 1 and not args.confirm_only_backup:
+                print("Only one accepted backup is available. Re-run with --confirm-only-backup to confirm.")
+                return 2
             print(
-                f"Restoring encrypted backup slot {args.slot} to {args.target_udid}. "
+                f"Restoring explicitly selected accepted backup slot {args.slot} to {args.target_udid}. "
                 "The target iPhone's data will be replaced."
             )
             restorer.restore(
                 Slot(args.slot),
                 target_udid=args.target_udid,
                 confirmed_target_udid=args.confirm_target_udid,
+                confirm_only_backup=args.confirm_only_backup,
             )
         except RestoreError as exc:
             print(f"Restore failed: {exc}")
