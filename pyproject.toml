@@ -14,7 +14,7 @@ dependencies = [
   "pymobiledevice3==11.75.0",
   "pyiosbackup>=0.2.4,<0.3",
   "packaging>=23,<26",
-  "cryptography>=41,<45",
+  "cryptography>=43",
 ]
 
 [project.optional-dependencies]
