@@ -100,7 +100,7 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
             full_backup=True,
         )
         make_generation(
-            root / "Backup-B",
+            root / "Backup-B" / "test-device",
             generation_uuid=str(uuid4()),
             transaction_id=str(uuid4()),
             slot=Slot.B,
