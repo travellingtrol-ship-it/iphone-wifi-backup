@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 import sqlite3
+import stat
 import sys
 import types
 from pathlib import Path
@@ -223,7 +224,7 @@ def _install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3
             assert password == "test-secret"
             return FakeKeybag()
         def decrypt(self, data, key):
-            assert key == b"manifest-key"
+            assert key in (b"manifest-key", b"payload-key")
             return data
     class FakeManifestDbSqlite3: pass
     class FakeManifestDbMbdb:
@@ -232,9 +233,29 @@ def _install_pyiosbackup(monkeypatch: pytest.MonkeyPatch, *, file_count: int = 3
             raise AssertionError("modern test backup should use SQLite")
     class FakeBackup:
         def __init__(self, path, manifest_db, manifest, status, info, keybag):
+            self.path = Path(path)
             self.target_identifier = info["Target Identifier"]
+            self.is_encrypted = True
+            self.keybag = FakeKeybag()
+            self.entries = []
+            for index in range(file_count):
+                file_id = f"{index + 1:040x}"
+                plaintext = f"payload-{index}".encode()
+                padding_size = 16 - (len(plaintext) % 16)
+                encrypted = plaintext + bytes([padding_size]) * padding_size
+                payload_path = self.path / file_id[:2] / file_id
+                payload_path.parent.mkdir(parents=True, exist_ok=True)
+                payload_path.write_bytes(encrypted)
+                self.entries.append(SimpleNamespace(
+                    file_id=file_id,
+                    mode=stat.S_IFREG | 0o600,
+                    size=len(plaintext),
+                    encryption_key=b"payload-key",
+                ))
+        def iter_entries(self):
+            return iter(self.entries)
         def iter_files(self):
-            return iter([object() for _ in range(file_count)])
+            return self.iter_entries()
     backup_module.Backup = FakeBackup
     keybag_module.Keybag = FakeKeybag
     manifest_plist_module.ManifestPlist = FakeManifestPlist
@@ -274,9 +295,9 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
         lambda command, **kwargs: calls.append((command, kwargs)) or SimpleNamespace(stdout="test-secret\n"))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
     evidence = verifier.verify(backup_path)
-    assert evidence.level is VerificationLevel.ENCRYPTED_MANIFEST
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
     assert evidence.manifest_ok is True and evidence.file_count == 3
-    assert "payload contents not fully audited" in evidence.details
+    assert "Full payload audit passed" in evidence.details
     assert len(connections) == 1
     with pytest.raises(sqlite3.ProgrammingError): connections[0].execute("SELECT 1")
     command, kwargs = calls[0]
@@ -288,11 +309,11 @@ def test_verifier_closes_in_memory_manifest_when_iteration_fails(tmp_path: Path,
     connections = _install_pyiosbackup(monkeypatch)
     class BrokenBackup:
         def __init__(self, path, manifest_db, manifest, status, info, keybag): self.target_identifier = info["Target Identifier"]
-        def iter_files(self): raise RuntimeError("iteration failed")
+        def iter_entries(self): raise RuntimeError("iteration failed")
     monkeypatch.setattr(sys.modules["pyiosbackup.backup"], "Backup", BrokenBackup)
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="test-secret\n"))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
-    with pytest.raises(VerificationError, match="could not be iterated"): verifier.verify(backup_path)
+    with pytest.raises(VerificationError, match="payload audit"): verifier.verify(backup_path)
     with pytest.raises(sqlite3.ProgrammingError): connections[0].execute("SELECT 1")
 
 def test_verifier_rejects_unencrypted_backup_before_keyring_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -350,7 +371,93 @@ def test_verify_candidate_passes_without_receipt(tmp_path: Path, monkeypatch: py
     _install_pyiosbackup(monkeypatch)
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="test-secret\n"))
     evidence = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E", secret_tool="/usr/bin/secret-tool")).verify_candidate(backup_dir, "00008110-001234567890001E")
-    assert evidence.level is VerificationLevel.ENCRYPTED_MANIFEST and evidence.file_count == 3
+    assert evidence.level is VerificationLevel.PAYLOAD_AUDIT and evidence.file_count == 3
+
+
+def _payload_audit_fixture(tmp_path: Path, *, data: bytes = b"payload") -> tuple[EncryptedBackupVerifier, Path, object]:
+    backup = tmp_path / "payload-backup"
+    backup.mkdir()
+    file_id = "ab" + "1" * 38
+    payload = backup / file_id[:2] / file_id
+    payload.parent.mkdir()
+    payload.write_bytes(data)
+    entry = SimpleNamespace(
+        file_id=file_id,
+        mode=stat.S_IFREG | 0o600,
+        size=len(data),
+        encryption_key=b"",
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+    fake = SimpleNamespace(
+        is_encrypted=False,
+        iter_entries=lambda: iter([entry]),
+    )
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
+    return verifier, backup, fake
+
+
+def test_payload_audit_accepts_complete_manifest_payload(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    count, total, details = verifier._audit_payload(fake, backup)
+    assert count == 1 and total == len(b"payload")
+    assert "no orphan payload files" in details
+
+
+def test_payload_audit_rejects_missing_payload(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    next(backup.glob("ab/*")).unlink()
+    with pytest.raises(VerificationError, match="missing or unreadable"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_truncated_payload(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    payload = next(backup.glob("ab/*"))
+    payload.write_bytes(b"x")
+    with pytest.raises(VerificationError, match="size differs"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_manifest_hash_mismatch(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    entry = next(fake.iter_entries())
+    entry.sha256 = "0" * 64
+    with pytest.raises(VerificationError, match="content hash differs"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_unreadable_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    payload = next(backup.glob("ab/*"))
+    real_open = os.open
+    def denied(path, flags, *args, **kwargs):
+        if Path(path) == payload:
+            raise PermissionError("test unreadable")
+        return real_open(path, flags, *args, **kwargs)
+    monkeypatch.setattr("iphone_backup.verification.os.open", denied)
+    with pytest.raises(VerificationError, match="missing or unreadable"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_orphan_payload_file(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    orphan_id = "cd" + "2" * 38
+    orphan = backup / orphan_id[:2] / orphan_id
+    orphan.parent.mkdir()
+    orphan.write_bytes(b"orphan")
+    with pytest.raises(VerificationError, match="unreferenced payload"):
+        verifier._audit_payload(fake, backup)
+
+
+def test_payload_audit_rejects_symlink_payload(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    payload = next(backup.glob("ab/*"))
+    target = tmp_path / "outside"
+    target.write_bytes(b"payload")
+    payload.unlink()
+    payload.symlink_to(target)
+    with pytest.raises(VerificationError):
+        verifier._audit_payload(fake, backup)
 
 def test_verify_still_requires_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path); (backup_dir / ".backup-complete.json").unlink()
