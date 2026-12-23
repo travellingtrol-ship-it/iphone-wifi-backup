@@ -269,7 +269,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"available_backups": available}, indent=2, sort_keys=True))
             accepted = [item for item in available if item.get("accepted") is True]
             if args.slot is None:
-                print("No restore started. Choose an accepted slot explicitly with --slot A or --slot B.")
+                if not accepted:
+                    print("No accepted PAYLOAD_AUDIT backup is currently available for restore.")
+                elif len(accepted) == 1:
+                    print("Only one accepted backup is available. Choose its slot explicitly and add --confirm-only-backup.")
+                else:
+                    print("No restore started. Choose the latest or previous accepted slot explicitly with --slot A or --slot B.")
                 return 2
             selected = next((item for item in available if item.get("slot") == args.slot), None)
             if selected is None or selected.get("accepted") is not True:
