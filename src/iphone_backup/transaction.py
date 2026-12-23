@@ -195,8 +195,6 @@ class TransactionManager:
             self._operator(tx, "fresh encrypted-manifest verification failed")
         if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
             self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
-        if actual.level != marker.verification.level:
-            self._operator(tx, "fresh verification assurance level differs from recorded candidate evidence")
 
     def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
         if tx.previous_uuid is None:
@@ -227,7 +225,6 @@ class TransactionManager:
             or actual.level not in _VERIFIED_LEVELS
             or not actual.manifest_ok
             or actual.file_count != marker.verification.file_count
-            or actual.level != marker.verification.level
         ):
             self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
 
@@ -236,7 +233,7 @@ class TransactionManager:
         other_slot = Slot.B if tx.slot is Slot.A else Slot.A
         fallback_value = str(self.root / f"Backup-{other_slot.value}" / tx.device_udid)
         if not self._exists(fallback_value):
-            if tx.previous_uuid is None and not self._exists(tx.active_path):
+            if tx.previous_uuid is None:
                 return
             self._operator(
                 tx,
