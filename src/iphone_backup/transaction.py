@@ -235,28 +235,25 @@ class TransactionManager:
                     self.alert_on_fallback_warning(
                         f"non-target slot {other_slot.value} needs attention: {reason}"
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+                    logging.getLogger("iphone_backup").exception(
+                        "could not deliver fallback-warning alert: %s", exc
+                    )
 
         try:
             other_slot_root = self.root / f"Backup-{other_slot.value}"
             fallback_dir = resolve_device_backup_path(self.root, other_slot_root, tx.device_udid)
             fallback_value = str(fallback_dir)
         except Exception as exc:
-            if tx.previous_uuid is None:
-                return
             note_attention(f"cannot resolve non-target slot path ({type(exc).__name__})")
             return
         try:
             fallback_exists = self._exists(fallback_value)
         except Exception as exc:
-            if tx.previous_uuid is None:
-                return
             note_attention(f"cannot inspect non-target slot ({type(exc).__name__})")
             return
         if not fallback_exists:
-            if tx.previous_uuid is None:
-                return
             note_attention(f"non-target fallback slot {other_slot.value} is missing")
             return
         try:
@@ -276,10 +273,13 @@ class TransactionManager:
             note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
         if self.state_store.load().last_fallback_warning is not None:
-            # Explicit clear: update() no longer preserves None by default.
-            self.state_store.update(lambda state: replace(
-                state, last_fallback_warning=None
-            ))
+            self.state_store.update(
+                lambda state: replace(state, last_fallback_warning=None),
+                clear_fallback_warning=True,
+            )
+        current = self._tx()
+        if current.recovery_note is not None and current.recovery_note.startswith("non-target slot "):
+            self._persist(replace(current, recovery_note=None))
         return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
@@ -686,6 +686,11 @@ class TransactionManager:
         if action == "rollback":
             if resume_phase in post_commit_phases:
                 raise TransactionError("a committed generation cannot be rolled back")
+            if tx.recovery_note == "abandonment in progress" and not self._exists(tx.candidate_path):
+                raise NeedsOperatorError(
+                    "an interruption abandoned removal is in progress; re-run resolve with "
+                    "action abandon-unapplied-swap to finish it before rolling back"
+                )
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("no previous generation exists to restore safely")
             previous_locations = []
