@@ -533,6 +533,9 @@ class TransactionManager:
             # restore-ready before any promotion namespace change.
             self._verify_previous_generation(tx, tx.active_path)
         self._verify_other_slot_fallback(tx)
+        # The fallback helper persists attention notes; refresh the transaction
+        # before carrying that note into candidate registration.
+        tx = self._tx()
         fallback_note = tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None
         ready = replace(
             tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=fallback_note,

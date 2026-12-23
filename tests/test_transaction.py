@@ -1457,3 +1457,20 @@ def test_abandonment_note_survives_predecessor_verification_failure(tmp_path: Pa
     pending = store.load().transaction
     assert pending is not None
     assert pending.recovery_note == "staged candidate lacks completion receipt; swap not applied"
+
+
+def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manager, store, _root, _tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    store.update(lambda state: replace(state, transaction=replace(state.transaction, phase=TransactionPhase.PREPARING)))
+    preparing = store.load().transaction
+    assert preparing is not None
+    def warn(_tx):
+        manager._persist(replace(_tx, recovery_note="non-target slot B needs attention: ambiguous layout"))
+    monkeypatch.setattr(manager, "_verify_other_slot_fallback", warn)
+    manager.register_candidate(preparing)
+    ready = store.load().transaction
+    assert ready is not None and ready.phase is TransactionPhase.CANDIDATE_READY
+    assert ready.recovery_note == "non-target slot B needs attention: ambiguous layout"
+    assert store.load().last_fallback_warning == ready.recovery_note
