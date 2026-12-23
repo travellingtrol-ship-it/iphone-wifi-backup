@@ -118,6 +118,7 @@ class AlertService:
                 last_storage_alert_at=now if storage_due else current.last_storage_alert_at,
                 last_full_backup_alert_at=now if full_due else current.last_full_backup_alert_at,
                 pending_settings_audit=current.pending_settings_audit,
+                last_fallback_warning=current.last_fallback_warning,
             )
         self.state_store.update(update)
 
@@ -138,6 +139,14 @@ class AlertService:
             self._record_channel_deliveries(now, successful)
             self._record_event(now, storage_due=storage_due, full_due=full_due)
         return results
+
+    def fallback_warning_alert(self, message: str, now: datetime):
+        return self._send(
+            Notification("iPhone backup fallback needs attention", message, 3),
+            now,
+            storage_due=False,
+            full_due=False,
+        )
 
     def daily_alert(self, free_bytes: int, now: datetime):
         """Send a combined warning, retrying only channels that failed earlier today."""
