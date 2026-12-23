@@ -1361,3 +1361,48 @@ def test_abandon_unapplied_swap_rejects_encrypted_manifest_only_previous_generat
         manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
     assert Path(tx.candidate_path).is_dir()
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
+
+
+
+def test_fallback_resolution_preserves_case_insensitive_device_directory(tmp_path: Path) -> None:
+    manager, _store, root, tx = setup_transaction(tmp_path)
+    fallback = root / "Backup-B" / "test-device"
+    renamed = root / "Backup-B" / "TEST-DEVICE"
+    fallback.rename(renamed)
+    manager._verify_other_slot_fallback(tx)
+    assert renamed.is_dir()
+    assert not fallback.exists()
+
+
+def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+
+    def delete_then_interrupt(path, generation_uuid, slot):
+        shutil.rmtree(path)
+        raise OSError("simulated interruption after deletion")
+
+    monkeypatch.setattr(manager, "_delete_generation_tree", delete_then_interrupt)
+    with pytest.raises(OSError, match="simulated interruption"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    pending = store.load().transaction
+    assert pending is not None
+    assert pending.recovery_note == "abandonment in progress"
+    assert pending.operator_resume_phase is TransactionPhase.CANDIDATE_READY or pending.operator_resume_phase is TransactionPhase.SWAP_INTENT
+    assert not Path(tx.candidate_path).exists()
+
+    monkeypatch.undo()
+    assert manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap") == "unapplied-swap-abandoned"
+    assert Path(tx.active_path).is_dir()
+    assert store.load().transaction is None
