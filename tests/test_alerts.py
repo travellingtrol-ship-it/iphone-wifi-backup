@@ -143,3 +143,34 @@ def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="single-link regular file"):
         alerts._channels_due_today(datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc))
+
+
+def test_fallback_warning_alert_uses_shared_daily_channel_throttle(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+
+    first = alerts.fallback_warning_alert("slot B needs attention", now)
+    second = alerts.fallback_warning_alert("slot B still needs attention", now)
+
+    assert len(first) == 2
+    assert second == []
+    assert len(dispatcher.sent) == 1
+    assert dispatcher.sent[0][0].title == "iPhone backup fallback needs attention"
+
+
+def test_alert_event_record_preserves_fallback_warning(tmp_path: Path) -> None:
+    warning = "non-target slot B needs attention: damaged"
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(last_fallback_warning=warning), expected_revision=None)
+    alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
+
+    alerts._record_event(
+        datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+        storage_due=False,
+        full_due=False,
+    )
+
+    assert store.load().last_fallback_warning == warning
