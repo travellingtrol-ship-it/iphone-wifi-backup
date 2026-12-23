@@ -265,23 +265,27 @@ class StateStore:
         self,
         transform: Callable[[PersistentState], PersistentState],
         *,
-        preserve_fallback_warning: bool = False,
+        clear_fallback_warning: bool = False,
     ) -> PersistentState:
         """Apply one read/modify/write operation while holding the exclusive lock.
 
-        preserve_fallback_warning=False (default): the transform's
-        last_fallback_warning is used exactly, so None clears the warning.
-        preserve_fallback_warning=True: a None from the transform keeps the
-        current warning value."""
+        clear_fallback_warning=False (default): a transform returning
+        last_fallback_warning=None KEEPS the current warning, so a transform
+        that rebuilds PersistentState and forgets the field cannot silently
+        drop the warning.
+        clear_fallback_warning=True: explicit clear; the transform's None
+        clears the warning."""
         with self._lock(exclusive=True):
             current = self._read_unlocked() or PersistentState()
             proposed = transform(current)
             if not isinstance(proposed, PersistentState):
                 raise TypeError("state transform must return PersistentState")
-            if preserve_fallback_warning and proposed.last_fallback_warning is None:
-                fallback_warning = current.last_fallback_warning
-            else:
+            if clear_fallback_warning:
                 fallback_warning = proposed.last_fallback_warning
+            elif proposed.last_fallback_warning is not None:
+                fallback_warning = proposed.last_fallback_warning
+            else:
+                fallback_warning = current.last_fallback_warning
             updated = PersistentState(
                 revision=current.revision + 1,
                 scheduler=proposed.scheduler,
