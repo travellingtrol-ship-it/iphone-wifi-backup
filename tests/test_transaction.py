@@ -1606,8 +1606,7 @@ def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_p
         (root/"Backup-B"/"test-device").mkdir(parents=True)
         (root/"Backup-B"/"other-device").mkdir()
     else:
-        import shutil
-        shutil.rmtree(root/"Backup-B"/"test-device")
+        assert not (root/"Backup-B").exists()
     current=store.load().transaction
     assert current is not None and current.previous_uuid is None
     manager._verify_other_slot_fallback(current)
