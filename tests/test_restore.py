@@ -681,3 +681,16 @@ def test_restore_listing_rejects_fresh_file_count_mismatch(tmp_path: Path) -> No
     accepted = next(item for item in records if item["slot"] == "A")
     assert accepted["accepted"] is False
     assert "did not match the generation marker" in str(accepted["reason"])
+
+def test_malformed_slot_a_marker_timestamp_does_not_hide_valid_slot_b(tmp_path: Path) -> None:
+    config=make_config(tmp_path)
+    create_backup(config,slot=Slot.A,created_at=datetime(2026,1,1,tzinfo=timezone.utc))
+    create_backup(config,slot=Slot.B,created_at=datetime(2026,2,1,tzinfo=timezone.utc))
+    marker_path=config.backup_root/"Backup-A"/config.device_udid/".iphone-backup-generation.json"
+    payload=json.loads(marker_path.read_text(encoding="utf-8")); payload["created_at"]="not-a-timestamp"
+    marker_path.write_text(json.dumps(payload),encoding="utf-8")
+    restorer=BackupRestorer(config,FakeVerifier(),storage_guard=FakeGuard())
+    records=restorer.list_accepted_backups()
+    slot_a=next(item for item in records if item["slot"]=="A")
+    slot_b=next(item for item in records if item["slot"]=="B")
+    assert slot_a["accepted"] is False and slot_b["accepted"] is True
