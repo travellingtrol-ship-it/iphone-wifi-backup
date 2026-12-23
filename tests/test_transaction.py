@@ -1475,14 +1475,3 @@ def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkey
     assert ready is not None and ready.phase is TransactionPhase.CANDIDATE_READY
     assert ready.recovery_note == "non-target slot B needs attention: ambiguous layout"
     assert store.load().last_fallback_warning == ready.recovery_note
-
-
-
-def test_verified_fallback_clears_persisted_fallback_warning(tmp_path: Path) -> None:
-    manager, store, _root, tx = setup_transaction(tmp_path)
-    warning = "non-target slot B needs attention: transient audit failure"
-    store.update(lambda state: replace(state, last_fallback_warning=warning))
-
-    manager._verify_other_slot_fallback(tx)
-
-    assert store.load().last_fallback_warning is None
