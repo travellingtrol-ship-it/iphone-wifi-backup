@@ -207,3 +207,29 @@ def test_open_directory_nofollow_closes_child_fd_when_parent_fsync_fails(
     for fd in opened:
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+
+def test_reopening_existing_directory_repeats_parent_fsync_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.durability as durability
+
+    child = tmp_path / "existing"
+    child.mkdir()
+    parent_identity = (tmp_path.stat().st_dev, tmp_path.stat().st_ino)
+    real_fsync = durability.os.fsync
+    parent_barriers = []
+
+    def record_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == parent_identity:
+            parent_barriers.append((info.st_dev, info.st_ino))
+        real_fsync(fd)
+
+    monkeypatch.setattr(durability.os, "fsync", record_fsync)
+    for _ in range(2):
+        fd = durability.open_directory_nofollow(child)
+        os.close(fd)
+
+    assert len(parent_barriers) == 2
