@@ -163,6 +163,7 @@ def test_restore_requires_single_backup_confirmation(tmp_path: Path) -> None:
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
 
 
@@ -188,6 +189,7 @@ def test_restore_lists_latest_and_previous_and_uses_explicit_previous_choice(
         Slot.A,
         target_udid="target-device",
         confirmed_target_udid="target-device",
+            confirm_only_backup=True,
     )
     assert calls["snapshot_manifest"] == b"manifest-db-A"
 
@@ -381,6 +383,7 @@ def test_restore_refuses_unexpected_device_on_lockdown_connection(
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
     assert "restore_args" not in calls
 
@@ -429,11 +432,12 @@ def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path)
         config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
     )
 
-    with pytest.raises(RestoreError, match="selected backup path is missing or unsafe"):
+    with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
 
     assert verifier.verified == []
@@ -459,6 +463,7 @@ def test_restore_converts_keyring_lookup_failure_to_restore_error(tmp_path: Path
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
 
 
@@ -477,6 +482,7 @@ def test_restore_accepts_case_variation_in_authenticated_udid(
         Slot.A,
         target_udid="target-device",
         confirmed_target_udid="target-device",
+            confirm_only_backup=True,
     )
 
     assert calls["restore_args"]["source"] == config.device_udid
@@ -523,4 +529,5 @@ def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
+            confirm_only_backup=True,
         )
