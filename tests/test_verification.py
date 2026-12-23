@@ -1115,6 +1115,21 @@ def test_audit_cache_evicts_oldest_entry_at_32_entries(
     assert oldest not in verifier._audit_cache
 
 
+
+def test_audit_cache_key_normalizes_device_udid_case(tmp_path: Path) -> None:
+    backup = _make_fake_backup(tmp_path)
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+    upper = verifier._audit_cache_key(
+        backup, require_receipt=True, device_udid="00008110-001234567890001E"
+    )
+    lower = verifier._audit_cache_key(
+        backup, require_receipt=True, device_udid="00008110-001234567890001e"
+    )
+    assert upper == lower
+
+
 def test_payload_audit_count_across_receipt_and_generation_marker_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
