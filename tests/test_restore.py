@@ -233,6 +233,7 @@ def test_failed_latest_attempt_offers_only_previous_and_restore_works_in_operato
     assert by_slot["B"]["accepted"] is False
     assert "failed or incomplete" in by_slot["B"]["reason"]
     assert by_slot["A"]["accepted"] is True
+    assert by_slot["A"]["position"].startswith("previous accepted")
 
     with pytest.raises(RestoreError, match="not offered for restore"):
         restorer.restore(
