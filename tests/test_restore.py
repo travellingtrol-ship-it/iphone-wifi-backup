@@ -158,12 +158,13 @@ def test_restore_requires_single_backup_confirmation(tmp_path: Path) -> None:
     restorer = BackupRestorer(
         config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
     )
+    assert sum(item.get("accepted") is True for item in restorer.list_accepted_backups()) == 1
     with pytest.raises(RestoreError, match="only one accepted backup"):
         restorer.restore(
             Slot.A,
             target_udid="target-device",
             confirmed_target_udid="target-device",
-            confirm_only_backup=True,
+            confirm_only_backup=False,
         )
 
 
