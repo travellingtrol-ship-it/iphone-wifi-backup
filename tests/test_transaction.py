@@ -212,6 +212,30 @@ def test_rollback_preserves_previous_and_quarantines_candidate(tmp_path: Path) -
     assert store.load().scheduler.pending_slot is Slot.A
 
 
+
+def test_rollback_refuses_previous_generation_below_payload_audit(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    marker = read_marker(Path(tx.active_path))
+    update_marker(
+        Path(tx.active_path),
+        replace(
+            marker,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+        ),
+        expected_generation_uuid=marker.generation_uuid,
+        expected_transaction_id=marker.transaction_id,
+    )
+    with pytest.raises(NeedsOperatorError, match="lacks required verification"):
+        manager.rollback()
+    current = store.load().transaction
+    assert current is not None and current.phase is TransactionPhase.NEEDS_OPERATOR
+    assert Path(tx.active_path).is_dir()
+
 def test_recovery_after_old_generation_rename_before_phase_write(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
     current = store.load().transaction
