@@ -10,7 +10,8 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 
 - Two independently identifiable generations: `Backup-A/<UDID>` and `Backup-B/<UDID>`.
 - One successful backup every five days; the next interval starts only after a committed, verified backup.
-- Alternate A/B generations.
+- Alternate A/B generations: each run writes only its selected target slot; the other slot remains untouched as the previous accepted backup.
+- A successful run replaces only the target slot. The non-target slot is never retired or deleted as part of commit or cleanup.
 - Quarterly full refresh of A, followed five days later by a full refresh of B.
 - Ordinary backups are incremental, but the writer operates on an independent working copy. The active generation is not passed to the incremental writer.
 - Incremental working copies use ordinary byte copies. Reflinks and hardlinks are not used.
@@ -38,13 +39,17 @@ The package is split by responsibility:
 
 ## Verification levels and limitations
 
-A successful automated verification currently means that the backup is encrypted, its Info.plist identifies the expected source iPhone, and its encrypted manifest can be decrypted and enumerated. It does **not** mean every payload file has been independently decrypted and checked.
+Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a writer-exit receipt. Before the receipt is written, the candidate verifier decrypts and enumerates the manifest, resolves every regular-file entry by its 40-character file identifier to the MobileBackup2 payload path `<first-two-id-characters>/<file-id>`, opens each payload without following symlinks, requires a single-link regular file on the backup filesystem, decrypts it, and compares the plaintext length with the manifest's recorded size. It also inventories the two-character payload directories and rejects missing, extra/orphan, symlinked, hard-linked or special payload entries. An unresolved identifier or unsafe path fails the whole audit; no entries are silently skipped.
 
-Generation markers retain both verification and filesystem-durability evidence. Incremental staging uses independent copies; the original active generation remains untouched until the candidate is verified and promoted.
+The current `pyiosbackup` manifest adapter exposes the per-file identifier and plaintext size but no per-file content digest. The audit therefore checks a digest only if the manifest adapter supplies one; it does not pretend the receipt's Manifest.db digest authenticates payload contents. The receipt proves writer exit and binds Manifest.db, not payload completeness. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed.
+
+A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before a new target slot is parked/promoted, the other A/B slot is independently re-verified to PAYLOAD_AUDIT standard. The non-target slot is read for verification only and is never modified by the run. A failed candidate is not receipted or promoted; the other accepted backup remains available.
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
-The restore command checks the source generation and durability marker, then copies the backup to a private temporary directory on the internal disk. It verifies that private snapshot and restores from its read-only copy, so later changes to the external generation cannot alter the data being restored. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. **No physical restore has yet been performed.**
+Restore is manual and never starts automatically after a backup. Running `iphone-backup restore` without `--slot` displays the accepted A/B slots, their dates and verification levels, then stops without restoring. The operator must explicitly re-run with `--slot A` or `--slot B`; the latest accepted slot is never auto-selected, and the previous accepted slot remains selectable. If only one accepted backup is available, add `--confirm-only-backup` to confirm that sole choice. Slots involved in a failed/incomplete latest attempt, missing generations, and generations below PAYLOAD_AUDIT are not offered.
+
+Before restore, the chosen generation is freshly verified to PAYLOAD_AUDIT level, copied to a private temporary directory on the internal disk, and verified again from that read-only snapshot. Later changes to the external generation cannot alter the restore source. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. A failed/incomplete backup transaction does not itself block restoring the other accepted slot; the shared operation lock and full audit still apply. **No physical restore has yet been performed.**
 
 ## Configuration
 
