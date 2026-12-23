@@ -67,8 +67,6 @@ class EncryptedBackupVerifier:
 
     def __init__(self, config: VerificationConfig):
         self.config = config
-        self._audit_cache: dict[tuple[str, str, str, str, bool, str, str], VerificationEvidence] = {}
-        self._audit_cache_limit = 32
 
     def _secret_tool_path(self) -> str:
         path = self.config.secret_tool or shutil.which("secret-tool")
@@ -197,7 +195,10 @@ class EncryptedBackupVerifier:
                 ) from exc
             except OSError as exc:
                 raise VerificationError("cannot open backup completion receipt") from exc
-            info = os.fstat(fd)
+            try:
+                info = os.fstat(fd)
+            except OSError as exc:
+                raise VerificationError("backup completion receipt cannot be inspected") from exc
             if not stat.S_ISREG(info.st_mode):
                 raise VerificationError("backup completion receipt is not a regular file")
             if info.st_nlink != 1:
@@ -213,6 +214,8 @@ class EncryptedBackupVerifier:
                     raise VerificationError("unexpected EAGAIN reading regular file") from exc
                 except InterruptedError:
                     continue
+                except OSError as exc:
+                    raise VerificationError("backup completion receipt cannot be read") from exc
                 if not piece:
                     break
                 chunks.append(piece)
@@ -220,6 +223,8 @@ class EncryptedBackupVerifier:
                 if total > 65536:
                     raise VerificationError("backup completion receipt is unexpectedly large")
             raw = b"".join(chunks)
+        except VerificationError:
+            raise
         finally:
             if fd >= 0:
                 try:
@@ -618,33 +623,56 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"manifest payload audit could not enumerate entries ({type(exc).__name__})") from exc
 
         actual_paths: set[str] = set()
+        allowed_metadata = set(self.REQUIRED_FILES) | {
+            self.COMPLETION_MARKER, ".iphone-backup-generation.json"
+        }
+        backup_dir_fd = -1
         try:
-            allowed_metadata = set(self.REQUIRED_FILES) | {
-                self.COMPLETION_MARKER, ".iphone-backup-generation.json"
-            }
-            with os.scandir(backup_directory) as top_entries:
-                for top in top_entries:
-                    if top.name in allowed_metadata:
-                        continue
-                    if re.fullmatch(r"[0-9a-fA-F]{2}", top.name) is None:
-                        raise VerificationError(f"unaccounted backup entry is present: {top.name}")
-                    top_info = top.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(top_info.st_mode) or not stat.S_ISDIR(top_info.st_mode):
-                        raise VerificationError(f"payload hash directory is not a real directory: {top.name}")
-                    if top_info.st_dev != root_info.st_dev:
-                        raise VerificationError(f"payload hash directory crosses filesystems: {top.name}")
-                    with os.scandir(top.path) as payload_entries:
+            backup_dir_fd = os.open(
+                backup_directory,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            with os.scandir(backup_dir_fd) as top_entries:
+                top_names = sorted(entry.name for entry in top_entries)
+            for name in top_names:
+                if name in allowed_metadata:
+                    continue
+                if re.fullmatch(r"[0-9a-fA-F]{2}", name) is None:
+                    raise VerificationError(f"unaccounted backup entry is present: {name}")
+                top_fd = -1
+                try:
+                    top_fd = os.open(
+                        name,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=backup_dir_fd,
+                    )
+                    top_info = os.fstat(top_fd)
+                    if not stat.S_ISDIR(top_info.st_mode) or top_info.st_dev != root_info.st_dev:
+                        raise VerificationError(f"payload hash directory is unsafe: {name}")
+                    with os.scandir(top_fd) as payload_entries:
                         for item in payload_entries:
-                            item_info = item.stat(follow_symlinks=False)
+                            item_info = os.stat(item.name, dir_fd=top_fd, follow_symlinks=False)
                             if stat.S_ISLNK(item_info.st_mode) or not stat.S_ISREG(item_info.st_mode):
                                 raise VerificationError(f"payload tree contains a non-regular entry: {item.name}")
                             if item_info.st_nlink != 1 or item_info.st_dev != root_info.st_dev:
                                 raise VerificationError(f"payload tree contains an unsafe file: {item.name}")
-                            actual_paths.add(f"{top.name}/{item.name}")
+                            actual_paths.add(f"{name}/{item.name}")
+                except VerificationError:
+                    raise
+                except OSError as exc:
+                    raise VerificationError(f"payload hash directory is unreadable: {name}") from exc
+                finally:
+                    if top_fd >= 0:
+                        os.close(top_fd)
         except VerificationError:
             raise
         except OSError as exc:
             raise VerificationError("payload directory inventory is unreadable") from exc
+        finally:
+            if backup_dir_fd >= 0:
+                os.close(backup_dir_fd)
 
         missing = expected_paths - actual_paths
         extra = actual_paths - expected_paths
@@ -669,15 +697,9 @@ class EncryptedBackupVerifier:
         expected_udid = device_udid or self.config.device_udid
         if expected_udid.casefold() != self.config.device_udid.casefold():
             raise VerificationError("requested device identity differs from verifier configuration")
-        if not backup_directory.is_dir() or backup_directory.is_symlink():
-            raise VerificationError("backup directory is missing or is not a real directory")
         try:
-            cache_key = self._audit_cache_key(
-                backup_directory, require_receipt=False, device_udid=expected_udid
-            )
-            cached = self._audit_cache.get(cache_key)
-            if cached is not None:
-                return cached
+            if not backup_directory.is_dir() or backup_directory.is_symlink():
+                raise VerificationError("backup directory is missing or is not a real directory")
             with self._open_candidate(backup_directory, expected_udid) as backup:
                 file_count, _total_size, details = self._audit_payload(
                     backup, backup_directory
@@ -688,147 +710,12 @@ class EncryptedBackupVerifier:
             raise VerificationError(
                 f"encrypted manifest payload audit failed ({type(exc).__name__})"
             ) from exc
-        evidence = VerificationEvidence(
+        return VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
             details=details,
-        )
-        if len(self._audit_cache) >= self._audit_cache_limit:
-            self._audit_cache.pop(next(iter(self._audit_cache)))
-        self._audit_cache[cache_key] = evidence
-        return evidence
-
-    def _root_inventory_fingerprint(self, backup_directory: Path) -> str:
-        """Fingerprint every top-level entry, including unexpected names."""
-        digest = hashlib.sha256()
-        allowed_metadata = set(self.REQUIRED_FILES) | {
-            self.COMPLETION_MARKER, ".iphone-backup-generation.json"
-        }
-        volatile_markers = {self.COMPLETION_MARKER, ".iphone-backup-generation.json"}
-        dir_fd = -1
-        try:
-            dir_fd = os.open(
-                backup_directory,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
-            with os.scandir(dir_fd) as iterator:
-                names = sorted(entry.name for entry in iterator)
-            for name in names:
-                if name in volatile_markers:
-                    digest.update(f"{name}|presence\n".encode("utf-8"))
-                    continue
-                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                kind = (
-                    "dir" if stat.S_ISDIR(info.st_mode)
-                    else "file" if stat.S_ISREG(info.st_mode)
-                    else "other"
-                )
-                allowed = name in allowed_metadata or re.fullmatch(r"[0-9a-fA-F]{2}", name) is not None
-                digest.update(
-                    f"{name}|{kind}|{int(allowed)}|{info.st_dev}|{info.st_ino}|"
-                    f"{info.st_size}|{info.st_mtime_ns}|{info.st_ctime_ns}\\n".encode("utf-8")
-                )
-        except OSError as exc:
-            raise VerificationError("root inventory fingerprint is unreadable") from exc
-        finally:
-            if dir_fd >= 0:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
-        return digest.hexdigest()
-
-    def _payload_tree_fingerprint(self, backup_directory: Path) -> str:
-        digest = hashlib.sha256()
-        dir_fd = -1
-        try:
-            dir_fd = os.open(
-                backup_directory,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
-            with os.scandir(dir_fd) as top_entries:
-                names = sorted(
-                    entry.name for entry in top_entries
-                    if re.fullmatch(r"[0-9a-fA-F]{2}", entry.name) is not None
-                )
-            for name in names:
-                child_fd = os.open(
-                    name,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                    dir_fd=dir_fd,
-                )
-                try:
-                    with os.scandir(child_fd) as items:
-                        item_names = sorted(item.name for item in items)
-                    for item_name in item_names:
-                        info = os.stat(item_name, dir_fd=child_fd, follow_symlinks=False)
-                        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                            raise VerificationError(
-                                f"payload tree contains a non-regular entry: {item_name}"
-                            )
-                        digest.update(
-                            f"{name}/{item_name}|{info.st_size}|{info.st_mtime_ns}|"
-                            f"{info.st_ctime_ns}|{info.st_ino}\\n".encode("utf-8")
-                        )
-                finally:
-                    os.close(child_fd)
-        except VerificationError:
-            raise
-        except OSError as exc:
-            raise VerificationError("payload tree fingerprint is unreadable") from exc
-        finally:
-            if dir_fd >= 0:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
-        return digest.hexdigest()
-
-    def _audit_cache_key(
-        self,
-        backup_directory: Path,
-        *,
-        require_receipt: bool,
-        device_udid: str,
-        manifest_digest: str | None = None,
-    ) -> tuple[str, str, str, str, bool, str, str]:
-        try:
-            resolved = str(backup_directory.resolve())
-        except OSError as exc:
-            raise VerificationError("backup path cannot be resolved for cache key") from exc
-        if manifest_digest is None:
-            manifest_digest = hashlib.sha256(
-                self._read_manifest_bytes(backup_directory)
-            ).hexdigest()
-        identities: list[str] = []
-        for name in ("Manifest.plist", "Info.plist", "Status.plist"):
-            marker_path = backup_directory / name
-            try:
-                marker_info = marker_path.stat(follow_symlinks=False)
-                identities.append(":".join(str(value) for value in (
-                    marker_info.st_dev, marker_info.st_ino, marker_info.st_size,
-                    marker_info.st_mtime_ns, marker_info.st_ctime_ns,
-                )))
-            except FileNotFoundError:
-                identities.append("missing")
-            except OSError as exc:
-                raise VerificationError("backup metadata cannot be stat'ed for cache key") from exc
-        for volatile in (self.COMPLETION_MARKER, ".iphone-backup-generation.json"):
-            identities.append(f"{volatile}|volatile")
-        payload_fp = self._payload_tree_fingerprint(backup_directory)
-        return (
-            resolved,
-            manifest_digest,
-            "|".join(identities),
-            payload_fp,
-            require_receipt,
-            device_udid.casefold(),
-            self._root_inventory_fingerprint(backup_directory),
         )
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
@@ -837,23 +724,14 @@ class EncryptedBackupVerifier:
         expected_udid = device_udid or self.config.device_udid
         if expected_udid.casefold() != self.config.device_udid.casefold():
             raise VerificationError("requested device identity differs from verifier configuration")
-        if not backup_directory.is_dir() or backup_directory.is_symlink():
-            raise VerificationError("backup directory is missing or is not a real directory")
-        expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
-        manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
-        actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
-        if actual_digest != expected_manifest_digest:
-            raise VerificationError("backup completion receipt does not match Manifest.db contents")
         try:
-            cache_key = self._audit_cache_key(
-                backup_directory,
-                require_receipt=True,
-                device_udid=expected_udid,
-                manifest_digest=actual_digest,
-            )
-            cached = self._audit_cache.get(cache_key)
-            if cached is not None:
-                return cached
+            if not backup_directory.is_dir() or backup_directory.is_symlink():
+                raise VerificationError("backup directory is missing or is not a real directory")
+            expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+            manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
+            actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+            if actual_digest != expected_manifest_digest:
+                raise VerificationError("backup completion receipt does not match Manifest.db contents")
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
@@ -866,14 +744,11 @@ class EncryptedBackupVerifier:
             raise VerificationError(
                 f"encrypted manifest payload audit failed ({type(exc).__name__})"
             ) from exc
-        evidence = VerificationEvidence(
+        return VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
             details=details,
         )
-        if len(self._audit_cache) >= self._audit_cache_limit:
-            self._audit_cache.pop(next(iter(self._audit_cache)))
-        self._audit_cache[cache_key] = evidence
-        return evidence
+
