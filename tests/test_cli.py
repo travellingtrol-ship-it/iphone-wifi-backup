@@ -117,3 +117,15 @@ def test_resolve_parser_accepts_explicit_writer_stop_confirmation() -> None:
         "--action", "confirm-writer-stopped",
     ])
     assert args.action == "confirm-writer-stopped"
+
+
+
+def test_restore_parser_requires_generation_identity() -> None:
+    args = cli_module._parser().parse_args([
+        "restore",
+        "--expected-generation-uuid", "11111111-2222-4333-8444-555555555555",
+        "--slot", "A",
+        "--target-udid", "target-device",
+        "--confirm-target-udid", "target-device",
+    ])
+    assert args.expected_generation_uuid == "11111111-2222-4333-8444-555555555555"
