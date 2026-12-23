@@ -133,3 +133,11 @@ def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_p
     assert store.has_persisted_state() is False
     store.save(PersistentState(), expected_revision=None)
     assert store.has_persisted_state() is True
+
+
+def test_state_store_save_preserves_last_fallback_warning(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    original = PersistentState(last_fallback_warning="non-target slot B needs attention")
+    saved = store.save(original, expected_revision=None)
+    assert saved.last_fallback_warning == original.last_fallback_warning
+    assert store.load().last_fallback_warning == original.last_fallback_warning
