@@ -470,16 +470,22 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"payload changed while opening: {path.name}")
             chunks: list[bytes] = []
             bytes_read = 0
+            eagain_count = 0
             while True:
                 try:
                     piece = os.read(fd, 1024 * 1024)
                 except InterruptedError:
                     continue
-                except BlockingIOError:
-                    # O_NONBLOCK is required for safe opening. Regular files should
-                    # not block, but retry transient EAGAIN rather than accepting a
-                    # partial read.
+                except BlockingIOError as exc:
+                    # O_NONBLOCK is required for safe opening. Retry transient
+                    # EAGAIN, but fail closed rather than spin indefinitely.
+                    eagain_count += 1
+                    if eagain_count > 3:
+                        raise VerificationError(
+                            f"payload remained unreadable after EAGAIN retries: {path.name}"
+                        ) from exc
                     continue
+                eagain_count = 0
                 if not piece:
                     break
                 chunks.append(piece)
@@ -532,8 +538,8 @@ class EncryptedBackupVerifier:
         """Read and decrypt every regular-file entry and reject unreferenced payload files.
 
         pyiosbackup exposes the per-file identifier and plaintext size from the
-        decrypted Files table. Its current MBFile schema has no content digest;
-        if a future manifest adapter exposes one, it is checked above.
+        decrypted Files table. Its current MBFile schema has no per-file content
+        digest, so this audit intentionally performs no manifest-hash comparison.
         """
         root_info = backup_directory.lstat()
         if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
