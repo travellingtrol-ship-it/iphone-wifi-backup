@@ -535,7 +535,7 @@ def test_verifier_rejects_legacy_mbdb_manifest(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(sys.modules["pyiosbackup.manifest_plist"], "ManifestPlist", LegacyManifest)
     monkeypatch.setattr("iphone_backup.verification.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="test-secret\n"))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
-    with pytest.raises(VerificationError, match="legacy MBDB manifest"):
+    with pytest.raises(VerificationError, match="unsupported iOS version; only iOS 15.4 and newer is supported"):
         verifier.verify_candidate(backup_path)
 
 
@@ -640,7 +640,7 @@ def test_mbdb_version_rejected_before_password_lookup(tmp_path: Path, monkeypatc
         verifier, "_password",
         lambda: pytest.fail("password lookup must not occur for unsupported MBDB backups"),
     )
-    with pytest.raises(VerificationError, match="legacy MBDB"):
+    with pytest.raises(VerificationError, match="unsupported iOS version; only iOS 15.4 and newer is supported"):
         with verifier._open_candidate(backup_dir, device_udid):
             pass
 
@@ -729,7 +729,7 @@ def test_encrypted_manifest_without_payload_is_not_accepted(
     _install_pyiosbackup(monkeypatch, file_count=0)
     monkeypatch.setattr(
         "iphone_backup.verification.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\\n"),
+        lambda *args, **kwargs: SimpleNamespace(stdout="test-secret\n"),
     )
     verifier = EncryptedBackupVerifier(
         VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool")
