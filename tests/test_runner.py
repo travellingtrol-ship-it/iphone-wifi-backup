@@ -1299,5 +1299,5 @@ def test_runner_manifest_digest_eagain_is_reported_as_backup_tool_error(
     monkeypatch.setattr(FakeBackupTool, "run", valid_writer)
     monkeypatch.setattr(runner_module.os, "read", lambda *args: (_ for _ in ()).throw(BlockingIOError()))
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
-    assert result.startswith("backup-failed")
+    assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
