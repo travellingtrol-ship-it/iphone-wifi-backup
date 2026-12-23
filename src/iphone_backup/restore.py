@@ -116,7 +116,15 @@ class BackupRestorer:
             raise RestoreError("cannot safely determine whether a slot has an incomplete backup attempt") from exc
         pending_slot = None
         if state.transaction is not None:
-            pending_slot = state.transaction.slot
+            transaction = state.transaction
+            resume_phase = (
+                transaction.operator_resume_phase
+                if transaction.phase.value == "NEEDS_OPERATOR"
+                else transaction.phase
+            )
+            post_commit_phases = {"COMMITTED", "RETIRE_INTENT", "RETIRING", "DONE"}
+            if resume_phase is None or resume_phase.value not in post_commit_phases:
+                pending_slot = transaction.slot
         elif state.scheduler.pending_slot is not None:
             pending_slot = state.scheduler.pending_slot
 
