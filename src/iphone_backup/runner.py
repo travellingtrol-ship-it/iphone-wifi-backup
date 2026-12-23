@@ -684,34 +684,38 @@ class BackupRunner:
             if candidate_path.exists() and not candidate_path.is_dir():
                 raise BackupToolError("candidate backup path is not a real directory")
 
-            dir_fd = -1
-            try:
-                dir_fd = os.open(
-                    candidate_path,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                )
-                opened = os.fstat(dir_fd)
-                candidate_info = candidate_path.lstat()
-                if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
-                    raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
+            # A full backup has no candidate directory yet; in that case there
+            # cannot be an inherited receipt to unlink. Incremental working copies
+            # already exist and are cleaned through a pinned directory descriptor.
+            if candidate_path.exists():
+                dir_fd = -1
                 try:
-                    inherited_info = os.stat(".backup-complete.json", dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    inherited_info = None
-                if inherited_info is not None:
-                    if not stat.S_ISREG(inherited_info.st_mode):
-                        raise BackupToolError("inherited completion receipt is not a regular file")
-                    if inherited_info.st_nlink != 1:
-                        raise BackupToolError("inherited completion receipt must be a single-link file")
-                    os.unlink(".backup-complete.json", dir_fd=dir_fd)
-            except BackupToolError:
-                raise
-            except OSError as exc:
-                raise BackupToolError(f"could not remove inherited completion receipt: {exc}") from exc
-            finally:
-                if dir_fd >= 0:
-                    os.close(dir_fd)
+                    dir_fd = os.open(
+                        candidate_path,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    )
+                    opened = os.fstat(dir_fd)
+                    candidate_info = candidate_path.lstat()
+                    if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
+                        raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
+                    try:
+                        inherited_info = os.stat(".backup-complete.json", dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        inherited_info = None
+                    if inherited_info is not None:
+                        if not stat.S_ISREG(inherited_info.st_mode):
+                            raise BackupToolError("inherited completion receipt is not a regular file")
+                        if inherited_info.st_nlink != 1:
+                            raise BackupToolError("inherited completion receipt must be a single-link file")
+                        os.unlink(".backup-complete.json", dir_fd=dir_fd)
+                except BackupToolError:
+                    raise
+                except OSError as exc:
+                    raise BackupToolError(f"could not remove inherited completion receipt: {exc}") from exc
+                finally:
+                    if dir_fd >= 0:
+                        os.close(dir_fd)
 
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
