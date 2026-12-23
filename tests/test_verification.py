@@ -1080,7 +1080,7 @@ def test_audit_cache_keeps_receipt_validation_before_cache_reuse(
     verifier.verify(backup_dir)
     assert audits == 1
     _write_completion_marker(backup_dir, writer_exit=1)
-    with pytest.raises(VerificationError, match="writer did not exit successfully"):
+    with pytest.raises(VerificationError, match="backup writer did not exit cleanly"):
         verifier.verify(backup_dir)
     assert audits == 1
 
