@@ -183,7 +183,10 @@ class BackupRestorer:
                 })
         accepted.sort(key=lambda item: item[0], reverse=True)
         for index, (_created, record) in enumerate(accepted):
-            record["position"] = "latest accepted" if index == 0 else "previous accepted"
+            if pending_slot is not None:
+                record["position"] = "previous accepted (latest attempt failed or is incomplete)"
+            else:
+                record["position"] = "latest accepted" if index == 0 else "previous accepted"
             records.append(record)
         return records
 
