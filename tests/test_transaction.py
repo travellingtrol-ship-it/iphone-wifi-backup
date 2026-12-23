@@ -36,7 +36,7 @@ class FakeStorageGuard:
 def evidence() -> VerificationEvidence:
     now = datetime.now(timezone.utc)
     return VerificationEvidence(
-        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        level=VerificationLevel.PAYLOAD_AUDIT,
         verified_at=now,
         file_count=2,
         manifest_ok=True,
@@ -99,6 +99,13 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
             transaction_id=str(uuid4()),
             full_backup=True,
         )
+        make_generation(
+            root / "Backup-B",
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            full_backup=True,
+        )
     store = StateStore(tmp_path / "internal" / "state.json")
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
@@ -136,6 +143,7 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
 
 def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
+    non_target_before = (root / "Backup-B" / "Manifest.db").read_bytes()
     registered = store.load().transaction
     assert registered is not None
     assert registered.durability is not None
@@ -145,6 +153,7 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     assert (root / "Backup-A").is_dir()
     assert not Path(tx.rollback_path).exists()
     assert not Path(tx.quarantine_path).exists()
+    assert (root / "Backup-B" / "Manifest.db").read_bytes() == non_target_before
     assert store.load().transaction is None
     pending_audit = store.load().pending_settings_audit
     assert pending_audit is not None
@@ -156,6 +165,34 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     assert scheduler.last_slot is Slot.A
     assert scheduler.pending_slot is None
 
+
+
+def test_promotion_refuses_unverified_non_target_fallback_before_parking(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    fallback = root / "Backup-B"
+    fallback_marker = read_marker(fallback)
+    update_marker(
+        fallback,
+        replace(
+            fallback_marker,
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=datetime.now(timezone.utc),
+                file_count=2,
+                manifest_ok=True,
+            ),
+        ),
+        expected_generation_uuid=fallback_marker.generation_uuid,
+        expected_transaction_id=fallback_marker.transaction_id,
+    )
+    active_before = read_marker(Path(tx.active_path)).generation_uuid
+    with pytest.raises(NeedsOperatorError, match="not recorded as PAYLOAD_AUDIT"):
+        manager.promote()
+    current = store.load().transaction
+    assert current is not None and current.phase is TransactionPhase.NEEDS_OPERATOR
+    assert read_marker(Path(tx.active_path)).generation_uuid == active_before
+    assert Path(tx.candidate_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
 
 def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
