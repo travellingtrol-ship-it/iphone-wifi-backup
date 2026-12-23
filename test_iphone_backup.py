@@ -177,6 +177,16 @@ class VerificationTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
+    def test_keyring_query_uses_current_configuration(self):
+        with patch.object(app, "SECRET_TOOL", Path("/custom/secret-tool")), \
+             patch.object(app, "KEYRING_SERVICE", "review-service"), \
+             patch.object(app, "UDID", "test-device-id"):
+            self.assertEqual(
+                app.keyring_query(),
+                ["/custom/secret-tool", "lookup", "service",
+                 "review-service", "device", "test-device-id"],
+            )
+
     @patch.object(app, "verify_backup", return_value=42)
     @patch.object(app, "run_command_with_monitoring")
     def test_incremental_command_has_no_full_or_password(self, run_mock, verify_mock):
@@ -313,12 +323,14 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(backup_mock.call_args_list[0].args, ("A", True))
         self.assertEqual(backup_mock.call_args_list[1].args, ("A", True))
 
-    @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
+    @patch.object(app, "now_local", side_effect=[
+        dt("2026-12-15T22:00:00+01:00"), dt("2026-12-15T22:05:00+01:00")
+    ])
     @patch.object(app, "check_storage", return_value=80 * 1024**3)
     @patch.object(app, "run_backup", return_value=100)
-    def test_warning_band_still_allows_backup(self, backup_mock, storage_mock, now_mock):
-        self.assertEqual(app.main(["--dry-run"]), 0)
-        backup_mock.assert_not_called()
+    def test_warning_band_allows_real_backup(self, backup_mock, storage_mock, now_mock):
+        self.assertEqual(app.main([]), 0)
+        backup_mock.assert_called_once_with("A", True)
 
     @patch.object(app, "now_local", return_value=dt("2026-12-15T22:00:00+01:00"))
     @patch.object(app, "check_storage", return_value=200 * 1024**3)
@@ -357,17 +369,79 @@ class FullRecoveryTests(unittest.TestCase):
         self.assertFalse(self.previous.exists())
         verify_mock.assert_called_once()
 
-    @patch.object(app, "verify_backup", side_effect=RuntimeError("bad manifest"))
-    def test_unverified_new_generation_rolls_back(self, verify_mock):
+    @patch.object(app, "verify_backup", side_effect=RuntimeError("keyring unavailable"))
+    def test_verification_error_preserves_both_generations_for_manual_recovery(self, verify_mock):
         self.target.mkdir()
         (self.target / "partial-new").write_text("new")
         self.previous.mkdir()
         (self.previous / "old").write_text("old")
-        result = app.recover_full_transaction("A")
-        self.assertIsNone(result)
-        self.assertTrue((self.target / "old").exists())
-        self.assertFalse((self.target / "partial-new").exists())
+        with self.assertRaisesRegex(RuntimeError, "Both the installed candidate and previous generation were preserved"):
+            app.recover_full_transaction("A")
+        self.assertTrue((self.target / "partial-new").exists())
+        self.assertTrue((self.previous / "old").exists())
 
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_swap_failure_restores_previous_generation(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_stage_install(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_stage_install):
+                with self.assertRaisesRegex(OSError, "simulated stage install failure"):
+                    app.run_backup("A", True)
+            self.assertTrue((target / "old").exists())
+            self.assertTrue(staging.exists())
+            self.assertFalse(previous.exists())
+
+    @patch.object(app, "verify_backup", return_value=7)
+    @patch.object(app, "run_command_with_monitoring")
+    def test_failed_swap_and_failed_rollback_preserve_previous_directory(self, run_mock, verify_mock):
+        with tempfile.TemporaryDirectory() as td:
+            app.BACKUP_ROOT = Path(td)
+            target = Path(td) / "Backup-A"
+            target.mkdir()
+            (target / "old").write_text("old")
+            staging = Path(td) / ".Backup-A.full-staging"
+            previous = Path(td) / ".Backup-A.previous"
+
+            def create_stage(command):
+                device = staging / app.UDID
+                device.mkdir(parents=True)
+                (device / "new").write_text("new")
+            run_mock.side_effect = create_stage
+            real_replace = app.os.replace
+
+            def fail_install_and_rollback(src, dst):
+                if Path(src) == staging and Path(dst) == target:
+                    raise OSError("simulated stage install failure")
+                if Path(src) == previous and Path(dst) == target:
+                    raise OSError("simulated rollback failure")
+                return real_replace(src, dst)
+
+            with patch.object(app.os, "replace", side_effect=fail_install_and_rollback):
+                with self.assertRaisesRegex(RuntimeError, "automatic rollback failed"):
+                    app.run_backup("A", True)
+            self.assertFalse(target.exists())
+            self.assertTrue((previous / "old").exists())
+            self.assertTrue(staging.exists())
 
     @patch.object(app, "verify_backup", side_effect=RuntimeError("bad staged manifest"))
     @patch.object(app, "run_command_with_monitoring")

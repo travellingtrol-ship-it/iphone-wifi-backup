@@ -11,7 +11,8 @@ A small Python runner for maintaining two independent encrypted iPhone backup ge
 - Uses incremental backups for ordinary runs.
 - Performs a quarterly full refresh of A, then B five days later.
 - Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
-- Recovers an interrupted full-generation directory swap.
+- Recovers an interrupted full-generation directory swap; ambiguous verification failures preserve both candidate and previous generations for manual resolution.
+- If a full-backup directory swap and its rollback both fail, preserves the previous and staging directories and raises a critical error.
 - Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
 - Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
 - Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
@@ -31,11 +32,11 @@ The runner does not implement its own encryption algorithm. It invokes separatel
 
 ## Current review status
 
-- 44 automated tests passed in the isolated test environment for the 0.2.0-rc2 technical candidate; the legal-documentation revision does not itself constitute a new test run.
-- Python syntax compilation passed for the previous technical candidate.
+- 47 automated tests passed on GitHub Actions for 0.2.0-rc4 (Python 3.12); Python syntax compilation passed in the same run.
+- The new tests cover verification-error preservation, successful rollback after a failed staging rename, failed rollback preservation, dynamic keyring command construction, and actual execution in the 50–100 GiB warning band.
 - The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
 - A real restore has not been tested.
-- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file.
+- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file. Incremental runs update their selected generation in place; a failed transfer may leave that generation partially updated, while the other A/B generation remains untouched.
 
 This release is a peer-review candidate, not a claim of production readiness or legal certification.
 
