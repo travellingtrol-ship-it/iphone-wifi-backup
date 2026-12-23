@@ -1519,6 +1519,7 @@ def test_runner_reverifies_candidate_after_receipt_publication(tmp_path: Path, m
     events=[]; candidate_path={"value":None}
     evidence=VerificationEvidence(level=VerificationLevel.PAYLOAD_AUDIT,verified_at=datetime.now(timezone.utc),file_count=2,manifest_ok=True,details="stubbed candidate audit")
     original_write_receipt=runner._write_completion_marker
+    original_verify=runner.verifier.verify
     def verify_candidate(path,device_udid=None):
         candidate_path["value"]=Path(path); events.append("pre-receipt-audit"); return evidence
     def write_receipt(*args,**kwargs):
@@ -1528,7 +1529,7 @@ def test_runner_reverifies_candidate_after_receipt_publication(tmp_path: Path, m
             assert (Path(path)/".backup-complete.json").is_file()
             events.append("post-receipt-verification-saw-receipt")
             raise VerificationError("post-receipt verification rejected candidate")
-        return runner.verifier.verify(path,device_udid)
+        return original_verify(path,device_udid)
     monkeypatch.setattr(runner.verifier,"verify_candidate",verify_candidate)
     monkeypatch.setattr(runner,"_write_completion_marker",write_receipt)
     monkeypatch.setattr(runner.verifier,"verify",verify_after_receipt)
