@@ -143,7 +143,7 @@ def setup_transaction(tmp_path: Path, *, with_previous: bool = True, full_backup
 
 def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    non_target_before = (root / "Backup-B" / "Manifest.db").read_bytes()
+    non_target_before = (root / "Backup-B" / "test-device" / "Manifest.db").read_bytes()
     registered = store.load().transaction
     assert registered is not None
     assert registered.durability is not None
@@ -153,7 +153,7 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     assert (root / "Backup-A").is_dir()
     assert not Path(tx.rollback_path).exists()
     assert not Path(tx.quarantine_path).exists()
-    assert (root / "Backup-B" / "Manifest.db").read_bytes() == non_target_before
+    assert (root / "Backup-B" / "test-device" / "Manifest.db").read_bytes() == non_target_before
     assert store.load().transaction is None
     pending_audit = store.load().pending_settings_audit
     assert pending_audit is not None
@@ -169,7 +169,7 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
 
 def test_promotion_refuses_unverified_non_target_fallback_before_parking(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    fallback = root / "Backup-B"
+    fallback = root / "Backup-B" / "test-device"
     fallback_marker = read_marker(fallback)
     update_marker(
         fallback,
