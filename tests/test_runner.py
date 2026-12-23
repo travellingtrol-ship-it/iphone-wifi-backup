@@ -49,7 +49,7 @@ class FakeVerifier:
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return VerificationEvidence(
-            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
@@ -196,6 +196,38 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert isinstance(receipt["manifest_sha256"], str)
     assert len(receipt["manifest_sha256"]) == 64
 
+
+
+def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert runner.run_once(first).startswith("backup-complete:A")
+    previous = config.backup_root / "Backup-A" / config.device_udid
+    before = {
+        item.relative_to(previous).as_posix(): item.read_bytes()
+        for item in previous.rglob("*") if item.is_file()
+    }
+
+    from iphone_backup.verification import VerificationError
+    def fail_audit(self, path, device_udid=None):
+        raise VerificationError("simulated missing payload")
+    monkeypatch.setattr(FakeVerifier, "verify_candidate", fail_audit)
+
+    result = runner.run_once(first + timedelta(days=5))
+    assert result == "failed"
+    after = {
+        item.relative_to(previous).as_posix(): item.read_bytes()
+        for item in previous.rglob("*") if item.is_file()
+    }
+    assert after == before
+    target = config.backup_root / "Backup-B" / config.device_udid
+    assert not (target / ".backup-complete.json").exists()
+    assert not target.exists()
+    assert runner.state_store.load().scheduler.pending_slot is Slot.B
 
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
