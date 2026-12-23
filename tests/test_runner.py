@@ -1548,3 +1548,19 @@ def test_runner_reverifies_candidate_after_receipt_publication(
         "receipt-published",
         "post-receipt-verification",
     ]
+
+
+def test_runner_pending_slot_update_preserves_fallback_warning(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    runner = BackupRunner(config)
+    warning = "non-target slot B needs attention: damaged"
+    runner.state_store.save(
+        PersistentState(last_fallback_warning=warning),
+        expected_revision=None,
+    )
+
+    runner._update_pending_slot(Slot.B)
+
+    state = runner.state_store.load()
+    assert state.scheduler.pending_slot is Slot.B
+    assert state.last_fallback_warning == warning
