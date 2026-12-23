@@ -39,7 +39,7 @@ from .storage import (
     durable_rename, ensure_directory, resolve_device_backup_path,
 )
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager, current_boot_id
-from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
+from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError, has_payload_audit_evidence
 from .working_copy import WorkingCopyBuilder, WorkingCopyError
 
 
@@ -684,26 +684,34 @@ class BackupRunner:
             if candidate_path.exists() and not candidate_path.is_dir():
                 raise BackupToolError("candidate backup path is not a real directory")
 
-            inherited_marker = candidate_path / ".backup-complete.json"
+            dir_fd = -1
             try:
-                inherited_info = inherited_marker.lstat()
-            except FileNotFoundError:
-                inherited_info = None
-            except OSError as exc:
-                raise BackupToolError(
-                    f"could not inspect inherited completion receipt: {exc}"
-                ) from exc
-            if inherited_info is not None:
-                if not stat.S_ISREG(inherited_info.st_mode):
-                    raise BackupToolError("inherited completion receipt is not a regular file")
-                if inherited_info.st_nlink != 1:
-                    raise BackupToolError("inherited completion receipt must be a single-link file")
+                dir_fd = os.open(
+                    candidate_path,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                opened = os.fstat(dir_fd)
+                candidate_info = candidate_path.lstat()
+                if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
+                    raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
                 try:
-                    inherited_marker.unlink()
-                except OSError as exc:
-                    raise BackupToolError(
-                        f"could not remove inherited completion receipt: {exc}"
-                    ) from exc
+                    inherited_info = os.stat(".backup-complete.json", dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    inherited_info = None
+                if inherited_info is not None:
+                    if not stat.S_ISREG(inherited_info.st_mode):
+                        raise BackupToolError("inherited completion receipt is not a regular file")
+                    if inherited_info.st_nlink != 1:
+                        raise BackupToolError("inherited completion receipt must be a single-link file")
+                    os.unlink(".backup-complete.json", dir_fd=dir_fd)
+            except BackupToolError:
+                raise
+            except OSError as exc:
+                raise BackupToolError(f"could not remove inherited completion receipt: {exc}") from exc
+            finally:
+                if dir_fd >= 0:
+                    os.close(dir_fd)
 
             tool_config = BackupToolConfig(
                 executable=self.config.pymobiledevice3,
@@ -751,11 +759,7 @@ class BackupRunner:
             pre_receipt_evidence = self.verifier.verify_candidate(candidate_path, device_udid)
             if (
                 not isinstance(pre_receipt_evidence, VerificationEvidence)
-                or not (
-                    pre_receipt_evidence.level is VerificationLevel.PAYLOAD_AUDIT
-                    or (pre_receipt_evidence.level is VerificationLevel.PHYSICAL_RESTORE and pre_receipt_evidence.payload_audit_ok)
-                )
-                or not pre_receipt_evidence.manifest_ok
+                or not has_payload_audit_evidence(pre_receipt_evidence)
             ):
                 raise VerificationError("candidate did not pass the required PAYLOAD_AUDIT before receipt publication")
 
@@ -796,13 +800,11 @@ class BackupRunner:
 
             # The strict verifier is authoritative after the receipt is published.
             evidence = self.verifier.verify(candidate_path, device_udid)
+            if pre_receipt_evidence.file_count is None or evidence.file_count is None:
+                raise BackupToolError("verification evidence is missing file_count")
             if (
                 not isinstance(evidence, VerificationEvidence)
-                or not (
-                    evidence.level is VerificationLevel.PAYLOAD_AUDIT
-                    or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
-                )
-                or not evidence.manifest_ok
+                or not has_payload_audit_evidence(evidence)
                 or evidence.file_count != pre_receipt_evidence.file_count
             ):
                 raise VerificationError("candidate did not retain PAYLOAD_AUDIT evidence after receipt publication")
