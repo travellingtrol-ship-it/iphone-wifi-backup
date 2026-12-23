@@ -1111,8 +1111,10 @@ def test_abandon_unapplied_swap_refuses_missing_or_ambiguous_predecessor(
     from iphone_backup.verification import CompletionReceiptMissingError
 
     manager, store, _root, tx = setup_transaction(tmp_path)
-    manager.verification_runner = lambda path, udid: (_ for _ in ()).throw(
-        CompletionReceiptMissingError("receipt absent")
+    manager.verification_runner = lambda path, udid: (
+        (_ for _ in ()).throw(CompletionReceiptMissingError("receipt absent"))
+        if Path(path) == Path(tx.candidate_path)
+        else read_marker(path).verification
     )
     with pytest.raises(NeedsOperatorError):
         manager.recover()
