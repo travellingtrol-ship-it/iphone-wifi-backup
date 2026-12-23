@@ -595,8 +595,15 @@ def test_restore_snapshot_requires_manifest_ok(tmp_path: Path, monkeypatch: pyte
         def verify(self, path, device_udid):
             evidence = super().verify(path, device_udid)
             if len(self.verified) == 2:
-                return replace(evidence, manifest_ok=False)
+                return VerificationEvidence(
+                    level=VerificationLevel.ENCRYPTED_MANIFEST,
+                    file_count=2,
+                    manifest_ok=False,
+                )
             return evidence
+    monkeypatch.setattr(
+        "iphone_backup.restore.has_payload_audit_evidence", lambda evidence: True
+    )
 
     restorer = BackupRestorer(
         config, SnapshotManifestFalseVerifier(),
