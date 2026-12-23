@@ -431,7 +431,7 @@ def test_payload_audit_rejects_unreadable_payload(tmp_path: Path, monkeypatch: p
     payload = next(backup.glob("ab/*"))
     real_open = os.open
     def denied(path, flags, *args, **kwargs):
-        if Path(path) == payload:
+        if Path(path).name == payload.name and kwargs.get("dir_fd") is not None:
             raise PermissionError("test unreadable")
         return real_open(path, flags, *args, **kwargs)
     monkeypatch.setattr("iphone_backup.verification.os.open", denied)
