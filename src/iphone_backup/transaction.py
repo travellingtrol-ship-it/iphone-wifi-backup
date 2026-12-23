@@ -266,6 +266,10 @@ class TransactionManager:
         if not isinstance(actual, VerificationEvidence) or not has_payload_audit_evidence(actual) or actual.file_count != marker.verification.file_count:
             note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
+        self.state_store.update(lambda state: replace(
+            state, last_fallback_warning=None
+        ))
+            return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
         def transform(state: PersistentState) -> PersistentState:
@@ -592,34 +596,53 @@ class TransactionManager:
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
             raise NeedsOperatorError("writer process-group exit is not confirmed")
         if action == "abandon-unapplied-swap":
-            allowed_notes = {
+            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_note not in (
                 "staged candidate lacks completion receipt; swap not applied",
                 "abandonment in progress",
-            }
-            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_note not in allowed_notes:
+            ):
                 raise TransactionError("abandon-unapplied-swap is only permitted for a receipt-less unapplied swap")
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("unapplied swap has no recorded active predecessor")
             if not self._exists(tx.active_path) or self._exists(tx.rollback_path):
                 raise NeedsOperatorError("active predecessor is missing or swap state is ambiguous; refusing to abandon")
-            try:
-                self._verify_previous_generation(tx, tx.active_path)
-            except NeedsOperatorError:
-                current = self.state_store.load().transaction
-                if current is not None and current.transaction_id == tx.transaction_id:
-                    self._persist(replace(current, recovery_note=tx.recovery_note))
-                raise
-            intent = replace(tx, phase=TransactionPhase.NEEDS_OPERATOR, operator_resume_phase=resume_phase, recovery_note="abandonment in progress")
+            self._verify_previous_generation(tx, tx.active_path)
+            intent = replace(
+                tx,
+                phase=TransactionPhase.NEEDS_OPERATOR,
+                operator_resume_phase=resume_phase,
+                recovery_note="abandonment in progress",
+            )
             self._persist(intent)
-            if self._exists(tx.candidate_path):
-                self._assert_candidate(tx, tx.candidate_path)
-                self._delete_generation_tree(Path(tx.candidate_path), tx.candidate_uuid, tx.slot)
+            candidate_path = Path(intent.candidate_path)
+            if self._exists(intent.candidate_path):
+                marker_path = candidate_path / MARKER_NAME
+                marker_present = self._exists(str(marker_path))
+                if marker_present:
+                    self._assert_candidate(intent, intent.candidate_path)
+                else:
+                    with os.scandir(candidate_path) as iterator:
+                        remaining = next(iterator, None)
+                    if remaining is not None:
+                        raise NeedsOperatorError(
+                            "markerless candidate still contains data; refusing to abandon"
+                        )
+                self._delete_generation_tree(candidate_path, intent.candidate_uuid, intent.slot)
+            else:
+                try:
+                    parent_fd = self._open_parent_for_generation(candidate_path.parent)
+                except (OSError, StorageOperationError):
+                    parent_fd = -1
+                if parent_fd >= 0:
+                    try:
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(parent_fd)
             self.state_store.update(lambda state: PersistentState(
                 revision=state.revision, scheduler=state.scheduler, transaction=None,
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
-            last_fallback_warning=state.last_fallback_warning,
+                last_fallback_warning=state.last_fallback_warning,
             ))
             return "unapplied-swap-abandoned"
 
