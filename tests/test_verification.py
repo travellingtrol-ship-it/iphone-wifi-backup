@@ -16,7 +16,7 @@ from packaging.version import Version
 
 import pytest
 
-from iphone_backup.models import VerificationEvidence, VerificationLevel
+from iphone_backup.models import ModelError, VerificationEvidence, VerificationLevel
 from iphone_backup.verification import (
     EncryptedBackupVerifier,
     VerificationConfig,
@@ -746,7 +746,6 @@ def test_encrypted_manifest_without_payload_is_not_accepted(
     [
         (VerificationLevel.ENCRYPTED_MANIFEST, True, 3, False, False),
         (VerificationLevel.PAYLOAD_AUDIT, True, 3, False, True),
-        (VerificationLevel.PHYSICAL_RESTORE, True, 3, False, False),
         (VerificationLevel.PHYSICAL_RESTORE, True, 3, True, True),
         (VerificationLevel.ENCRYPTED_MANIFEST, False, 3, False, False),
         (VerificationLevel.PAYLOAD_AUDIT, True, None, False, False),
@@ -875,3 +874,15 @@ def test_streamed_unencrypted_large_payload_does_not_buffer_whole_file(tmp_path:
         payload, backup, entry, root.stat().st_dev
     )
     assert result == size
+
+
+
+def test_physical_restore_evidence_cannot_be_constructed_without_payload_audit() -> None:
+    with pytest.raises(ModelError, match="requires explicit successful PAYLOAD_AUDIT"):
+        VerificationEvidence(
+            level=VerificationLevel.PHYSICAL_RESTORE,
+            verified_at=datetime.now(timezone.utc),
+            file_count=3,
+            manifest_ok=True,
+            payload_audit_ok=False,
+        )
