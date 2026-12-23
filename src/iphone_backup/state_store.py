@@ -261,13 +261,27 @@ class StateStore:
                 raise StateStoreError(f"durable state write failed: {exc}") from exc
             return updated
 
-    def update(self, transform: Callable[[PersistentState], PersistentState]) -> PersistentState:
-        """Apply one read/modify/write operation while holding the exclusive lock."""
+    def update(
+        self,
+        transform: Callable[[PersistentState], PersistentState],
+        *,
+        preserve_fallback_warning: bool = False,
+    ) -> PersistentState:
+        """Apply one read/modify/write operation while holding the exclusive lock.
+
+        preserve_fallback_warning=False (default): the transform's
+        last_fallback_warning is used exactly, so None clears the warning.
+        preserve_fallback_warning=True: a None from the transform keeps the
+        current warning value."""
         with self._lock(exclusive=True):
             current = self._read_unlocked() or PersistentState()
             proposed = transform(current)
             if not isinstance(proposed, PersistentState):
                 raise TypeError("state transform must return PersistentState")
+            if preserve_fallback_warning and proposed.last_fallback_warning is None:
+                fallback_warning = current.last_fallback_warning
+            else:
+                fallback_warning = proposed.last_fallback_warning
             updated = PersistentState(
                 revision=current.revision + 1,
                 scheduler=proposed.scheduler,
@@ -275,11 +289,7 @@ class StateStore:
                 last_storage_alert_at=proposed.last_storage_alert_at,
                 last_full_backup_alert_at=proposed.last_full_backup_alert_at,
                 pending_settings_audit=proposed.pending_settings_audit,
-                last_fallback_warning=(
-                    proposed.last_fallback_warning
-                    if proposed.last_fallback_warning is not None
-                    else current.last_fallback_warning
-                ),
+                last_fallback_warning=fallback_warning,
             )
             self._check_encoded_size(updated)
             try:
