@@ -803,7 +803,9 @@ def test_audit_cache_reuses_matching_manifest_and_invalidates_changed_digest(
 
 
 
-def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(tmp_path: Path) -> None:
+def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import struct
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.keywrap import aes_key_wrap
@@ -817,6 +819,14 @@ def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(t
     encryptor = Cipher(algorithms.AES(file_key), modes.CBC(b"\x00" * 16)).encryptor()
     ciphertext = encryptor.update(padded) + encryptor.finalize()
     wrapped_key = aes_key_wrap(wrapping_key, file_key)
+    keybag_module = types.ModuleType("pyiosbackup.keybag")
+    keybag_module.encryption_key_struct = SimpleNamespace(
+        parse=lambda _blob: SimpleNamespace(class_=1, key=wrapped_key)
+    )
+    package = types.ModuleType("pyiosbackup")
+    package.__path__ = []
+    monkeypatch.setitem(sys.modules, "pyiosbackup", package)
+    monkeypatch.setitem(sys.modules, "pyiosbackup.keybag", keybag_module)
     file_id = "cd" + "2" * 38
     root = tmp_path / "encrypted"
     payload = root / file_id[:2] / file_id
