@@ -169,6 +169,10 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     first = runner.run_once(start)
     runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     second = runner.run_once(start + timedelta(days=5))
+    non_target_before = {
+        item.relative_to(active_b).as_posix(): item.read_bytes()
+        for item in active_b.rglob("*") if item.is_file()
+    }
     runner.transaction_manager.clock = lambda: start + timedelta(days=10)
     third = runner.run_once(start + timedelta(days=10))
 
@@ -177,6 +181,12 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert third.startswith("backup-complete:A:incremental")
     assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
     assert len(FakeWorkingCopyBuilder.calls) == 1
+    assert {
+        item.relative_to(active_b).as_posix(): item.read_bytes()
+        for item in active_b.rglob("*") if item.is_file()
+    } == non_target_before
+    assert read_marker(active_a).verification.level is VerificationLevel.PAYLOAD_AUDIT
+    assert read_marker(active_b).verification.level is VerificationLevel.PAYLOAD_AUDIT
 
     state = runner.state_store.load()
     assert state.scheduler.last_slot is Slot.A
