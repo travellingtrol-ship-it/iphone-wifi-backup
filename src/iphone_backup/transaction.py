@@ -527,6 +527,11 @@ class TransactionManager:
         self._validate_storage()
         candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
         self._verify_candidate(tx, tx.candidate_path)
+        if tx.previous_uuid is not None:
+            # The generation occupying the target slot is the one that would
+            # otherwise be parked and later retired. Prove it is still fully
+            # restore-ready before any promotion namespace change.
+            self._verify_previous_generation(tx, tx.active_path)
         self._verify_other_slot_fallback(tx)
         ready = replace(
             tx,
