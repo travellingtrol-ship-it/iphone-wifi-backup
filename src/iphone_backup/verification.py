@@ -67,7 +67,7 @@ class EncryptedBackupVerifier:
 
     def __init__(self, config: VerificationConfig):
         self.config = config
-        self._audit_cache: dict[tuple[str, str, str, str, bool, str], VerificationEvidence] = {}
+        self._audit_cache: dict[tuple[str, str, str, str, bool, str, str], VerificationEvidence] = {}
         self._audit_cache_limit = 32
 
     def _secret_tool_path(self) -> str:
@@ -671,13 +671,13 @@ class EncryptedBackupVerifier:
             raise VerificationError("requested device identity differs from verifier configuration")
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
-        cache_key = self._audit_cache_key(
-            backup_directory, require_receipt=False, device_udid=expected_udid
-        )
-        cached = self._audit_cache.get(cache_key)
-        if cached is not None:
-            return cached
         try:
+            cache_key = self._audit_cache_key(
+                backup_directory, require_receipt=False, device_udid=expected_udid
+            )
+            cached = self._audit_cache.get(cache_key)
+            if cached is not None:
+                return cached
             with self._open_candidate(backup_directory, expected_udid) as backup:
                 file_count, _total_size, details = self._audit_payload(
                     backup, backup_directory
@@ -706,6 +706,7 @@ class EncryptedBackupVerifier:
         allowed_metadata = set(self.REQUIRED_FILES) | {
             self.COMPLETION_MARKER, ".iphone-backup-generation.json"
         }
+        volatile_markers = {self.COMPLETION_MARKER, ".iphone-backup-generation.json"}
         dir_fd = -1
         try:
             dir_fd = os.open(
@@ -716,6 +717,9 @@ class EncryptedBackupVerifier:
             with os.scandir(dir_fd) as iterator:
                 names = sorted(entry.name for entry in iterator)
             for name in names:
+                if name in volatile_markers:
+                    digest.update(f"{name}|presence\n".encode("utf-8"))
+                    continue
                 info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 kind = (
                     "dir" if stat.S_ISDIR(info.st_mode)
@@ -793,19 +797,16 @@ class EncryptedBackupVerifier:
         device_udid: str,
         manifest_digest: str | None = None,
     ) -> tuple[str, str, str, str, bool, str, str]:
-        resolved = str(backup_directory.resolve())
+        try:
+            resolved = str(backup_directory.resolve())
+        except OSError as exc:
+            raise VerificationError("backup path cannot be resolved for cache key") from exc
         if manifest_digest is None:
             manifest_digest = hashlib.sha256(
                 self._read_manifest_bytes(backup_directory)
             ).hexdigest()
         identities: list[str] = []
-        for name in (
-            self.COMPLETION_MARKER,
-            ".iphone-backup-generation.json",
-            "Manifest.plist",
-            "Info.plist",
-            "Status.plist",
-        ):
+        for name in ("Manifest.plist", "Info.plist", "Status.plist"):
             marker_path = backup_directory / name
             try:
                 marker_info = marker_path.stat(follow_symlinks=False)
@@ -815,6 +816,10 @@ class EncryptedBackupVerifier:
                 )))
             except FileNotFoundError:
                 identities.append("missing")
+            except OSError as exc:
+                raise VerificationError("backup metadata cannot be stat'ed for cache key") from exc
+        for volatile in (self.COMPLETION_MARKER, ".iphone-backup-generation.json"):
+            identities.append(f"{volatile}|volatile")
         payload_fp = self._payload_tree_fingerprint(backup_directory)
         return (
             resolved,
@@ -839,16 +844,16 @@ class EncryptedBackupVerifier:
         actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
         if actual_digest != expected_manifest_digest:
             raise VerificationError("backup completion receipt does not match Manifest.db contents")
-        cache_key = self._audit_cache_key(
-            backup_directory,
-            require_receipt=True,
-            device_udid=expected_udid,
-            manifest_digest=actual_digest,
-        )
-        cached = self._audit_cache.get(cache_key)
-        if cached is not None:
-            return cached
         try:
+            cache_key = self._audit_cache_key(
+                backup_directory,
+                require_receipt=True,
+                device_udid=expected_udid,
+                manifest_digest=actual_digest,
+            )
+            cached = self._audit_cache.get(cache_key)
+            if cached is not None:
+                return cached
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
