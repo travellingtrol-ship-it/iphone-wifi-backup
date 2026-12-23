@@ -532,3 +532,36 @@ def test_mbdb_version_rejected_before_password_lookup(tmp_path: Path, monkeypatc
     with pytest.raises(VerificationError, match="legacy MBDB"):
         with verifier._open_candidate(backup_dir, device_udid):
             pass
+
+def test_oversized_manifest_plist_is_rejected_before_reading(tmp_path: Path) -> None:
+    path = tmp_path / "Manifest.plist"
+    with path.open("wb") as stream:
+        stream.truncate(4 * 1024 * 1024 + 1)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    with pytest.raises(VerificationError, match="unexpectedly large: Manifest.plist"):
+        verifier._load_plist_safe(path)
+
+
+def test_normal_size_plist_still_loads_with_size_cap(tmp_path: Path) -> None:
+    path = tmp_path / "Manifest.plist"
+    _write_plist(path, {"IsEncrypted": True})
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    assert verifier._load_plist_safe(path) == {"IsEncrypted": True}
+
+
+def test_plist_close_error_does_not_mask_primary_parse_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.verification as verification
+    path = tmp_path / "Manifest.plist"
+    path.write_bytes(b"not a plist")
+    original_close = verification.os.close
+
+    def close_then_raise(fd: int) -> None:
+        original_close(fd)
+        raise OSError("injected close failure")
+
+    monkeypatch.setattr(verification.os, "close", close_then_raise)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
+    with pytest.raises(VerificationError, match="metadata is unreadable"):
+        verifier._load_plist_safe(path)

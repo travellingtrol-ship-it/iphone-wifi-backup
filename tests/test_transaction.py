@@ -985,3 +985,77 @@ def test_rollback_can_reject_marked_candidate_without_promotion_durability(tmp_p
     assert Path(tx.rejected_path).is_dir()
     assert Path(tx.active_path).is_dir()
     assert store.load().transaction is None
+
+@pytest.mark.parametrize("phase", [TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT])
+def test_receiptless_unapplied_candidate_latches_needs_operator_once(
+    tmp_path: Path, phase: TransactionPhase
+) -> None:
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    if phase is TransactionPhase.SWAP_INTENT:
+        current = store.load().transaction
+        assert current is not None
+        manager._phase(current, TransactionPhase.SWAP_INTENT)
+    calls = 0
+
+    def missing_receipt(path: Path, device_udid: str):
+        nonlocal calls
+        calls += 1
+        raise CompletionReceiptMissingError("receipt absent")
+
+    manager.verification_runner = missing_receipt
+    with pytest.raises(NeedsOperatorError, match="staged candidate lacks completion receipt"):
+        manager.recover()
+    state = store.load().transaction
+    assert state is not None and state.phase is TransactionPhase.NEEDS_OPERATOR
+    assert state.recovery_note == "staged candidate lacks completion receipt; swap not applied"
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
+    assert not Path(tx.rollback_path).exists()
+    with pytest.raises(NeedsOperatorError, match="staged candidate lacks completion receipt"):
+        manager.recover()
+    assert calls == 1
+
+
+def test_abandon_unapplied_swap_removes_only_candidate_and_clears_journal(tmp_path: Path) -> None:
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (_ for _ in ()).throw(
+        CompletionReceiptMissingError("receipt absent")
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
+    assert manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap") == "unapplied-swap-abandoned"
+    assert Path(tx.active_path).is_dir()
+    assert not Path(tx.candidate_path).exists()
+    assert store.load().transaction is None
+
+
+@pytest.mark.parametrize("ambiguity", ["missing-active", "rollback-present"])
+def test_abandon_unapplied_swap_refuses_missing_or_ambiguous_predecessor(
+    tmp_path: Path, ambiguity: str
+) -> None:
+    from iphone_backup.verification import CompletionReceiptMissingError
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    manager.verification_runner = lambda path, udid: (_ for _ in ()).throw(
+        CompletionReceiptMissingError("receipt absent")
+    )
+    with pytest.raises(NeedsOperatorError):
+        manager.recover()
+    if ambiguity == "missing-active":
+        Path(tx.active_path).rename(tmp_path / "displaced-active")
+    else:
+        make_generation(
+            Path(tx.rollback_path), generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4())
+        )
+    with pytest.raises(NeedsOperatorError, match="active predecessor is missing or swap state is ambiguous"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-unapplied-swap")
+    assert Path(tx.candidate_path).is_dir()
+    assert store.load().transaction is not None
+    if ambiguity == "rollback-present":
+        assert Path(tx.rollback_path).is_dir()

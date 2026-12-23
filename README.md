@@ -100,6 +100,8 @@ iphone-backup --config ~/.config/iphone-backup/config.toml resolve \
 
 A committed transaction must use `--action resume` after the underlying verification problem is corrected.
 
+A merge-base journal can leave an unapplied swap with a staged candidate that has no completion receipt. Recovery records `NEEDS_OPERATOR` with the reason `staged candidate lacks completion receipt; swap not applied`. Resolve it with `--action abandon-unapplied-swap` using the transaction ID confirmation shown by `status`. This action verifies that the active predecessor is still present and unchanged, preserves that active backup, and removes only the staged candidate.
+
 ## Commands
 
 After the package is installed in the dedicated Python environment and the private configuration is prepared:

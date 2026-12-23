@@ -167,7 +167,7 @@ class BackupRunner:
         try:
             dir_fd = os.open(
                 backup_dir,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
             )
             flags = (
                 os.O_WRONLY
@@ -736,6 +736,8 @@ class BackupRunner:
                 while True:
                     try:
                         piece = os.read(manifest_fd, 1024 * 1024)
+                    except BlockingIOError as exc:
+                        raise BackupToolError("unexpected EAGAIN reading Manifest.db") from exc
                     except InterruptedError:
                         continue
                     if not piece:

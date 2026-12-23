@@ -1274,3 +1274,30 @@ def test_open_candidate_uses_descriptor_loaded_manifest_plist_without_reopening_
     assert captured["password"] == "test-password"
     assert isinstance(captured["manifest"], FakeManifestPlist)
     assert captured["manifest"]._plist_data == manifest_data
+
+def test_runner_manifest_digest_eagain_is_reported_as_backup_tool_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import plistlib
+    import iphone_backup.runner as runner_module
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+
+    def valid_writer(self, destination_parent, *, full, storage_mount):
+        if self.on_started:
+            self.on_started(987654)
+        device_path = Path(destination_parent) / self.config.device_udid
+        device_path.mkdir(parents=True, exist_ok=True)
+        (device_path / "Manifest.plist").write_bytes(plistlib.dumps({"IsEncrypted": True, "Version": "17.0"}))
+        (device_path / "Info.plist").write_bytes(plistlib.dumps({"Unique Identifier": self.config.device_udid, "Target Identifier": self.config.device_udid}))
+        (device_path / "Status.plist").write_bytes(plistlib.dumps({"SnapshotState": "finished"}))
+        (device_path / "Manifest.db").write_bytes(b"manifest")
+        if self.on_stopped:
+            self.on_stopped()
+
+    monkeypatch.setattr(FakeBackupTool, "run", valid_writer)
+    monkeypatch.setattr(runner_module.os, "read", lambda *args: (_ for _ in ()).throw(BlockingIOError()))
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    assert result.startswith("backup-failed")
+    assert not list(config.backup_root.rglob(".backup-complete.json"))

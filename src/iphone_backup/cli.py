@@ -49,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     resolve.add_argument("--transaction-id", required=True)
     resolve.add_argument("--confirm-transaction-id", required=True)
-    resolve.add_argument("--action", choices=("resume", "rollback", "confirm-writer-stopped"), required=True)
+    resolve.add_argument("--action", choices=("resume", "rollback", "confirm-writer-stopped", "abandon-unapplied-swap"), required=True)
     initialize = subparsers.add_parser(
         "initialize", help="verify existing A/B generations and create the first state journal"
     )

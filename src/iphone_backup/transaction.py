@@ -28,6 +28,7 @@ from .models import (
     WriterState,
 )
 from .state_store import StateStore, StateStoreError
+from .verification import CompletionReceiptMissingError
 from .storage import (
     StorageGuard,
     StorageIdentityError,
@@ -177,6 +178,16 @@ class TransactionManager:
         marker = self._assert_candidate(tx, path_value)
         try:
             actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except CompletionReceiptMissingError:
+            if (
+                tx.phase in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT)
+                and path_value == tx.candidate_path
+                and tx.previous_uuid is not None
+                and self._exists(tx.active_path)
+                and not self._exists(tx.rollback_path)
+            ):
+                self._operator(tx, "staged candidate lacks completion receipt; swap not applied")
+            raise TransactionError("candidate verification could not be completed: completion receipt missing")
         except Exception as exc:
             raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
         if not isinstance(actual, VerificationEvidence):
@@ -532,6 +543,26 @@ class TransactionManager:
         }
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
             raise NeedsOperatorError("writer process-group exit is not confirmed")
+        if action == "abandon-unapplied-swap":
+            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_note != "staged candidate lacks completion receipt; swap not applied":
+                raise TransactionError("abandon-unapplied-swap is only permitted for a receipt-less unapplied swap")
+            if tx.previous_uuid is None:
+                raise NeedsOperatorError("unapplied swap has no recorded active predecessor")
+            if not self._exists(tx.active_path) or self._exists(tx.rollback_path):
+                raise NeedsOperatorError("active predecessor is missing or swap state is ambiguous; refusing to abandon")
+            if not self._exists(tx.candidate_path):
+                raise NeedsOperatorError("staged candidate is missing; refusing to abandon")
+            self._verify_previous_generation(tx, tx.active_path)
+            self._assert_candidate(tx, tx.candidate_path)
+            self._delete_generation_tree(Path(tx.candidate_path), tx.candidate_uuid, tx.slot)
+            self.state_store.update(lambda state: PersistentState(
+                revision=state.revision, scheduler=state.scheduler, transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+            ))
+            return "unapplied-swap-abandoned"
+
         if action == "resume":
             if resume_phase not in post_commit_phases:
                 raise TransactionError("forward resume is only permitted for a committed transaction")

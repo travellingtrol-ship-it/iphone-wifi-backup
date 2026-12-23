@@ -22,6 +22,10 @@ class VerificationError(RuntimeError):
     """Encrypted backup verification could not be completed."""
 
 
+class CompletionReceiptMissingError(VerificationError):
+    """Candidate backup has no writer-exit completion receipt."""
+
+
 @dataclass(frozen=True)
 class VerificationConfig:
     device_udid: str
@@ -116,7 +120,11 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"backup metadata is not a regular file: {path.name}")
             if info.st_nlink != 1:
                 raise VerificationError(f"backup metadata must be a single-link file: {path.name}")
+            max_size = 4 * 1024 * 1024
+            if info.st_size > max_size:
+                raise VerificationError(f"backup metadata is unexpectedly large: {path.name}")
             chunks: list[bytes] = []
+            total = 0
             while True:
                 try:
                     piece = os.read(fd, 65536)
@@ -127,6 +135,9 @@ class EncryptedBackupVerifier:
                 if not piece:
                     break
                 chunks.append(piece)
+                total += len(piece)
+                if total > max_size:
+                    raise VerificationError(f"backup metadata is unexpectedly large: {path.name}")
             raw = b"".join(chunks)
         except VerificationError:
             raise
@@ -136,8 +147,8 @@ class EncryptedBackupVerifier:
             if fd >= 0:
                 try:
                     os.close(fd)
-                except OSError as exc:
-                    raise VerificationError(f"backup metadata is unreadable: {path.name}") from exc
+                except OSError:
+                    pass
         try:
             value = plistlib.loads(raw)
         except (plistlib.InvalidFileException, ValueError, xml.parsers.expat.ExpatError) as exc:
@@ -163,7 +174,7 @@ class EncryptedBackupVerifier:
                     | getattr(os, "O_NONBLOCK", 0),
                 )
             except FileNotFoundError as exc:
-                raise VerificationError(
+                raise CompletionReceiptMissingError(
                     "backup has no completion receipt; it may have been interrupted"
                 ) from exc
             except OSError as exc:
