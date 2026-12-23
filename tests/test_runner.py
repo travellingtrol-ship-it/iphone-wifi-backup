@@ -169,6 +169,8 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     first = runner.run_once(start)
     runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     second = runner.run_once(start + timedelta(days=5))
+    active_a = config.backup_root / "Backup-A" / config.device_udid
+    active_b = config.backup_root / "Backup-B" / config.device_udid
     non_target_before = {
         item.relative_to(active_b).as_posix(): item.read_bytes()
         for item in active_b.rglob("*") if item.is_file()
@@ -195,8 +197,6 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert state.scheduler.last_success_at == start + timedelta(days=10)
     assert state.transaction is None
 
-    active_a = config.backup_root / "Backup-A" / config.device_udid
-    active_b = config.backup_root / "Backup-B" / config.device_udid
     assert (active_a / ".iphone-backup-generation.json").is_file()
     assert (active_b / ".iphone-backup-generation.json").is_file()
     receipt = json.loads((active_a / ".backup-complete.json").read_text(encoding="utf-8"))
