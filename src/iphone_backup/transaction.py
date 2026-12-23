@@ -68,12 +68,14 @@ class TransactionManager:
         storage_guard: StorageGuard,
         verification_runner: Callable[[Path, str], object],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        alert_on_fallback_warning: Callable[[str], None] | None = None,
     ):
         self.root = Path(root)
         self.state_store = state_store
         self.storage_guard = storage_guard
         self.verification_runner = verification_runner
         self.clock = clock
+        self.alert_on_fallback_warning = alert_on_fallback_warning
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -228,6 +230,13 @@ class TransactionManager:
 
         def note_attention(reason: str) -> None:
             self._persist(replace(tx, recovery_note=f"non-target slot {other_slot.value} needs attention: {reason}"))
+            if self.alert_on_fallback_warning is not None:
+                try:
+                    self.alert_on_fallback_warning(
+                        f"non-target slot {other_slot.value} needs attention: {reason}"
+                    )
+                except Exception:
+                    pass
 
         try:
             other_slot_root = self.root / f"Backup-{other_slot.value}"
@@ -267,6 +276,7 @@ class TransactionManager:
             note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
         if self.state_store.load().last_fallback_warning is not None:
+            # Explicit clear: update() no longer preserves None by default.
             self.state_store.update(lambda state: replace(
                 state, last_fallback_warning=None
             ))
@@ -639,13 +649,18 @@ class TransactionManager:
             else:
                 try:
                     parent_fd = self._open_parent_for_generation(candidate_path.parent)
-                except (OSError, StorageOperationError):
-                    parent_fd = -1
-                if parent_fd >= 0:
-                    try:
-                        os.fsync(parent_fd)
-                    finally:
-                        os.close(parent_fd)
+                except (OSError, StorageOperationError) as exc:
+                    raise NeedsOperatorError(
+                        f"cannot confirm absent candidate parent durability: {exc}"
+                    ) from exc
+                try:
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    raise NeedsOperatorError(
+                        f"cannot durably sync absent candidate parent: {exc}"
+                    ) from exc
+                finally:
+                    os.close(parent_fd)
             self.state_store.update(lambda state: PersistentState(
                 revision=state.revision, scheduler=state.scheduler, transaction=None,
                 last_storage_alert_at=state.last_storage_alert_at,
@@ -916,6 +931,7 @@ class TransactionManager:
                             device_udid=tx.device_udid,
                             captured_at=now,
                         ),
+                        last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(commit)
                 tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None))
@@ -1206,7 +1222,7 @@ class TransactionManager:
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=state.pending_settings_audit,
-                    last_fallback_warning=state.last_fallback_warning,
+                        last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(finish_rollback)
                 tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
