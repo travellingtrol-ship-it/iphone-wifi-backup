@@ -690,16 +690,18 @@ class EncryptedBackupVerifier:
     def _audit_cache_key(self, backup_directory: Path, *, require_receipt: bool) -> tuple[str, str, str]:
         resolved = str(backup_directory.resolve())
         manifest_digest = hashlib.sha256(self._read_manifest_bytes(backup_directory)).hexdigest()
-        marker_path = backup_directory / (self.COMPLETION_MARKER if require_receipt else ".iphone-backup-generation.json")
-        try:
-            marker_info = marker_path.stat(follow_symlinks=False)
-            marker_identity = ":".join(str(value) for value in (
-                marker_info.st_dev, marker_info.st_ino, marker_info.st_size,
-                marker_info.st_mtime_ns, marker_info.st_ctime_ns,
-            ))
-        except FileNotFoundError:
-            marker_identity = "missing"
-        return resolved, manifest_digest, marker_identity
+        identities: list[str] = []
+        for marker_name in (self.COMPLETION_MARKER, ".iphone-backup-generation.json"):
+            marker_path = backup_directory / marker_name
+            try:
+                marker_info = marker_path.stat(follow_symlinks=False)
+                identities.append(":".join(str(value) for value in (
+                    marker_info.st_dev, marker_info.st_ino, marker_info.st_size,
+                    marker_info.st_mtime_ns, marker_info.st_ctime_ns,
+                )))
+            except FileNotFoundError:
+                identities.append("missing")
+        return resolved, manifest_digest, "|".join(identities)
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Require receipt integrity and a complete payload audit for accepted backups."""
