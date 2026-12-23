@@ -1250,7 +1250,23 @@ def test_candidate_accepts_physical_restore_only_with_payload_audit_evidence(tmp
 
 def test_needs_operator_resume_rejects_encrypted_manifest_only_active_candidate(tmp_path: Path) -> None:
     manager, store, _root, tx = setup_transaction(tmp_path)
-    assert manager.promote() == "committed"
+    active_checks = 0
+
+    def flaky_verifier(path: Path, device_udid: str):
+        nonlocal active_checks
+        if Path(path) == Path(tx.active_path):
+            active_checks += 1
+            if active_checks >= 2:
+                raise RuntimeError("simulated post-commit verification interruption")
+        return read_marker(path).verification
+
+    manager.verification_runner = flaky_verifier
+    with pytest.raises(NeedsOperatorError):
+        manager.promote()
+    current = store.load().transaction
+    assert current is not None and current.phase is TransactionPhase.NEEDS_OPERATOR
+    assert current.operator_resume_phase is TransactionPhase.COMMITTED
+
     active = Path(tx.active_path)
     marker = read_marker(active)
     update_marker(
@@ -1262,13 +1278,7 @@ def test_needs_operator_resume_rejects_encrypted_manifest_only_active_candidate(
         expected_generation_uuid=tx.candidate_uuid,
         expected_transaction_id=tx.transaction_id,
     )
-    current = store.load().transaction
-    assert current is not None
-    store.update(lambda state: replace(state, transaction=replace(
-        current, phase=TransactionPhase.NEEDS_OPERATOR,
-        operator_resume_phase=TransactionPhase.COMMITTED,
-        recovery_note="simulated post-commit recovery",
-    )))
+    manager.verification_runner = lambda path, udid: read_marker(path).verification
     with pytest.raises(NeedsOperatorError):
         manager.resolve_operator_state(tx.transaction_id, "resume")
     assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR
