@@ -110,10 +110,6 @@ class BackupRestorer:
 
     def _inspect_restore_slots(self, filesystem_type: str) -> list[dict[str, object]]:
         """Return only accepted, freshly PAYLOAD_AUDIT-verified generations."""
-        try:
-            state = StateStore(self.config.state_directory / "state.json").load()
-        except Exception as exc:
-            raise RestoreError("cannot safely determine whether a slot has an incomplete backup attempt") from exc
         records: list[dict[str, object]] = []
         accepted: list[tuple[object, dict[str, object]]] = []
         for slot in (Slot.A, Slot.B):
@@ -167,10 +163,7 @@ class BackupRestorer:
                 })
         accepted.sort(key=lambda item: item[0], reverse=True)
         for index, (_created, record) in enumerate(accepted):
-            if pending_slot is not None:
-                record["position"] = "previous accepted (latest attempt failed or is incomplete)"
-            else:
-                record["position"] = "latest accepted" if index == 0 else "previous accepted"
+            record["position"] = "latest accepted" if index == 0 else "previous accepted"
             records.append(record)
         return records
 
