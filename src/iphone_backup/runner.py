@@ -22,7 +22,7 @@ from .config import BackupConfig
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
-from .models import PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
+from .models import VerificationEvidence, VerificationLevel, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
 from .monitor import assess_storage
 from .notifications import (
     EmailNotifier,
@@ -748,7 +748,16 @@ class BackupRunner:
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
-            self.verifier.verify_candidate(candidate_path, device_udid)
+            pre_receipt_evidence = self.verifier.verify_candidate(candidate_path, device_udid)
+            if (
+                not isinstance(pre_receipt_evidence, VerificationEvidence)
+                or not (
+                    pre_receipt_evidence.level is VerificationLevel.PAYLOAD_AUDIT
+                    or (pre_receipt_evidence.level is VerificationLevel.PHYSICAL_RESTORE and pre_receipt_evidence.payload_audit_ok)
+                )
+                or not pre_receipt_evidence.manifest_ok
+            ):
+                raise VerificationError("candidate did not pass the required PAYLOAD_AUDIT before receipt publication")
 
             manifest_db = candidate_path / "Manifest.db"
             import hashlib
@@ -787,6 +796,16 @@ class BackupRunner:
 
             # The strict verifier is authoritative after the receipt is published.
             evidence = self.verifier.verify(candidate_path, device_udid)
+            if (
+                not isinstance(evidence, VerificationEvidence)
+                or not (
+                    evidence.level is VerificationLevel.PAYLOAD_AUDIT
+                    or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
+                )
+                or not evidence.manifest_ok
+                or evidence.file_count != pre_receipt_evidence.file_count
+            ):
+                raise VerificationError("candidate did not retain PAYLOAD_AUDIT evidence after receipt publication")
             marker = GenerationMarker(
                 generation_uuid=candidate_uuid,
                 transaction_id=transaction_id,

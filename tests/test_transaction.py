@@ -1210,3 +1210,65 @@ def test_registration_refuses_previous_generation_without_fresh_payload_audit(tm
     assert candidate_path.is_dir()
     assert active_path.is_dir()
     assert not rollback_path.exists()
+
+
+def test_candidate_rejects_encrypted_manifest_only_marker_at_acceptance_gate(tmp_path: Path) -> None:
+    manager, _store, _root, tx = setup_transaction(tmp_path)
+    candidate = Path(tx.candidate_path)
+    marker = read_marker(candidate)
+    update_marker(
+        candidate,
+        replace(marker, verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+        )),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+    with pytest.raises(NeedsOperatorError, match="candidate lacks"):
+        manager._assert_candidate(tx, tx.candidate_path)
+
+
+def test_candidate_accepts_physical_restore_only_with_payload_audit_evidence(tmp_path: Path) -> None:
+    manager, _store, _root, tx = setup_transaction(tmp_path)
+    candidate = Path(tx.candidate_path)
+    marker = read_marker(candidate)
+    physical = VerificationEvidence(
+        level=VerificationLevel.PHYSICAL_RESTORE,
+        verified_at=datetime.now(timezone.utc), file_count=2,
+        manifest_ok=True, payload_audit_ok=True,
+    )
+    update_marker(
+        candidate, replace(marker, verification=physical),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+    manager.verification_runner = lambda path, udid: physical if Path(path) == candidate else read_marker(path).verification
+    manager._assert_candidate(tx, tx.candidate_path)
+    manager._verify_candidate(tx, tx.candidate_path)
+
+
+def test_needs_operator_resume_rejects_encrypted_manifest_only_active_candidate(tmp_path: Path) -> None:
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    assert manager.promote() == "committed"
+    active = Path(tx.active_path)
+    marker = read_marker(active)
+    update_marker(
+        active,
+        replace(marker, verification=VerificationEvidence(
+            level=VerificationLevel.ENCRYPTED_MANIFEST,
+            verified_at=datetime.now(timezone.utc), file_count=2, manifest_ok=True,
+        )),
+        expected_generation_uuid=tx.candidate_uuid,
+        expected_transaction_id=tx.transaction_id,
+    )
+    current = store.load().transaction
+    assert current is not None
+    store.update(lambda state: replace(state, transaction=replace(
+        current, phase=TransactionPhase.NEEDS_OPERATOR,
+        operator_resume_phase=TransactionPhase.COMMITTED,
+        recovery_note="simulated post-commit recovery",
+    )))
+    with pytest.raises(NeedsOperatorError):
+        manager.resolve_operator_state(tx.transaction_id, "resume")
+    assert store.load().transaction.phase is TransactionPhase.NEEDS_OPERATOR

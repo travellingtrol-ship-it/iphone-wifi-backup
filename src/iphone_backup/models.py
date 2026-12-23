@@ -90,6 +90,7 @@ class VerificationEvidence:
     file_count: int | None = None
     manifest_ok: bool = False
     details: str = ""
+    payload_audit_ok: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.level, VerificationLevel):
@@ -98,8 +99,8 @@ class VerificationEvidence:
             not isinstance(self.verified_at, datetime) or self.verified_at.tzinfo is None or self.verified_at.utcoffset() is None
         ):
             raise ModelError("verified_at must be timezone-aware")
-        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str):
-            raise ModelError("manifest_ok must be boolean and details must be text")
+        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str) or not isinstance(self.payload_audit_ok, bool):
+            raise ModelError("manifest_ok and payload_audit_ok must be boolean and details must be text")
         if self.file_count is not None and (
             not isinstance(self.file_count, int) or isinstance(self.file_count, bool) or self.file_count < 0
         ):
@@ -116,6 +117,10 @@ class VerificationEvidence:
             raise ModelError("successful verification requires a timestamp")
         if self.level in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE) and not self.manifest_ok:
             raise ModelError("higher verification levels require manifest verification")
+        if self.level is VerificationLevel.PHYSICAL_RESTORE and not self.payload_audit_ok:
+            raise ModelError("PHYSICAL_RESTORE requires explicit successful PAYLOAD_AUDIT evidence")
+        if self.payload_audit_ok and self.level not in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE):
+            raise ModelError("payload_audit_ok requires PAYLOAD_AUDIT or PHYSICAL_RESTORE level")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,11 +129,12 @@ class VerificationEvidence:
             "file_count": self.file_count,
             "manifest_ok": self.manifest_ok,
             "details": self.details,
+            "payload_audit_ok": self.payload_audit_ok,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VerificationEvidence":
-        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details"}, "verification")
+        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details", "payload_audit_ok"}, "verification")
         try:
             level = VerificationLevel(data["level"])
         except (KeyError, ValueError) as exc:
@@ -141,8 +147,11 @@ class VerificationEvidence:
         details = data.get("details", "")
         if not isinstance(details, str):
             raise ModelError("verification details must be text")
+        payload_audit_ok = data.get("payload_audit_ok", False)
+        if not isinstance(payload_audit_ok, bool):
+            raise ModelError("payload_audit_ok must be boolean")
         return cls(level, _aware_datetime(data.get("verified_at"), "verified_at"),
-                   count, data.get("manifest_ok", False), details)
+                   count, data.get("manifest_ok", False), details, payload_audit_ok)
 
 
 

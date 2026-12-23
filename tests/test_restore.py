@@ -78,6 +78,7 @@ def create_backup(
     config: BackupConfig, *, durable=True, slot: Slot = Slot.A,
     created_at: datetime | None = None,
     verification_level: VerificationLevel = VerificationLevel.PAYLOAD_AUDIT,
+    payload_audit_ok: bool = False,
 ) -> Path:
     path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
     path.mkdir(parents=True)
@@ -98,6 +99,7 @@ def create_backup(
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
+            payload_audit_ok=payload_audit_ok,
         ),
         durability=DurabilityEvidence(
             method="fsync+syncfs",
@@ -533,3 +535,17 @@ def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
         )
+
+
+def test_restore_accepts_physical_restore_only_when_payload_audit_evidence_is_present(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    create_backup(
+        config,
+        verification_level=VerificationLevel.PHYSICAL_RESTORE,
+        payload_audit_ok=True,
+    )
+    restorer = BackupRestorer(
+        config, FakeVerifier(), storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    available = restorer.list_accepted_backups()
+    assert any(item.get("accepted") is True for item in available)

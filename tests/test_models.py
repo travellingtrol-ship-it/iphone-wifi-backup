@@ -180,3 +180,22 @@ def test_transaction_round_trips_writer_boot_identity_and_accepts_legacy_missing
     assert TransactionRecord.from_dict(serialized).writer_boot_id == transaction.writer_boot_id
     serialized.pop("writer_boot_id")
     assert TransactionRecord.from_dict(serialized).writer_boot_id is None
+
+
+def test_physical_restore_requires_explicit_payload_audit_evidence() -> None:
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ModelError, match="requires explicit successful PAYLOAD_AUDIT"):
+        VerificationEvidence(
+            level=VerificationLevel.PHYSICAL_RESTORE,
+            verified_at=now,
+            file_count=1,
+            manifest_ok=True,
+        )
+    evidence = VerificationEvidence(
+        level=VerificationLevel.PHYSICAL_RESTORE,
+        verified_at=now,
+        file_count=1,
+        manifest_ok=True,
+        payload_audit_ok=True,
+    )
+    assert VerificationEvidence.from_dict(evidence.to_dict()) == evidence

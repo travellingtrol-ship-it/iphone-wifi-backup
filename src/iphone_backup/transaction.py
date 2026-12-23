@@ -57,12 +57,6 @@ def current_boot_id() -> str | None:
         return None
 
 
-_VERIFIED_LEVELS = {
-    VerificationLevel.PAYLOAD_AUDIT,
-    VerificationLevel.PHYSICAL_RESTORE,
-}
-
-
 class TransactionManager:
     """Filesystem transaction engine driven by persisted phase and UUID evidence."""
 
@@ -165,7 +159,10 @@ class TransactionManager:
         if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
             self._operator(tx, f"candidate verification evidence changed at {path_value}")
         evidence = marker.verification
-        if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
+        if not (
+            evidence.level is VerificationLevel.PAYLOAD_AUDIT
+            or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
+        ) or not evidence.manifest_ok:
             self._operator(tx, f"candidate lacks encrypted-manifest verification at {path_value}")
         if require_durability and marker.durability is None:
             self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
@@ -191,7 +188,10 @@ class TransactionManager:
             raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
         if not isinstance(actual, VerificationEvidence):
             self._operator(tx, "verification runner returned an invalid evidence object")
-        if actual.level not in _VERIFIED_LEVELS or not actual.manifest_ok:
+        if not (
+            actual.level is VerificationLevel.PAYLOAD_AUDIT
+            or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
+        ) or not actual.manifest_ok:
             self._operator(tx, "fresh encrypted-manifest verification failed")
         if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
             self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
@@ -207,7 +207,10 @@ class TransactionManager:
             self._operator(tx, f"previous generation identity mismatch at {path_value}")
         if marker.device_udid != tx.device_udid:
             self._operator(tx, f"previous generation belongs to a different device at {path_value}")
-        if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
+        if not (
+            marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
+            or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
+        ) or not marker.verification.manifest_ok:
             self._operator(tx, f"previous generation lacks required verification at {path_value}")
         if marker.durability is None:
             self._operator(tx, f"previous generation has no recorded durability barrier at {path_value}")
@@ -222,7 +225,10 @@ class TransactionManager:
             self._operator(tx, f"previous generation verification could not be completed at {path_value}: {exc}")
         if (
             not isinstance(actual, VerificationEvidence)
-            or actual.level not in _VERIFIED_LEVELS
+            or not (
+            actual.level is VerificationLevel.PAYLOAD_AUDIT
+            or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
+        )
             or not actual.manifest_ok
             or actual.file_count != marker.verification.file_count
         ):
@@ -246,7 +252,10 @@ class TransactionManager:
         if (
             marker.slot is not other_slot
             or marker.device_udid.casefold() != tx.device_udid.casefold()
-            or marker.verification.level not in _VERIFIED_LEVELS
+            or not (
+            marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
+            or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
+        )
             or not marker.verification.manifest_ok
             or marker.durability is None
         ):
@@ -263,7 +272,10 @@ class TransactionManager:
             )
         if (
             not isinstance(actual, VerificationEvidence)
-            or actual.level not in _VERIFIED_LEVELS
+            or not (
+            actual.level is VerificationLevel.PAYLOAD_AUDIT
+            or (actual.level is VerificationLevel.PHYSICAL_RESTORE and actual.payload_audit_ok)
+        )
             or not actual.manifest_ok
             or actual.file_count != marker.verification.file_count
         ):

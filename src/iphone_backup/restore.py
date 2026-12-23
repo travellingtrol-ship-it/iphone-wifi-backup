@@ -162,15 +162,19 @@ class BackupRestorer:
                 marker = read_marker(backup_path)
                 if marker.slot is not slot or marker.device_udid.casefold() != self.config.device_udid.casefold():
                     raise RestoreError("generation marker does not match the slot/device")
-                if marker.verification.level not in (
-                    VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE
+                if not (
+                    marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
+                    or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
                 ) or not marker.verification.manifest_ok:
                     raise RestoreError("generation is not accepted at PAYLOAD_AUDIT level")
                 if marker.durability is None or marker.durability.filesystem_type != filesystem_type:
                     raise RestoreError("generation has no matching filesystem durability evidence")
                 evidence = self.verifier.verify(backup_path, self.config.device_udid)
                 if (
-                    evidence.level not in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE)
+                    not (
+                        evidence.level is VerificationLevel.PAYLOAD_AUDIT
+                        or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
+                    )
                     or not evidence.manifest_ok
                     or evidence.file_count != marker.verification.file_count
                 ):
@@ -283,8 +287,9 @@ class BackupRestorer:
             raise RestoreError("selected backup has no valid generation marker") from exc
         if marker.slot is not slot or marker.device_udid.casefold() != source_udid.casefold():
             raise RestoreError("selected generation marker does not match the requested backup")
-        if marker.verification.level not in (
-            VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE
+        if not (
+            marker.verification.level is VerificationLevel.PAYLOAD_AUDIT
+            or (marker.verification.level is VerificationLevel.PHYSICAL_RESTORE and marker.verification.payload_audit_ok)
         ) or not marker.verification.manifest_ok:
             raise RestoreError("selected backup is not accepted at PAYLOAD_AUDIT level")
         if marker.durability is None:
@@ -321,8 +326,9 @@ class BackupRestorer:
                             raise RestoreError("private restore snapshot has a different generation identity")
                         evidence = self.verifier.verify(snapshot_backup, source_udid)
                         if (
-                            evidence.level not in (
-                                VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE
+                            not (
+                                evidence.level is VerificationLevel.PAYLOAD_AUDIT
+                                or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
                             )
                             or evidence.file_count != marker.verification.file_count
                         ):
