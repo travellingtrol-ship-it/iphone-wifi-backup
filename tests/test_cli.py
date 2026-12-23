@@ -206,6 +206,41 @@ def test_status_stops_reporting_fallback_warning_after_explicit_clear(
     assert cli_module._status(config) == 0
     assert json.loads(capsys.readouterr().out)["last_fallback_warning"] == warning
 
-    store.update(lambda state: replace(state, last_fallback_warning=None))
+    store.update(lambda state: replace(state, last_fallback_warning=None), clear_fallback_warning=True)
     assert cli_module._status(config) == 0
     assert json.loads(capsys.readouterr().out)["last_fallback_warning"] is None
+
+
+def test_verify_command_reports_receipt_io_failure_without_traceback(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from iphone_backup.verification import VerificationError
+
+    config = make_config(tmp_path)
+    monkeypatch.setattr(cli_module.BackupConfig, "load", lambda _path: config)
+
+    class ValidGuard:
+        def __init__(self, *args):
+            pass
+        def validate(self):
+            return "ext4"
+        def validate_path_on_mount(self, _path):
+            return None
+
+    class FailingVerifier:
+        def __init__(self, *args, **kwargs):
+            pass
+        def verify(self, *args, **kwargs):
+            raise VerificationError("backup completion receipt cannot be read")
+
+    monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
+    monkeypatch.setattr(cli_module, "resolve_device_backup_path", lambda *args: config.backup_root / "Backup-A" / config.device_udid)
+    monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FailingVerifier)
+
+    result = cli_module.main([
+        "--config", str(tmp_path / "config.toml"), "verify", "--slot", "A"
+    ])
+    output = capsys.readouterr().out
+    assert result == 1
+    assert "Verification failed: backup completion receipt cannot be read" in output
+    assert "Traceback" not in output
