@@ -13,6 +13,7 @@ from .durability import durable_candidate
 from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
 from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 from .storage import path_under_root
+from .verification import has_payload_audit_evidence
 
 
 class AdoptionError(RuntimeError):
@@ -172,14 +173,6 @@ class LegacyGenerationAdopter:
             ) from exc
         if not isinstance(evidence, VerificationEvidence):
             raise AdoptionError("legacy verifier returned invalid evidence")
-        if (
-            evidence.level not in {
-                VerificationLevel.ENCRYPTED_MANIFEST,
-                VerificationLevel.PAYLOAD_AUDIT,
-                VerificationLevel.PHYSICAL_RESTORE,
-            }
-            or not evidence.manifest_ok
-            or evidence.file_count is None
-        ):
-            raise AdoptionError("legacy backup lacks encrypted-manifest verification")
+        if not has_payload_audit_evidence(evidence):
+            raise AdoptionError("legacy backup lacks PAYLOAD_AUDIT verification")
         return evidence
