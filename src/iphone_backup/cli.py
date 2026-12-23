@@ -38,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
     verify.add_argument("--slot", choices=("A", "B"), required=True)
     restore = subparsers.add_parser("restore", help="restore a verified backup to a paired iPhone")
     restore.add_argument("--slot", choices=("A", "B"), help="explicitly choose the accepted backup slot")
-    restore.add_argument("--target-udid", required=True, help="UDID of the destination iPhone")
+    restore.add_argument("--target-udid", help="UDID of the destination iPhone")
     restore.add_argument(
         "--confirm-only-backup",
         action="store_true",
@@ -46,7 +46,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     restore.add_argument(
         "--confirm-target-udid",
-        required=True,
         help="repeat the exact destination UDID to authorize the destructive restore",
     )
     resolve = subparsers.add_parser(
@@ -282,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             if len(accepted) == 1 and not args.confirm_only_backup:
                 print("Only one accepted backup is available. Re-run with --confirm-only-backup to confirm.")
+                return 2
+            if not args.target_udid or not args.confirm_target_udid:
+                print("Supply --target-udid and --confirm-target-udid to authorize the selected restore.")
                 return 2
             print(
                 f"Restoring explicitly selected accepted backup slot {args.slot} to {args.target_udid}. "
