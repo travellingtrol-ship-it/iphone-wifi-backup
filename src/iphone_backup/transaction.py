@@ -278,7 +278,6 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
-               last_fallback_warning=state.last_fallback_warning,
                 last_fallback_warning=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else state.last_fallback_warning),
             )
         try:
@@ -476,7 +475,6 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
-               last_fallback_warning=state.last_fallback_warning,
                 last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
