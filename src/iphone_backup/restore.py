@@ -204,6 +204,7 @@ class BackupRestorer:
         *,
         target_udid: str,
         confirmed_target_udid: str,
+        confirm_only_backup: bool = False,
     ) -> None:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
@@ -214,11 +215,13 @@ class BackupRestorer:
         except LockError as exc:
             raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
         try:
-            self._restore_locked(slot, target_udid)
+            self._restore_locked(slot, target_udid, confirm_only_backup=confirm_only_backup)
         finally:
             self.lock.release()
 
-    def _restore_locked(self, slot: Slot, target_udid: str) -> None:
+    def _restore_locked(
+        self, slot: Slot, target_udid: str, *, confirm_only_backup: bool = False
+    ) -> None:
         try:
             filesystem_type = self.storage_guard.validate()
             validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
@@ -229,6 +232,9 @@ class BackupRestorer:
 
         source_udid = self.config.device_udid
         available = self._inspect_restore_slots(filesystem_type)
+        accepted_backups = [item for item in available if item.get("accepted") is True]
+        if len(accepted_backups) == 1 and not confirm_only_backup:
+            raise RestoreError("only one accepted backup is available; repeat restore with explicit single-backup confirmation")
         selected = next((item for item in available if item.get("slot") == slot.value), None)
         if selected is None or selected.get("accepted") is not True:
             reason = selected.get("reason", "selected slot is not an accepted backup") if selected else "selected slot is not available"
