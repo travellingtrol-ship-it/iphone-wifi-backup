@@ -1036,3 +1036,74 @@ assert EncryptedBackupVerifier._read_payload_file(payload, backup, entry, payloa
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src") + os.pathsep + env.get("PYTHONPATH", "")
     subprocess.run([sys.executable, "-c", script, str(payload), wrapped_key.hex(), str(size)],
                    check=True, env=env, preexec_fn=limit_address_space, timeout=60)
+
+
+@pytest.mark.parametrize("entrypoint", ["verify_candidate", "verify"])
+def test_cache_key_oserror_is_normalized_by_public_verification_entrypoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+
+    def fail_cache_key(*_args, **_kwargs):
+        raise PermissionError("cache metadata denied")
+
+    monkeypatch.setattr(verifier, "_audit_cache_key", fail_cache_key)
+    with pytest.raises(VerificationError, match="payload audit failed \(PermissionError\)"):
+        getattr(verifier, entrypoint)(backup_dir)
+
+
+def test_audit_cache_keeps_receipt_validation_before_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+    audits = 0
+
+    def audit(_backup, _path):
+        nonlocal audits
+        audits += 1
+        return 0, 0, "test audit"
+
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+    verifier.verify(backup_dir)
+    verifier.verify(backup_dir)
+    assert audits == 1
+    _write_completion_marker(backup_dir, writer_exit=1)
+    with pytest.raises(VerificationError, match="writer did not exit successfully"):
+        verifier.verify(backup_dir)
+    assert audits == 1
+
+
+def test_audit_cache_evicts_oldest_entry_at_32_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+    for index in range(32):
+        key = (str(index), "manifest", "metadata", "payload", False, "device", "root")
+        verifier._audit_cache[key] = VerificationEvidence(
+            level=VerificationLevel.PAYLOAD_AUDIT,
+            verified_at=datetime.now(timezone.utc),
+            file_count=1,
+            manifest_ok=True,
+        )
+    oldest = next(iter(verifier._audit_cache))
+    backup_dir = _make_fake_backup(tmp_path)
+    monkeypatch.setattr(
+        verifier, "_audit_cache_key",
+        lambda *_args, **_kwargs: ("new", "manifest", "metadata", "payload", False, "device", "root"),
+    )
+    monkeypatch.setattr(verifier, "_open_candidate", lambda *_args, **_kwargs: pytest.fail("expected cache miss audit context only"))
+    monkeypatch.setattr(verifier, "_audit_payload", lambda *_args: (1, 0, "ok"))
+    # Use a context manager compatible with _open_candidate.
+    from contextlib import nullcontext
+    monkeypatch.setattr(verifier, "_open_candidate", lambda *_args, **_kwargs: nullcontext(object()))
+    verifier.verify_candidate(backup_dir)
+    assert len(verifier._audit_cache) == 32
+    assert oldest not in verifier._audit_cache
