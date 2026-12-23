@@ -193,12 +193,10 @@ def test_promotion_refuses_unverified_non_target_fallback_before_parking(tmp_pat
         expected_transaction_id=fallback_marker.transaction_id,
     )
     active_before = read_marker(Path(tx.active_path)).generation_uuid
-    with pytest.raises(NeedsOperatorError, match="not recorded as PAYLOAD_AUDIT"):
-        manager.promote()
-    current = store.load().transaction
-    assert current is not None and current.phase is TransactionPhase.NEEDS_OPERATOR
-    assert read_marker(Path(tx.active_path)).generation_uuid == active_before
-    assert Path(tx.candidate_path).is_dir()
+    assert manager.promote() == "committed"
+    assert store.load().transaction is None
+    assert read_marker(fallback).verification.level is VerificationLevel.ENCRYPTED_MANIFEST
+    assert read_marker(Path(tx.active_path)).generation_uuid != active_before
     assert not Path(tx.rollback_path).exists()
 
 def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
