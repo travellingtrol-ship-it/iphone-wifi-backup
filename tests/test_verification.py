@@ -771,37 +771,6 @@ def test_info_plist_can_use_expanded_size_limit(tmp_path: Path) -> None:
     assert len(verifier._load_plist_safe(path, max_size=64 * 1024 * 1024)["padding"]) > 4 * 1024 * 1024
 
 
-def test_audit_cache_reuses_matching_manifest_and_invalidates_changed_digest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from contextlib import contextmanager
-
-    backup = tmp_path / "cache-backup"
-    backup.mkdir()
-    (backup / "Manifest.db").write_bytes(b"manifest-one")
-    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
-    calls = {"audit": 0}
-
-    @contextmanager
-    def open_candidate(_path, _device_udid=None):
-        yield object()
-
-    def audit(_backup, _path):
-        calls["audit"] += 1
-        return 2, 10, "ok"
-
-    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(verifier, "_audit_payload", audit)
-    first = verifier.verify_candidate(backup)
-    second = verifier.verify_candidate(backup)
-    assert first == second
-    assert calls["audit"] == 1
-    (backup / "Manifest.db").write_bytes(b"manifest-two")
-    verifier.verify_candidate(backup)
-    assert calls["audit"] == 2
-
-
-
 def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -937,55 +906,7 @@ assert EncryptedBackupVerifier._read_payload_file(
     )
 
 
-def test_candidate_cache_does_not_bypass_receipt_requirement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from contextlib import contextmanager
-    backup = tmp_path / "receipt-cache"
-    backup.mkdir()
-    (backup / "Manifest.db").write_bytes(b"manifest")
-    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device"))
-    @contextmanager
-    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
-        yield object()
-    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(verifier, "_audit_payload", lambda *_args: (1, 1, "ok"))
-    verifier.verify_candidate(backup)
-    with pytest.raises(VerificationError, match="no completion receipt"):
-        verifier.verify(backup)
-
-
-def test_audit_cache_invalidates_payload_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from contextlib import contextmanager
-    backup = tmp_path / "payload-cache"
-    backup.mkdir()
-    (backup / "Manifest.db").write_bytes(b"manifest")
-    payload_dir = backup / "aa"
-    payload_dir.mkdir()
-    payload = payload_dir / ("aa" + "1" * 38)
-    payload.write_bytes(b"valid")
-    _write_completion_marker(backup)
-    udid = "00008110-001234567890001E"
-    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=udid))
-    calls = {"audit": 0}
-    @contextmanager
-    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
-        yield object()
-    def audit(_backup, _path):
-        calls["audit"] += 1
-        if payload.stat().st_size != 5:
-            raise VerificationError("payload plaintext size mismatch")
-        return 1, 5, "ok"
-    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(verifier, "_audit_payload", audit)
-    verifier.verify(backup)
-    verifier.verify(backup)
-    assert calls["audit"] == 1
-    payload.write_bytes(b"changed-size")
-    with pytest.raises(VerificationError, match="payload plaintext size mismatch"):
-        verifier.verify(backup)
-    assert calls["audit"] == 2
-
-
-def test_verify_rejects_device_mismatch_before_cache_lookup(tmp_path: Path) -> None:
+def test_verify_rejects_device_mismatch_without_cache(tmp_path: Path) -> None:
     backup = tmp_path / "device-cache"
     backup.mkdir()
     (backup / "Manifest.db").write_bytes(b"manifest")
@@ -1045,130 +966,83 @@ assert EncryptedBackupVerifier._read_payload_file(payload, backup, entry, payloa
 
 
 @pytest.mark.parametrize("entrypoint", ["verify_candidate", "verify"])
-def test_cache_key_oserror_is_normalized_by_public_verification_entrypoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
-) -> None:
-    backup_dir = _make_fake_backup(tmp_path)
-    verifier = EncryptedBackupVerifier(
-        VerificationConfig(device_udid="00008110-001234567890001E")
-    )
 
-    def fail_cache_key(*_args, **_kwargs):
-        raise PermissionError("cache metadata denied")
-
-    monkeypatch.setattr(verifier, "_audit_cache_key", fail_cache_key)
-    with pytest.raises(VerificationError, match=r"payload audit failed \(PermissionError\)"):
-        getattr(verifier, entrypoint)(backup_dir)
-
-
-def test_audit_cache_keeps_receipt_validation_before_cache_reuse(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    backup_dir = _make_fake_backup(tmp_path)
-    verifier = EncryptedBackupVerifier(
-        VerificationConfig(device_udid="00008110-001234567890001E")
-    )
-    audits = 0
-
-    def audit(_backup, _path):
-        nonlocal audits
-        audits += 1
-        return 0, 0, "test audit"
-
+def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import contextmanager
-    @contextmanager
-    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
-        yield object()
-
-    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(verifier, "_audit_payload", audit)
-    verifier.verify(backup_dir)
-    verifier.verify(backup_dir)
-    assert audits == 1
-    _write_completion_marker(backup_dir, writer_exit=1)
-    with pytest.raises(VerificationError, match="backup writer did not exit cleanly"):
-        verifier.verify(backup_dir)
-    assert audits == 1
-
-
-def test_audit_cache_evicts_oldest_entry_at_32_entries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    verifier = EncryptedBackupVerifier(
-        VerificationConfig(device_udid="00008110-001234567890001E")
-    )
-    for index in range(32):
-        key = (str(index), "manifest", "metadata", "payload", False, "device", "root")
-        verifier._audit_cache[key] = VerificationEvidence(
-            level=VerificationLevel.PAYLOAD_AUDIT,
-            verified_at=datetime.now(timezone.utc),
-            file_count=1,
-            manifest_ok=True,
-        )
-    oldest = next(iter(verifier._audit_cache))
-    backup_dir = _make_fake_backup(tmp_path)
-    monkeypatch.setattr(
-        verifier, "_audit_cache_key",
-        lambda *_args, **_kwargs: ("new", "manifest", "metadata", "payload", False, "device", "root"),
-    )
-    monkeypatch.setattr(verifier, "_open_candidate", lambda *_args, **_kwargs: pytest.fail("expected cache miss audit context only"))
-    monkeypatch.setattr(verifier, "_audit_payload", lambda *_args: (1, 0, "ok"))
-    # Use a context manager compatible with _open_candidate.
-    from contextlib import nullcontext
-    monkeypatch.setattr(verifier, "_open_candidate", lambda *_args, **_kwargs: nullcontext(object()))
-    verifier.verify_candidate(backup_dir)
-    assert len(verifier._audit_cache) == 32
-    assert oldest not in verifier._audit_cache
-
-
-
-def test_audit_cache_key_normalizes_device_udid_case(tmp_path: Path) -> None:
-    backup = _make_fake_backup(tmp_path)
-    verifier = EncryptedBackupVerifier(
-        VerificationConfig(device_udid="00008110-001234567890001E")
-    )
-    upper = verifier._audit_cache_key(
-        backup, require_receipt=True, device_udid="00008110-001234567890001E"
-    )
-    lower = verifier._audit_cache_key(
-        backup, require_receipt=True, device_udid="00008110-001234567890001e"
-    )
-    assert upper == lower
-
-
-def test_payload_audit_count_across_receipt_and_generation_marker_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from contextlib import contextmanager
-
-    backup = _make_fake_backup(tmp_path)
-    (backup / ".backup-complete.json").unlink()
-    verifier = EncryptedBackupVerifier(
-        VerificationConfig(device_udid="00008110-001234567890001E")
-    )
-    calls = 0
-
-    @contextmanager
-    def open_candidate(_path, _device_udid=None, **_kwargs):
-        yield object()
-
-    def audit(_backup, _path):
-        nonlocal calls
-        calls += 1
-        return 2, 10, "ok"
-
-    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(verifier, "_audit_payload", audit)
-
-    verifier.verify_candidate(backup)
+    backup = tmp_path / "payload-mutation"; backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest")
+    payload_dir = backup / "aa"; payload_dir.mkdir()
+    payload = payload_dir / ("aa" + "1" * 38); payload.write_bytes(b"valid")
     _write_completion_marker(backup)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None): yield object()
+    def audit(_backup, _path):
+        if payload.stat().st_size != 5: raise VerificationError("payload plaintext size mismatch")
+        return 1, 5, "ok"
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
     verifier.verify(backup)
-    verifier.verify(backup)
-    (backup / ".iphone-backup-generation.json").write_text("generation marker")
-    verifier.verify(backup)
-    verifier.verify(backup)
+    payload.write_bytes(b"changed-size")
+    with pytest.raises(VerificationError, match="payload plaintext size mismatch"): verifier.verify(backup)
 
-    # Candidate evidence, receipt-backed evidence before marker publication,
-    # and accepted evidence after marker publication: no repeated audit within
-    # either stable publication state.
-    assert calls == 3
+
+def test_verify_on_receiptless_directory_fails(tmp_path: Path) -> None:
+    backup = _make_fake_backup(tmp_path); (backup / ".backup-complete.json").unlink()
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="no completion receipt"): verifier.verify(backup)
+
+
+@pytest.mark.parametrize("operation", ["fstat", "read"])
+def test_receipt_io_oserror_is_normalized_to_verification_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    import iphone_backup.verification as verification_module
+    backup = _make_fake_backup(tmp_path)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    receipt_fds=set(); original_open=os.open; original_fstat=os.fstat; original_read=os.read
+    def tracked_open(path, flags, *args, **kwargs):
+        fd=original_open(path,flags,*args,**kwargs)
+        if str(path).endswith(".backup-complete.json"): receipt_fds.add(fd)
+        return fd
+    def failing_fstat(fd):
+        if operation=="fstat" and fd in receipt_fds: raise PermissionError("receipt fstat denied")
+        return original_fstat(fd)
+    def failing_read(fd,size):
+        if operation=="read" and fd in receipt_fds: raise PermissionError("receipt read denied")
+        return original_read(fd,size)
+    monkeypatch.setattr(verification_module.os,"open",tracked_open)
+    monkeypatch.setattr(verification_module.os,"fstat",failing_fstat)
+    monkeypatch.setattr(verification_module.os,"read",failing_read)
+    with pytest.raises(VerificationError, match="completion receipt cannot"): verifier.verify(backup)
+
+
+def test_metadata_stat_oserror_is_normalized_by_verify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backup=_make_fake_backup(tmp_path)
+    verifier=EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    original_lstat=Path.lstat
+    def fail_status_metadata(path):
+        if path==backup/"Status.plist": raise PermissionError("metadata stat denied")
+        return original_lstat(path)
+    monkeypatch.setattr(Path,"lstat",fail_status_metadata)
+    with pytest.raises(VerificationError,match="cannot inspect backup metadata: Status.plist"): verifier.verify(backup)
+
+
+def test_hash_directory_symlink_swap_is_rejected_by_descriptor_inventory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    import iphone_backup.verification as verification_module
+    backup=tmp_path/"pinned-inventory"; backup.mkdir()
+    hash_dir=backup/"aa"; hash_dir.mkdir()
+    outside=tmp_path/"outside"; outside.mkdir()
+    verifier=EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    @contextmanager
+    def open_candidate(_path,_device_udid=None): yield SimpleNamespace(iter_entries=lambda: iter(()))
+    monkeypatch.setattr(verifier,"_open_candidate",open_candidate)
+    original_open=os.open; swapped=False
+    def swap_then_open(path,flags,*args,**kwargs):
+        nonlocal swapped
+        if path=="aa" and kwargs.get("dir_fd") is not None and not swapped:
+            hash_dir.rmdir(); hash_dir.symlink_to(outside,target_is_directory=True); swapped=True
+        return original_open(path,flags,*args,**kwargs)
+    monkeypatch.setattr(verification_module.os,"open",swap_then_open)
+    with pytest.raises(VerificationError,match="payload hash directory"):
+        verifier._audit_payload(SimpleNamespace(iter_entries=lambda: iter(())),backup)
+    assert swapped
