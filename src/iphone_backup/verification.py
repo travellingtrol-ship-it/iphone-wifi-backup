@@ -499,9 +499,16 @@ class EncryptedBackupVerifier:
         try:
             if encrypted:
                 decrypted = backup.keybag.decrypt(raw, getattr(entry, "encryption_key", b""))
-                from cryptography.hazmat.primitives import padding
-                unpadder = padding.PKCS7(128).unpadder()
-                plaintext = unpadder.update(decrypted) + unpadder.finalize()
+                if not decrypted or len(decrypted) % 16:
+                    raise ValueError("decrypted payload is not block-aligned")
+                padding_size = decrypted[-1]
+                if (
+                    padding_size < 1
+                    or padding_size > 16
+                    or decrypted[-padding_size:] != bytes([padding_size]) * padding_size
+                ):
+                    raise ValueError("decrypted payload has invalid PKCS7 padding")
+                plaintext = decrypted[:-padding_size]
             else:
                 plaintext = raw
         except Exception as exc:
