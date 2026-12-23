@@ -1435,7 +1435,9 @@ def test_inherited_receipt_unlink_stays_pinned_during_candidate_symlink_swap(
     config = make_config(tmp_path)
     runner = make_runner(config)
     first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    runner.transaction_manager.clock = lambda: first
     assert runner.run_once(first).startswith("backup-complete:A")
+    runner.transaction_manager.clock = lambda: first + timedelta(days=5)
     assert runner.run_once(first + timedelta(days=5)).startswith("backup-complete:B")
 
     outside = tmp_path / "outside"
