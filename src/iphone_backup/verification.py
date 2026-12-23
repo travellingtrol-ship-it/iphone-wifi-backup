@@ -204,7 +204,10 @@ class EncryptedBackupVerifier:
             raw = b"".join(chunks)
         finally:
             if fd >= 0:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
         try:
             marker = json.loads(raw.decode("utf-8"))
@@ -274,7 +277,10 @@ class EncryptedBackupVerifier:
             raise VerificationError("backup Manifest.db is unreadable") from exc
         finally:
             if manifest_fd >= 0:
-                os.close(manifest_fd)
+                try:
+                    os.close(manifest_fd)
+                except OSError:
+                    pass
 
     @contextmanager
     def _open_candidate(
