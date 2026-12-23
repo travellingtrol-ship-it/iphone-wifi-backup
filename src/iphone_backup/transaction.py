@@ -58,7 +58,6 @@ def current_boot_id() -> str | None:
 
 
 _VERIFIED_LEVELS = {
-    VerificationLevel.ENCRYPTED_MANIFEST,
     VerificationLevel.PAYLOAD_AUDIT,
     VerificationLevel.PHYSICAL_RESTORE,
 }
@@ -231,6 +230,50 @@ class TransactionManager:
             or actual.level != marker.verification.level
         ):
             self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
+
+    def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
+        """Prove the non-target A/B slot remains a restore-ready fallback."""
+        other_slot = Slot.B if tx.slot is Slot.A else Slot.A
+        fallback_value = str(self.root / f"Backup-{other_slot.value}" / tx.device_udid)
+        if not self._exists(fallback_value):
+            if tx.previous_uuid is None and not self._exists(tx.active_path):
+                return
+            self._operator(
+                tx,
+                f"non-target fallback slot {other_slot.value} is missing; refusing to replace the target slot",
+            )
+        try:
+            marker = self._marker(fallback_value)
+        except NeedsOperatorError as exc:
+            self._operator(tx, f"non-target fallback slot {other_slot.value} has no valid generation marker: {exc}")
+        if (
+            marker.slot is not other_slot
+            or marker.device_udid.casefold() != tx.device_udid.casefold()
+            or marker.verification.level not in _VERIFIED_LEVELS
+            or not marker.verification.manifest_ok
+            or marker.durability is None
+        ):
+            self._operator(
+                tx,
+                f"non-target fallback slot {other_slot.value} is not recorded as PAYLOAD_AUDIT restore-ready",
+            )
+        try:
+            actual = self.verification_runner(self._path(fallback_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            self._operator(
+                tx,
+                f"non-target fallback slot {other_slot.value} failed full payload verification: {exc}",
+            )
+        if (
+            not isinstance(actual, VerificationEvidence)
+            or actual.level not in _VERIFIED_LEVELS
+            or not actual.manifest_ok
+            or actual.file_count != marker.verification.file_count
+        ):
+            self._operator(
+                tx,
+                f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification",
+            )
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
         def transform(state: PersistentState) -> PersistentState:
@@ -487,6 +530,7 @@ class TransactionManager:
         self._validate_storage()
         candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
         self._verify_candidate(tx, tx.candidate_path)
+        self._verify_other_slot_fallback(tx)
         ready = replace(
             tx,
             phase=TransactionPhase.CANDIDATE_READY,
@@ -684,6 +728,7 @@ class TransactionManager:
     def _continue_forward(self, tx: TransactionRecord) -> str:
         while True:
             if tx.phase is TransactionPhase.SWAP_INTENT:
+                self._verify_other_slot_fallback(tx)
                 active = self._exists(tx.active_path)
                 staged = self._exists(tx.candidate_path)
                 parked = self._exists(tx.rollback_path)
@@ -770,6 +815,7 @@ class TransactionManager:
                     return self._continue_rollback(tx)
                 if tx.previous_uuid is not None:
                     self._verify_previous_generation(tx, tx.rollback_path)
+                self._verify_other_slot_fallback(tx)
                 now = self.clock()
                 if now.tzinfo is None or now.utcoffset() is None:
                     raise TransactionError("transaction clock must return a timezone-aware timestamp")
