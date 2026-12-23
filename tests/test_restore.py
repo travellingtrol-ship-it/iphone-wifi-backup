@@ -545,7 +545,7 @@ def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -
     with pytest.raises(RestoreError, match="lock could not be acquired safely"):
         restorer.restore(
             Slot.A,
-            expected_generation_uuid=generation_uuid(config, Slot.A),
+            expected_generation_uuid="not-used",
             target_udid="target-device",
             confirmed_target_udid="target-device",
             confirm_only_backup=True,
