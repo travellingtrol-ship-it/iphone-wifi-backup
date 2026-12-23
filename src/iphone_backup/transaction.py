@@ -160,10 +160,7 @@ class TransactionManager:
         if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
             self._operator(tx, f"candidate verification evidence changed at {path_value}")
         evidence = marker.verification
-        if not (
-            evidence.level is VerificationLevel.PAYLOAD_AUDIT
-            or (evidence.level is VerificationLevel.PHYSICAL_RESTORE and evidence.payload_audit_ok)
-        ) or not evidence.manifest_ok:
+        if not has_payload_audit_evidence(evidence):
             self._operator(tx, f"candidate lacks PAYLOAD_AUDIT verification at {path_value}")
         if require_durability and marker.durability is None:
             self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
