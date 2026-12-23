@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,7 +19,7 @@ class FakeGuard:
 
 def evidence(count=2):
     return VerificationEvidence(
-        level=VerificationLevel.ENCRYPTED_MANIFEST,
+        level=VerificationLevel.PAYLOAD_AUDIT,
         verified_at=datetime.now(timezone.utc),
         file_count=count,
         manifest_ok=True,
@@ -224,4 +225,18 @@ def test_adoption_rejects_receipt_with_mutated_manifest_digest(tmp_path: Path) -
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1"))
     adopter = LegacyGenerationAdopter(root, FakeGuard(), verifier.verify)
     with pytest.raises(AdoptionError, match=r"verification failed \(VerificationError\)"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+
+def test_adoption_rejects_encrypted_manifest_only_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    manifest_only = replace(
+        evidence(),
+        level=VerificationLevel.ENCRYPTED_MANIFEST,
+    )
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: manifest_only)
+    with pytest.raises(AdoptionError, match="lacks PAYLOAD_AUDIT"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
