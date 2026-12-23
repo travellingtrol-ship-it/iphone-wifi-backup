@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 from pathlib import Path
@@ -205,8 +206,6 @@ def test_status_stops_reporting_fallback_warning_after_explicit_clear(
     assert cli_module._status(config) == 0
     assert json.loads(capsys.readouterr().out)["last_fallback_warning"] == warning
 
-    store.update(lambda state: __import__("dataclasses").replace(
-        state, last_fallback_warning=None
-    ))
+    store.update(lambda state: replace(state, last_fallback_warning=None))
     assert cli_module._status(config) == 0
     assert json.loads(capsys.readouterr().out)["last_fallback_warning"] is None
