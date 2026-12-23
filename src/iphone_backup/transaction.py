@@ -266,9 +266,10 @@ class TransactionManager:
         if not isinstance(actual, VerificationEvidence) or not has_payload_audit_evidence(actual) or actual.file_count != marker.verification.file_count:
             note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
-        self.state_store.update(lambda state: replace(
-            state, last_fallback_warning=None
-        ))
+        if self.state_store.load().last_fallback_warning is not None:
+            self.state_store.update(lambda state: replace(
+                state, last_fallback_warning=None
+            ))
         return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
@@ -605,7 +606,15 @@ class TransactionManager:
                 raise NeedsOperatorError("unapplied swap has no recorded active predecessor")
             if not self._exists(tx.active_path) or self._exists(tx.rollback_path):
                 raise NeedsOperatorError("active predecessor is missing or swap state is ambiguous; refusing to abandon")
-            self._verify_previous_generation(tx, tx.active_path)
+            try:
+                self._verify_previous_generation(tx, tx.active_path)
+            except NeedsOperatorError:
+                # Preserve the original receipt-less diagnosis so this explicit
+                # abandonment action remains retryable after a transient audit failure.
+                latest = self._tx()
+                if latest.recovery_note != tx.recovery_note:
+                    self._persist(replace(latest, recovery_note=tx.recovery_note))
+                raise
             intent = replace(
                 tx,
                 phase=TransactionPhase.NEEDS_OPERATOR,
