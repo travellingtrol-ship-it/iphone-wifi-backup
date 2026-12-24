@@ -718,6 +718,7 @@ class BackupRunner:
                 scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone)
                 if now.astimezone(zone) < scheduled_start:
                     return "not-due"
+            self.transaction_manager.bootstrap_in_progress = bootstrap
             self._update_pending_slot(plan.slot)
 
             device = self.discovery.discover()
@@ -999,6 +1000,11 @@ class BackupRunner:
         except LowBatteryError as exc:
             self.logger.warning("backup postponed by battery monitor: %s", exc)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
+            if transaction_started and writer_stopped:
+                try:
+                    self._abort_preparing_if_safe(writer_stopped)
+                except Exception:
+                    self.logger.exception("could not clean up battery-postponed work-in-progress")
             self._record_attempt_failure(Slot(slot), str(exc))
             return "postponed-battery-low"
         except AdoptionError as exc:

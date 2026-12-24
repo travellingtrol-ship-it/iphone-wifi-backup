@@ -78,6 +78,7 @@ class TransactionManager:
         self.alert_on_fallback_warning = alert_on_fallback_warning
         self._fallback_alerted_transactions: set[str] = set()
         self._fallback_audit_memo: set[str] = set()
+        self.bootstrap_in_progress = False
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -233,6 +234,11 @@ class TransactionManager:
         other_slot = Slot.B if tx.slot is Slot.A else Slot.A
 
         def note_attention(reason: str) -> None:
+            if self.bootstrap_in_progress and "missing" in reason:
+                import logging
+                logging.getLogger("iphone_backup").info("bootstrap: non-target slot %s is not populated yet", other_slot.value)
+                self._fallback_audit_memo.add(tx.transaction_id)
+                return
             message = f"non-target slot {other_slot.value} needs attention: {reason}"
             self._persist(replace(tx, recovery_note=message))
             self._fallback_audit_memo.add(tx.transaction_id)
@@ -836,7 +842,7 @@ class TransactionManager:
                     else:
                         self._operator(tx, "ambiguous paths at SWAP_INTENT")
                 elif active or parked:
-                    if active and staged and not parked and tx.full_backup and tx.recovery_note and tx.recovery_note.startswith("target predecessor in slot "):
+                    if active and staged and not parked and tx.full_backup and tx.previous_uuid is None:
                         ensure_directory(self.root, Path(tx.quarantine_path).parent)
                         durable_rename(self.root, Path(tx.active_path), Path(tx.quarantine_path))
                         active = False
@@ -926,21 +932,22 @@ class TransactionManager:
                             scheduler.last_full_b_at,
                         ) if value is not None
                     )
+                    full_a = max(value for value in (now, scheduler.last_full_a_at) if value is not None) if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at
+                    full_b = max(value for value in (now, scheduler.last_full_b_at) if value is not None) if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at
                     scheduler = replace(
                         scheduler,
                         last_success_at=scheduler_time,
                         last_slot=tx.slot,
-                        last_full_a_at=(
-                            max(value for value in (now, scheduler.last_full_a_at) if value is not None)
-                            if tx.full_backup and tx.slot is Slot.A
-                            else scheduler.last_full_a_at
-                        ),
-                        last_full_b_at=(
-                            max(value for value in (now, scheduler.last_full_b_at) if value is not None)
-                            if tx.full_backup and tx.slot is Slot.B
-                            else scheduler.last_full_b_at
-                        ),
+                        last_full_a_at=full_a,
+                        last_full_b_at=full_b,
                         pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
+                        attempt_started_at=None,
+                        attempt_deadline_warned_at=None,
+                        full_prewarned_stages=(),
+                        last_attempt_failure_reason=None,
+                        attempt_failure_count=0,
+                        attempt_next_retry_at=None,
+                        bootstrap_completed_at=(scheduler.bootstrap_completed_at or scheduler_time) if full_a is not None and full_b is not None else scheduler.bootstrap_completed_at,
                     )
                     return PersistentState(
                         revision=state.revision,
