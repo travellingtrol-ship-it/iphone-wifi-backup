@@ -76,8 +76,6 @@ class TransactionManager:
         self.verification_runner = verification_runner
         self.clock = clock
         self.alert_on_fallback_warning = alert_on_fallback_warning
-        self._fallback_alerted_transactions: set[str] = set()
-        self._fallback_audit_memo: set[str] = set()
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -228,18 +226,15 @@ class TransactionManager:
 
     def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
         """Verify the non-target slot, but never let a damaged fallback block replacement."""
-        if tx.transaction_id in self._fallback_audit_memo:
-            return
         other_slot = Slot.B if tx.slot is Slot.A else Slot.A
 
         def note_attention(reason: str) -> None:
-            message = f"non-target slot {other_slot.value} needs attention: {reason}"
-            self._persist(replace(tx, recovery_note=message))
-            self._fallback_audit_memo.add(tx.transaction_id)
-            if self.alert_on_fallback_warning is not None and tx.transaction_id not in self._fallback_alerted_transactions:
-                self._fallback_alerted_transactions.add(tx.transaction_id)
+            self._persist(replace(tx, recovery_note=f"non-target slot {other_slot.value} needs attention: {reason}"))
+            if self.alert_on_fallback_warning is not None:
                 try:
-                    self.alert_on_fallback_warning(message)
+                    self.alert_on_fallback_warning(
+                        f"non-target slot {other_slot.value} needs attention: {reason}"
+                    )
                 except Exception as exc:
                     import logging
                     logging.getLogger("iphone_backup").exception(
@@ -277,9 +272,7 @@ class TransactionManager:
         if not isinstance(actual, VerificationEvidence) or not has_payload_audit_evidence(actual) or actual.file_count != marker.verification.file_count:
             note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
             return
-        self._fallback_audit_memo.add(tx.transaction_id)
-        warning = self.state_store.load().last_fallback_warning
-        if warning is not None and warning.startswith(f"non-target slot {other_slot.value} "):
+        if self.state_store.load().last_fallback_warning is not None:
             self.state_store.update(
                 lambda state: replace(state, last_fallback_warning=None),
                 clear_fallback_warning=True,
@@ -500,8 +493,6 @@ class TransactionManager:
                 last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
-        self._fallback_alerted_transactions.discard(tx.transaction_id)
-        self._fallback_audit_memo.discard(tx.transaction_id)
         return "aborted"
 
     def register_candidate(self, tx: TransactionRecord) -> None:
@@ -523,17 +514,10 @@ class TransactionManager:
         )
         if self._exists(tx.active_path):
             if tx.previous_uuid is None:
-                if not tx.full_backup:
-                    raise TransactionError("damaged target predecessor requires a full replacement")
-                warning = f"target predecessor in slot {tx.slot.value} could not be adopted; preserving it in quarantine and installing a full replacement"
-                tx = replace(tx, recovery_note=warning)
-                self._persist(tx)
-                if self.alert_on_fallback_warning is not None:
-                    self.alert_on_fallback_warning(warning)
-            else:
-                previous_marker = self._assert_previous(tx, tx.active_path)
-                if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
-                    raise TransactionError("candidate and previous generation device identities differ")
+                raise TransactionError("active generation exists but transaction has no previous UUID")
+            previous_marker = self._assert_previous(tx, tx.active_path)
+            if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
+                raise TransactionError("candidate and previous generation device identities differ")
         elif tx.previous_uuid is not None:
             raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
@@ -663,21 +647,20 @@ class TransactionManager:
                         )
                 self._delete_generation_tree(candidate_path, intent.candidate_uuid, intent.slot)
             else:
-                if candidate_path.parent.exists():
-                    try:
-                        parent_fd = self._open_parent_for_generation(candidate_path.parent)
-                    except (OSError, StorageOperationError) as exc:
-                        raise NeedsOperatorError(
-                            f"cannot confirm absent candidate parent durability: {exc}"
-                        ) from exc
-                    try:
-                        os.fsync(parent_fd)
-                    except OSError as exc:
-                        raise NeedsOperatorError(
-                            f"cannot durably sync absent candidate parent: {exc}"
-                        ) from exc
-                    finally:
-                        os.close(parent_fd)
+                try:
+                    parent_fd = self._open_parent_for_generation(candidate_path.parent)
+                except (OSError, StorageOperationError) as exc:
+                    raise NeedsOperatorError(
+                        f"cannot confirm absent candidate parent durability: {exc}"
+                    ) from exc
+                try:
+                    os.fsync(parent_fd)
+                except OSError as exc:
+                    raise NeedsOperatorError(
+                        f"cannot durably sync absent candidate parent: {exc}"
+                    ) from exc
+                finally:
+                    os.close(parent_fd)
             self.state_store.update(lambda state: PersistentState(
                 revision=state.revision, scheduler=state.scheduler, transaction=None,
                 last_storage_alert_at=state.last_storage_alert_at,
@@ -685,8 +668,6 @@ class TransactionManager:
                 pending_settings_audit=state.pending_settings_audit,
                 last_fallback_warning=state.last_fallback_warning,
             ))
-            self._fallback_alerted_transactions.discard(tx.transaction_id)
-            self._fallback_audit_memo.discard(tx.transaction_id)
             return "unapplied-swap-abandoned"
 
         if action == "resume":
@@ -707,8 +688,8 @@ class TransactionManager:
                 raise TransactionError("a committed generation cannot be rolled back")
             if tx.recovery_note == "abandonment in progress" and not self._exists(tx.candidate_path):
                 raise NeedsOperatorError(
-                    "Abandonment is already in progress. Retry the abandon-unapplied-swap action "
-                    "to finish safely before attempting any rollback."
+                    "an interruption abandoned removal is in progress; re-run resolve with "
+                    "action abandon-unapplied-swap to finish it before rolling back"
                 )
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("no previous generation exists to restore safely")
@@ -816,7 +797,6 @@ class TransactionManager:
         while True:
             if tx.phase is TransactionPhase.SWAP_INTENT:
                 self._verify_other_slot_fallback(tx)
-                tx = self._tx()
                 active = self._exists(tx.active_path)
                 staged = self._exists(tx.candidate_path)
                 parked = self._exists(tx.rollback_path)
@@ -844,17 +824,12 @@ class TransactionManager:
                     else:
                         self._operator(tx, "ambiguous paths at SWAP_INTENT")
                 elif active or parked:
-                    if active and staged and not parked and tx.full_backup and tx.recovery_note and tx.recovery_note.startswith("target predecessor in slot "):
-                        ensure_directory(self.root, Path(tx.quarantine_path).parent)
-                        durable_rename(self.root, Path(tx.active_path), Path(tx.quarantine_path))
-                        active = False
-                    elif active and not staged:
+                    if active and not staged:
                         self._assert_candidate(tx, tx.active_path)
                         self._sync_visible_rename(tx.candidate_path, tx.active_path)
                         tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                         continue
-                    else:
-                        self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
+                    self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
                 tx = self._phase(tx, TransactionPhase.OLD_PARKED)
                 continue
 
@@ -909,7 +884,6 @@ class TransactionManager:
                 if tx.previous_uuid is not None:
                     self._verify_previous_generation(tx, tx.rollback_path)
                 self._verify_other_slot_fallback(tx)
-                tx = self._tx()
                 now = self.clock()
                 if now.tzinfo is None or now.utcoffset() is None:
                     raise TransactionError("transaction clock must return a timezone-aware timestamp")
@@ -1280,6 +1254,4 @@ class TransactionManager:
             last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
-        self._fallback_alerted_transactions.discard(tx.transaction_id)
-        self._fallback_audit_memo.discard(tx.transaction_id)
         return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"

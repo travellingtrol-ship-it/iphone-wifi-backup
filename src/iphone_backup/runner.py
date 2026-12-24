@@ -593,8 +593,9 @@ class BackupRunner:
             if self.state_store.has_persisted_state():
                 try:
                     self.alerts.full_backup_age_alert(now)
+                    self.alerts.no_verified_backup_alert(now)
                 except Exception:
-                    self.logger.exception("could not evaluate or deliver the overdue full-backup alert")
+                    self.logger.exception("could not evaluate or deliver backup-age alerts")
             self.storage_guard.validate()
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
             interrupted = self._recover_interrupted_preparing()
@@ -621,6 +622,32 @@ class BackupRunner:
             for channel_result in alert_results:
                 if not channel_result.delivered:
                     self.logger.error("alert delivery failed for channel %s", channel_result.channel)
+            state = self.state_store.load()
+            tx = state.transaction
+            if tx is not None and tx.phase is TransactionPhase.NEEDS_OPERATOR:
+                self.alerts.send_typed_alert("needs_operator", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                    "iPhone backup needs operator action",
+                    f"Transaction {tx.transaction_id} requires operator attention: {tx.recovery_note or 'reason unavailable'}.",
+                    5,
+                ), now)
+            if state.pending_settings_audit is not None and now - state.pending_settings_audit.captured_at > timedelta(hours=24):
+                self.alerts.send_typed_alert("settings_audit_pending", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                    "iPhone backup settings audit is pending",
+                    f"Settings audit for generation {state.pending_settings_audit.generation_uuid} has been pending for more than 24 hours.",
+                    4,
+                ), now)
+            if not self.notifications_configured:
+                self.alerts.send_typed_alert("notifications_missing", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                    "iPhone backup notifications are not configured",
+                    "Configure both email and iPhone push channels to receive backup safety alerts.",
+                    4,
+                ), now)
+            if state.scheduler.attempt_failure_count >= self.config.retry_backoff_alert_after:
+                self.alerts.send_typed_alert("repeated_failure", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                    "Repeated iPhone backup attempts need attention",
+                    f"{state.scheduler.attempt_failure_count} consecutive attempts have been postponed or unsuccessful. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}.",
+                    4,
+                ), now)
             if not storage.proceed:
                 self.logger.warning("backup postponed: %s", storage.reason)
                 return "postponed-low-space"
@@ -647,13 +674,17 @@ class BackupRunner:
             previous_uuid = None
             previous_full_backup = None
             if self._path_exists(active_path):
-                previous_marker = self.adopter.adopt(
-                    active_path,
-                    slot=plan.slot,
-                    device_udid=device_udid,
-                )
-                previous_uuid = previous_marker.generation_uuid
-                previous_full_backup = previous_marker.full_backup
+                try:
+                    previous_marker = self.adopter.adopt(
+                        active_path,
+                        slot=plan.slot,
+                        device_udid=device_udid,
+                    )
+                except AdoptionError as exc:
+                    self.logger.warning("target predecessor in slot %s is damaged; a full replacement will be staged: %s", plan.slot.value, exc)
+                else:
+                    previous_uuid = previous_marker.generation_uuid
+                    previous_full_backup = previous_marker.full_backup
 
             # An adopted legacy generation with unknown full/incremental lineage
             # is not a safe incremental base; force a full replacement.
