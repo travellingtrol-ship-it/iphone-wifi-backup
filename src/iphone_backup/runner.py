@@ -740,6 +740,12 @@ class BackupRunner:
             except BatteryReadError:
                 device_batteries = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
 
+            if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
+                reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
+                self._notify_battery_postponed(plan.slot, reason)
+                self._record_attempt_failure(plan.slot, f"battery low: {reason}")
+                return "postponed-battery-low"
+
             accepted_slots = self._accepted_slots()
             bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
             if bootstrap:
@@ -764,12 +770,6 @@ class BackupRunner:
 
             if not bootstrap and scheduled_start is not None and now.astimezone(zone) < scheduled_start:
                 return "not-due"
-            if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
-                reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
-                self._notify_battery_postponed(plan.slot, reason)
-                self._record_attempt_failure(plan.slot, f"battery low: {reason}")
-                return "postponed-battery-low"
-
             slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
             ensure_directory(self.config.backup_root, slot_root)
             active_path = resolve_device_backup_path(
