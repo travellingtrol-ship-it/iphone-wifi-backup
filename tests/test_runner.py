@@ -423,7 +423,7 @@ def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
     runner.settings_inventory.inventory = inventory
     runner.state_store.save(
         PersistentState(
-            scheduler=SchedulerState(last_success_at=now, last_slot=Slot.A),
+            scheduler=SchedulerState(last_success_at=now, last_slot=Slot.A, bootstrap_completed_at=now),
             pending_settings_audit=PendingSettingsAudit(
                 generation_uuid=generation,
                 active_path=str(active),
@@ -519,7 +519,14 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
-    runner.state_store.save(PersistentState(), expected_revision=None)
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
+    runner.state_store.save(PersistentState(scheduler=SchedulerState(
+        last_success_at=now - timedelta(days=6),
+        last_full_a_at=now - timedelta(days=20),
+        last_full_b_at=now - timedelta(days=15),
+        last_slot=Slot.B,
+        bootstrap_completed_at=now - timedelta(days=20),
+    )), expected_revision=None)
 
     active = config.backup_root / "Backup-A" / config.device_udid
     active.mkdir(parents=True)
@@ -540,7 +547,6 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
         }),
         encoding="utf-8",
     )
-    now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     write_marker(
         active,
         GenerationMarker(
@@ -705,6 +711,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
                 last_full_a_at=now - timedelta(days=20),
                 last_full_b_at=now - timedelta(days=15),
                 last_slot=Slot.B,
+                bootstrap_completed_at=now - timedelta(days=20),
             )
         ),
         expected_revision=None,

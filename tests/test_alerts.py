@@ -37,7 +37,7 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
 
 def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.json")
-    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
     store.save(PersistentState(
         scheduler=SchedulerState(
@@ -59,7 +59,7 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
 ) -> None:
     store = StateStore(tmp_path / "state.json")
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
-    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
     store.save(PersistentState(
         scheduler=SchedulerState(
             last_success_at=old,
@@ -129,7 +129,7 @@ def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> Non
     assert [item.channel for item in first if item is not None] == ["email", "iphone"]
     assert [item.channel for item in second] == ["iphone"]
     assert dispatcher.calls == [{"email", "iphone"}, {"iphone"}]
-    assert alerts._channels_due_today(now) == {"iphone"}
+    assert alerts._type_channels_due_today("maintenance", now) == {"iphone"}
 
 
 def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:

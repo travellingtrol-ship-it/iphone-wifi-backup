@@ -38,8 +38,8 @@ def test_storage_assessment_reports_condition_independent_of_delivery_throttle()
 
 def test_full_backup_alert_after_ten_days() -> None:
     state = PersistentState(scheduler=SchedulerState(
-        last_success_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
-        last_full_a_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+        last_success_at=datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc),
+        last_full_a_at=datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc),
     ))
     result = assess_full_backup_age(state, now(), "Europe/Brussels")
     assert result.overdue
