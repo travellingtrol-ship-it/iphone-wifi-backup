@@ -14,7 +14,7 @@ class SchedulerPolicy:
     backup_interval: timedelta = timedelta(days=5)
     full_interval_months: int = 3
     full_stagger: timedelta = timedelta(days=5)
-    full_backup_alert_after: timedelta = timedelta(days=10)
+    full_backup_alert_after: timedelta = timedelta(days=14)
 
     def __post_init__(self) -> None:
         if self.backup_interval.total_seconds() <= 0:
