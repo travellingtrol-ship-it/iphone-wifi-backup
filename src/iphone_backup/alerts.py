@@ -113,29 +113,57 @@ class AlertService:
         return self.state_store.path.with_name("alert-quota.json")
 
     def _type_deliveries(self) -> dict[str, dict[str, datetime]]:
+        path = self._alert_quota_path()
         try:
-            raw = json.loads(self._alert_quota_path().read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"alert quota state cannot be read: {exc}") from exc
+            parent_fd = open_directory_nofollow(path.parent)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("alert quota state directory cannot be opened safely") from exc
+        try:
+            try:
+                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return {}
+            except OSError as exc:
+                raise RuntimeError("alert quota state cannot be inspected safely") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("alert quota state must be a single-link regular file")
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(path.name, flags, dir_fd=parent_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise RuntimeError("alert quota state changed while opening")
+                    raw_bytes = stream.read(65537)
+                if len(raw_bytes) > 65536:
+                    raise RuntimeError("alert quota state exceeds its size limit")
+                raw = json.loads(raw_bytes.decode("utf-8"))
+            except RuntimeError:
+                raise
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("alert quota state cannot be read safely") from exc
+        finally:
+            os.close(parent_fd)
         if not isinstance(raw, dict) or raw.get("schema_version") != 1:
             raise RuntimeError("alert quota state has an unsupported schema")
-        result = {}
-        for kind, channels in raw.items():
-            if kind == "schema_version":
+        result: dict[str, dict[str, datetime]] = {}
+        for alert_type, channels in raw.items():
+            if alert_type == "schema_version":
                 continue
-            if not isinstance(kind, str) or not isinstance(channels, dict):
+            if not isinstance(alert_type, str) or not isinstance(channels, dict):
                 raise RuntimeError("alert quota record is malformed")
-            parsed = {}
+            parsed: dict[str, datetime] = {}
             for channel, value in channels.items():
                 if channel not in {"email", "iphone"} or not isinstance(value, str):
                     raise RuntimeError("alert quota channel record is malformed")
-                stamp = datetime.fromisoformat(value)
+                try:
+                    stamp = datetime.fromisoformat(value)
+                except ValueError as exc:
+                    raise RuntimeError("alert quota timestamp is malformed") from exc
                 if stamp.tzinfo is None or stamp.utcoffset() is None:
                     raise RuntimeError("alert quota timestamp lacks timezone")
                 parsed[channel] = stamp
-            result[kind] = parsed
+            result[alert_type] = parsed
         return result
 
     def _type_channels_due_today(self, alert_type: str, now: datetime) -> set[str]:

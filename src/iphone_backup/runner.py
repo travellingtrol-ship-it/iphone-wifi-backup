@@ -748,7 +748,10 @@ class BackupRunner:
                 zone = ZoneInfo(self.config.timezone_name)
                 scheduled_full_start = datetime.combine(plan.due_at.astimezone(zone).date(), time(2, 0), tzinfo=zone)
                 seconds_until_full = (scheduled_full_start - now.astimezone(zone)).total_seconds()
-                for stage, seconds in (("6h", 21600), ("3h", 10800), ("15m", 900)):
+                stage_labels = {6.0: "6h", 3.0: "3h", 0.25: "15m"}
+                for hours in self.config.full_prewarning_stages_hours:
+                    stage = stage_labels[hours]
+                    seconds = int(hours * 3600)
                     scheduler_now = self.state_store.load().scheduler
                     if 0 < seconds_until_full <= seconds and stage not in scheduler_now.full_prewarned_stages:
                         if not (device_batteries.laptop.charging is True and device_batteries.phone.charging is True):

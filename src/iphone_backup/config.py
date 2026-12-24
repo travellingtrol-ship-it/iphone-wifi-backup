@@ -278,8 +278,8 @@ class BackupConfig:
         if backoff_max < backoff_base:
             raise ConfigurationError("retry_backoff_max_seconds must be >= retry_backoff_base_seconds")
         stages = schedule.get("full_prewarning_stages_hours", [6, 3, 0.25])
-        if not isinstance(stages, list) or not stages or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x <= 0 for x in stages):
-            raise ConfigurationError("full_prewarning_stages_hours must be a list of positive numbers")
+        if not isinstance(stages, list) or not stages or any(isinstance(x, bool) or not isinstance(x, (int, float)) or float(x) not in {6.0, 3.0, 0.25} for x in stages) or len({float(x) for x in stages}) != len(stages):
+            raise ConfigurationError("full_prewarning_stages_hours must contain unique values from 6, 3 and 0.25")
 
         return cls(
             device_udid=udid,
