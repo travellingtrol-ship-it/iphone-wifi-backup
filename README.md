@@ -159,3 +159,32 @@ restore degradation is limited to expected slot inspection, marker, verification
 storage and filesystem errors; unexpected exceptions abort the listing rather
 than being misreported as an unavailable slot. When only one accepted backup
 exists, use `--confirm-only-backup` explicitly before restoring it.
+
+
+### Battery, scheduling and retry safeguards
+
+The systemd timer checks for work every five minutes. A full backup is scheduled at
+02:00 local time on its due date. Full A refreshes follow a three-calendar-month
+interval; full B follows A by five days. A full-backup overdue alert has a
+fourteen-day grace period after the staggered due date. Before a scheduled full
+backup, the runner can issue 6-hour, 3-hour and 15-minute power reminders.
+
+Laptop and iPhone start floors default to 30%; transfer floors default to 20%.
+A device connected to power is exempt from its percentage floor. Battery
+telemetry is checked before starting and periodically during the transfer. If
+either device drops below its transfer floor, the writer is stopped and the
+candidate remains work in progress.
+
+An unfinished attempt is tracked separately from accepted-backup history. The
+default attempt deadline is 48 hours, with repeat warnings no more than once
+every 24 hours. Retry delays start at 60 seconds, double after each unsuccessful
+or postponed attempt, and cap at one hour. Ten consecutive unsuccessful or
+postponed attempts trigger a repeated-failure alert. A successful transaction
+commit clears the attempt counters and retry deadline.
+
+Alert delivery quotas are stored per alert type and per channel in
+`alert-quota.json`; a failed channel can be retried without resending to a
+channel that succeeded. Fallback-warning alerts intentionally bypass the shared
+daily quota. The runner appends the `pymobiledevice3` stdout/stderr stream to
+`pymobiledevice3.log` in the state directory. A separate alert is raised when
+no successful verified backup has been recorded for more than ten days.
