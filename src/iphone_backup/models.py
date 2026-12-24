@@ -326,13 +326,20 @@ class SchedulerState:
     last_full_b_at: datetime | None = None
     last_slot: Slot = Slot.B
     pending_slot: Slot | None = None
+    attempt_started_at: datetime | None = None
+    attempt_deadline_warned_at: datetime | None = None
+    full_prewarned_stages: tuple[str, ...] = ()
+    bootstrap_completed_at: datetime | None = None
+    last_attempt_failure_reason: str | None = None
+    attempt_failure_count: int = 0
+    attempt_next_retry_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.last_slot, Slot):
             raise ModelError("last_slot must be a Slot")
         if self.pending_slot is not None and not isinstance(self.pending_slot, Slot):
             raise ModelError("pending_slot must be a Slot or null")
-        for name in ("last_success_at", "last_full_a_at", "last_full_b_at"):
+        for name in ("last_success_at", "last_full_a_at", "last_full_b_at", "attempt_started_at", "attempt_deadline_warned_at", "bootstrap_completed_at", "attempt_next_retry_at"):
             value = getattr(self, name)
             if value is not None and (
                 not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
@@ -343,6 +350,12 @@ class SchedulerState:
                 value = getattr(self, name)
                 if value is not None and value > self.last_success_at:
                     raise ModelError(f"{name} cannot be later than last_success_at")
+        if not isinstance(self.full_prewarned_stages, tuple) or any(x not in {"6h", "3h", "15m"} for x in self.full_prewarned_stages):
+            raise ModelError("full_prewarned_stages must contain only 6h, 3h or 15m")
+        if self.last_attempt_failure_reason is not None and not isinstance(self.last_attempt_failure_reason, str):
+            raise ModelError("last_attempt_failure_reason must be text or null")
+        if not isinstance(self.attempt_failure_count, int) or isinstance(self.attempt_failure_count, bool) or self.attempt_failure_count < 0:
+            raise ModelError("attempt_failure_count must be a non-negative integer")
 
     def to_dict(self) -> dict[str, Any]:
         def iso(value: datetime | None) -> str | None:
@@ -353,22 +366,43 @@ class SchedulerState:
             "last_full_b_at": iso(self.last_full_b_at),
             "last_slot": self.last_slot.value,
             "pending_slot": self.pending_slot.value if self.pending_slot else None,
+            "attempt_started_at": iso(self.attempt_started_at),
+            "attempt_deadline_warned_at": iso(self.attempt_deadline_warned_at),
+            "full_prewarned_stages": list(self.full_prewarned_stages),
+            "bootstrap_completed_at": iso(self.bootstrap_completed_at),
+            "last_attempt_failure_reason": self.last_attempt_failure_reason,
+            "attempt_failure_count": self.attempt_failure_count,
+            "attempt_next_retry_at": iso(self.attempt_next_retry_at),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
-        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot"}, "scheduler")
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot", "attempt_started_at", "attempt_deadline_warned_at", "full_prewarned_stages", "bootstrap_completed_at", "last_attempt_failure_reason", "attempt_failure_count", "attempt_next_retry_at"}, "scheduler")
         try:
             last_slot = Slot(data.get("last_slot", "B"))
             pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
         except ValueError as exc:
             raise ModelError("invalid scheduler slot") from exc
+        stages = data.get("full_prewarned_stages", [])
+        if not isinstance(stages, list) or any(not isinstance(x, str) for x in stages):
+            raise ModelError("full_prewarned_stages must be a list of strings")
+        reason = data.get("last_attempt_failure_reason")
+        count = data.get("attempt_failure_count", 0)
+        if reason is not None and not isinstance(reason, str):
+            raise ModelError("last_attempt_failure_reason must be text or null")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ModelError("attempt_failure_count must be a non-negative integer")
         return cls(
             _aware_datetime(data.get("last_success_at"), "last_success_at"),
             _aware_datetime(data.get("last_full_a_at"), "last_full_a_at"),
             _aware_datetime(data.get("last_full_b_at"), "last_full_b_at"),
-            last_slot,
-            pending,
+            last_slot, pending,
+            _aware_datetime(data.get("attempt_started_at"), "attempt_started_at"),
+            _aware_datetime(data.get("attempt_deadline_warned_at"), "attempt_deadline_warned_at"),
+            tuple(stages),
+            _aware_datetime(data.get("bootstrap_completed_at"), "bootstrap_completed_at"),
+            reason, count,
+            _aware_datetime(data.get("attempt_next_retry_at"), "attempt_next_retry_at"),
         )
 
 
