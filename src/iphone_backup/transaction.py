@@ -523,10 +523,17 @@ class TransactionManager:
         )
         if self._exists(tx.active_path):
             if tx.previous_uuid is None:
-                raise TransactionError("active generation exists but transaction has no previous UUID")
-            previous_marker = self._assert_previous(tx, tx.active_path)
-            if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
-                raise TransactionError("candidate and previous generation device identities differ")
+                if not tx.full_backup:
+                    raise TransactionError("damaged target predecessor requires a full replacement")
+                warning = f"target predecessor in slot {tx.slot.value} could not be adopted; preserving it in quarantine and installing a full replacement"
+                tx = replace(tx, recovery_note=warning)
+                self._persist(tx)
+                if self.alert_on_fallback_warning is not None:
+                    self.alert_on_fallback_warning(warning)
+            else:
+                previous_marker = self._assert_previous(tx, tx.active_path)
+                if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
+                    raise TransactionError("candidate and previous generation device identities differ")
         elif tx.previous_uuid is not None:
             raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
@@ -837,12 +844,17 @@ class TransactionManager:
                     else:
                         self._operator(tx, "ambiguous paths at SWAP_INTENT")
                 elif active or parked:
-                    if active and not staged:
+                    if active and staged and not parked and tx.full_backup and tx.recovery_note and tx.recovery_note.startswith("target predecessor in slot "):
+                        ensure_directory(self.root, Path(tx.quarantine_path).parent)
+                        durable_rename(self.root, Path(tx.active_path), Path(tx.quarantine_path))
+                        active = False
+                    elif active and not staged:
                         self._assert_candidate(tx, tx.active_path)
                         self._sync_visible_rename(tx.candidate_path, tx.active_path)
                         tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                         continue
-                    self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
+                    else:
+                        self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
                 tx = self._phase(tx, TransactionPhase.OLD_PARKED)
                 continue
 
