@@ -49,11 +49,6 @@ def add_calendar_months(value: datetime, months: int) -> datetime:
 def next_slot(state: SchedulerState) -> Slot:
     if state.pending_slot is not None:
         return state.pending_slot
-    if state.bootstrap_completed_at is None:
-        if state.last_full_a_at is None:
-            return Slot.A
-        if state.last_full_b_at is None:
-            return Slot.B
     if state.last_full_a_at is None:
         return Slot.A
     return Slot.B if state.last_slot is Slot.A else Slot.A
@@ -106,18 +101,11 @@ def full_backup_overdue(
 ) -> bool:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("current time must be timezone-aware")
-    now = now.astimezone(timezone.utc)
-    if state.last_full_a_at is None:
+    full_times = [value for value in (state.last_full_a_at, state.last_full_b_at) if value is not None]
+    if not full_times:
         return True
-    due_times = [add_calendar_months(state.last_full_a_at, policy.full_interval_months)]
-    if state.last_full_b_at is None:
-        due_times.append(state.last_full_a_at + policy.full_stagger)
-    else:
-        b_due = state.last_full_a_at + policy.full_stagger
-        if state.last_full_b_at < b_due:
-            due_times.append(b_due)
-        due_times.append(add_calendar_months(state.last_full_b_at, policy.full_interval_months))
-    return now >= min(due_times) + policy.full_backup_alert_after
+    latest_full = max(full_times)
+    return now.astimezone(timezone.utc) - latest_full > policy.full_backup_alert_after
 
 
 def daily_alert_allowed(last_alert_at: datetime | None, now: datetime, timezone_name: str) -> bool:
