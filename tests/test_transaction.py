@@ -1310,6 +1310,7 @@ def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Pa
     )
     current = store.load().transaction
     assert current is not None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     after = store.load().transaction
     assert after is not None
@@ -1420,6 +1421,7 @@ def test_fallback_resolution_failure_is_attention_only(tmp_path: Path) -> None:
     (root / "Backup-B" / "other-device").mkdir()
     current = store.load().transaction
     assert current is not None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     after = store.load().transaction
     assert after is not None and after.phase is current.phase
@@ -1483,6 +1485,7 @@ def test_clean_fallback_recheck_explicitly_clears_persisted_warning(tmp_path: Pa
     store.update(lambda state: replace(state, last_fallback_warning=warning))
     current = store.load().transaction
     assert current is not None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     assert store.load().last_fallback_warning is None
 
@@ -1588,6 +1591,7 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
 
     current = store.load().transaction
     assert current is not None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     assert len(sent) == 1
     assert store.load().last_fallback_warning is not None
@@ -1595,6 +1599,7 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
     write_marker(fallback, original_marker)
     current = store.load().transaction
     assert current is not None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     assert len(sent) == 1
     assert store.load().last_fallback_warning is None
@@ -1609,6 +1614,7 @@ def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_p
         assert not (root/"Backup-B").exists()
     current=store.load().transaction
     assert current is not None and current.previous_uuid is None
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(current)
     warning=store.load().last_fallback_warning
     assert warning is not None and "non-target slot B needs attention" in warning
@@ -1619,6 +1625,7 @@ def test_successful_fallback_recheck_clears_warning_across_next_phase_change(tmp
     manager,store,_root,_tx=setup_transaction(tmp_path)
     current=store.load().transaction; assert current is not None
     manager._persist(replace(current,recovery_note="non-target slot B needs attention: stale warning"))
+    manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(store.load().transaction)
     assert store.load().last_fallback_warning is None
     clean_tx=store.load().transaction; assert clean_tx is not None and clean_tx.recovery_note is None

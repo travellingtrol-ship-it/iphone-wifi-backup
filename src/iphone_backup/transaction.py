@@ -705,7 +705,7 @@ class TransactionManager:
                 raise TransactionError("a committed generation cannot be rolled back")
             if tx.recovery_note == "abandonment in progress" and not self._exists(tx.candidate_path):
                 raise NeedsOperatorError(
-                    "Abandonment is already in progress. Re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
+                    "Abandonment is already in progress; re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
                 )
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("no previous generation exists to restore safely")

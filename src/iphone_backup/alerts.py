@@ -192,7 +192,8 @@ class AlertService:
         successful = {result.channel for result in results if result.delivered}
         if successful:
             self._record_type_delivery(alert_type, now, successful)
-            self._record_event(now, storage_due=storage_due, full_due=full_due)
+            if alert_type in {"storage", "full_age"}:
+                self._record_event(now, storage_due=storage_due, full_due=full_due)
         return results
 
     def daily_alert(self, free_bytes: int, now: datetime):
