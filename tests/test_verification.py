@@ -1042,11 +1042,11 @@ def test_hash_directory_symlink_swap_is_rejected_by_descriptor_inventory(tmp_pat
 
 
 def test_unencrypted_synthetic_backup_audits_real_payload_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import pyiosbackup
     from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
 
     device_udid = "0123456789abcdef0123456789abcdef01234567"
     _install_pyiosbackup(monkeypatch, file_count=2)
+    import pyiosbackup
     backup_dir = tmp_path / "unencrypted-payload-audit"
     backup_dir.mkdir()
     backup = pyiosbackup.Backup(
