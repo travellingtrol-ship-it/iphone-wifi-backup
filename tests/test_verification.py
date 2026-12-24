@@ -1046,10 +1046,10 @@ def test_unencrypted_synthetic_backup_audits_real_payload_files(tmp_path: Path, 
 
     device_udid = "0123456789abcdef0123456789abcdef01234567"
     _install_pyiosbackup(monkeypatch, file_count=2)
-    import pyiosbackup
+    from pyiosbackup.backup import Backup
     backup_dir = tmp_path / "unencrypted-payload-audit"
     backup_dir.mkdir()
-    backup = pyiosbackup.Backup(
+    backup = Backup(
         backup_dir, None, None, None, {"Target Identifier": device_udid}, None
     )
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
