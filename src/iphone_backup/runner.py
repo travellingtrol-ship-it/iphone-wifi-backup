@@ -35,7 +35,7 @@ from .notifications import (
     SecretToolTokenProvider,
     Notification,
 )
-from .scheduler import plan_next_backup, set_pending_slot
+from .scheduler import SchedulerPolicy, full_refresh_due, plan_next_backup, set_pending_slot
 from .settings_audit import SettingsAudit, SettingsAuditError
 from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
@@ -704,15 +704,17 @@ class BackupRunner:
                 return "postponed-low-space"
 
             plan = plan_next_backup(state.scheduler, now)
-            accepted_slots = self._accepted_slots()
-            bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
-            if bootstrap:
-                if Slot.A not in accepted_slots:
-                    plan = replace(plan, slot=Slot.A, full=True, due=True, reason="install bootstrap A")
-                else:
-                    plan = replace(plan, slot=Slot.B, full=True, due=True, reason="install bootstrap B")
-            elif not plan.due:
-                return "not-due"
+            zone = ZoneInfo(self.config.timezone_name)
+            due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
+            scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone) if due_date is not None else None
+            if not plan.due:
+                if due_date is None or now.astimezone(zone).date() < due_date:
+                    return "not-due"
+                plan = replace(
+                    plan,
+                    due=True,
+                    full=full_refresh_due(state.scheduler, plan.slot, now, SchedulerPolicy()),
+                )
             if state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
                 return "backoff"
             if state.scheduler.attempt_started_at is not None:
@@ -722,13 +724,6 @@ class BackupRunner:
                     if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
                         self._notify_attempt_deadline(plan.slot, elapsed, state)
                         self._update_scheduler(attempt_deadline_warned_at=now)
-            if not bootstrap and plan.due_at is not None:
-                zone = ZoneInfo(self.config.timezone_name)
-                due_date = plan.due_at.astimezone(zone).date()
-                scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone)
-                if now.astimezone(zone) < scheduled_start:
-                    return "not-due"
-            self.transaction_manager.bootstrap_in_progress = bootstrap
             self._update_pending_slot(plan.slot)
             if self.state_store.load().scheduler.attempt_started_at is None:
                 self._update_scheduler(attempt_started_at=now)
@@ -744,10 +739,17 @@ class BackupRunner:
                 device_batteries = read_device_batteries(device.host, device.udid)
             except BatteryReadError:
                 device_batteries = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
-            if plan.full and plan.due_at is not None and not bootstrap:
-                zone = ZoneInfo(self.config.timezone_name)
-                scheduled_full_start = datetime.combine(plan.due_at.astimezone(zone).date(), time(2, 0), tzinfo=zone)
-                seconds_until_full = (scheduled_full_start - now.astimezone(zone)).total_seconds()
+
+            accepted_slots = self._accepted_slots()
+            bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
+            if bootstrap:
+                bootstrap_slot = Slot.A if Slot.A not in accepted_slots else Slot.B
+                plan = replace(plan, slot=bootstrap_slot, full=True, due=True, reason=f"install bootstrap {bootstrap_slot.value}")
+                self._update_pending_slot(bootstrap_slot)
+            self.transaction_manager.bootstrap_in_progress = bootstrap
+
+            if plan.full and scheduled_start is not None and not bootstrap:
+                seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
                 stage_labels = {6.0: "6h", 3.0: "3h", 0.25: "15m"}
                 for hours in self.config.full_prewarning_stages_hours:
                     stage = stage_labels[hours]
@@ -759,6 +761,9 @@ class BackupRunner:
                             self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*scheduler_now.full_prewarned_stages, stage))))
             elif not plan.full and self.state_store.load().scheduler.attempt_started_at is None:
                 self._update_scheduler(full_prewarned_stages=())
+
+            if not bootstrap and scheduled_start is not None and now.astimezone(zone) < scheduled_start:
+                return "not-due"
             if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
                 reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
                 self._notify_battery_postponed(plan.slot, reason)

@@ -82,9 +82,14 @@ def plan_next_backup(
     now = now.astimezone(timezone.utc)
     slot = next_slot(state)
     due_at = state.last_success_at + policy.backup_interval if state.last_success_at else None
-    if due_at is not None and now < due_at:
+    bootstrap_second_due = (
+        state.bootstrap_completed_at is None
+        and state.last_full_a_at is not None
+        and state.last_full_b_at is None
+    )
+    if due_at is not None and now < due_at and not bootstrap_second_due:
         return BackupPlan(slot, False, False, due_at, "five-day interval has not elapsed")
-    full = full_refresh_due(state, slot, now, policy)
+    full = full_refresh_due(state, slot, now, policy) or bootstrap_second_due
     return BackupPlan(
         slot=slot,
         due=True,
