@@ -1,9 +1,9 @@
 [Unit]
-Description=Check for a due iPhone backup every 5 minutes
+Description=Check for a due iPhone backup every 15 minutes
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=5min
+OnUnitActiveSec=15min
 AccuracySec=1min
 Unit=iphone-backup.service
 

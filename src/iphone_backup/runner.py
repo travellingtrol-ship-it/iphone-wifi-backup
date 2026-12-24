@@ -5,7 +5,9 @@ import importlib.metadata
 import logging
 import os
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta, time
+from zoneinfo import ZoneInfo
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,10 +17,12 @@ from .backup_tool import (
     BackupToolConfig,
     BackupToolError,
     LowSpaceError,
+    LowBatteryError,
     PymobiledeviceBackupTool,
     ShutdownIncompleteError,
 )
 from .config import BackupConfig
+from .battery import BatteryReadError, BatteryState, DeviceBatteryStates, device_batteries_floor_ok, read_device_batteries, read_laptop_battery
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
@@ -47,6 +51,7 @@ class BackupRunner:
     def __init__(self, config: BackupConfig, *, logger: logging.Logger | None = None):
         self.config = config
         self.logger = logger or logging.getLogger("iphone_backup")
+        self._pending_storage_alert = False
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
         self.lock = ExclusiveRunLock(config.lock_path)
@@ -110,7 +115,10 @@ class BackupRunner:
 
     def _send_fallback_alert(self, message: str) -> None:
         try:
-            self.alerts.fallback_warning_alert(message, datetime.now(timezone.utc))
+            results = self.alerts.fallback_warning_alert(message, datetime.now(timezone.utc))
+            for result in results:
+                if not result.delivered:
+                    self.logger.error("fallback alert delivery failed for %s: %s", result.channel, result.error)
         except Exception:
             self.logger.exception("could not deliver fallback-warning alert")
 
@@ -122,13 +130,56 @@ class BackupRunner:
             validate_backup_path(self.config.backup_root)
         free = available_bytes(path)
         if free < self.config.alert_free_bytes:
-            try:
-                self.alerts.storage_alert(free, now or datetime.now(timezone.utc))
-            except Exception:
-                # A notification failure must not mask the reserve check that
-                # will stop the writer before it consumes the protected space.
-                self.logger.exception("could not send low-space warning during backup transfer")
+            self._pending_storage_alert = True
         return free
+
+    def _update_scheduler(self, **changes) -> None:
+        self.state_store.update(
+            lambda state: replace(state, scheduler=replace(state.scheduler, **changes))
+        )
+
+    def _accepted_slots(self) -> set[Slot]:
+        accepted: set[Slot] = set()
+        for slot in (Slot.A, Slot.B):
+            try:
+                path = resolve_device_backup_path(
+                    self.config.backup_root,
+                    self.config.backup_root / f"Backup-{slot.value}",
+                    self.config.device_udid,
+                )
+                marker = read_marker(path)
+                if marker.slot is slot and marker.device_udid.casefold() == self.config.device_udid.casefold() and has_payload_audit_evidence(marker.verification):
+                    accepted.add(slot)
+            except (OSError, GenerationError, StorageOperationError):
+                continue
+        return accepted
+
+    def _notify(self, title: str, body: str, *, priority: int = 3) -> None:
+        from .notifications import Notification
+        for result in self.dispatcher.send(Notification(title, body, priority), channels={"email", "iphone"}):
+            if not result.delivered:
+                self.logger.error("notification delivery failed for %s: %s", result.channel, result.error)
+
+    def _notify_battery_postponed(self, slot: Slot, reason: str) -> None:
+        self._notify("iPhone backup postponed: battery low", f"Backup slot {slot.value} remains work in progress. Battery is below the start floor: {reason}. Connect the phone and laptop to power or charge them before retrying.")
+
+    def _notify_attempt_failed(self, slot: Slot, reason: str) -> None:
+        self._notify("iPhone backup attempt needs attention", f"Slot {slot.value} remains work in progress; it is not an accepted backup and is not recorded as a failed backup. Reason: {reason}. The other slot's accepted backup is untouched. Remedy: resolve the reported device, storage, or verification issue and retry.")
+
+    def _record_attempt_failure(self, slot: Slot, reason: str) -> None:
+        state = self.state_store.load().scheduler
+        count = state.attempt_failure_count + 1
+        delay = min(self.config.retry_backoff_base_seconds * (2 ** min(count - 1, 30)), self.config.retry_backoff_max_seconds)
+        self._update_scheduler(last_attempt_failure_reason=reason, attempt_failure_count=count, attempt_next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay))
+        if count >= self.config.retry_backoff_alert_after:
+            self._notify("Repeated iPhone backup attempts need attention", f"Slot {slot.value} has had {count} consecutive postponed or unsuccessful attempts. Last reason: {reason}. The accepted backup in the other slot remains untouched.")
+
+    def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> None:
+        other = Slot.B if slot is Slot.A else Slot.A
+        hours = elapsed.total_seconds() / 3600
+        reason = state.scheduler.last_attempt_failure_reason or "unknown"
+        remedy = "Check battery, device availability, storage, and the runner log; resolve any operator-required transaction before retrying."
+        self._notify("iPhone backup attempt deadline exceeded", f"Backup attempt in slot {slot.value} has not produced a fully operational backup after {hours:.0f}h. Last reason: {reason}. The accepted backup in slot {other.value} is untouched. Remedy: {remedy}", priority=4)
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
@@ -158,7 +209,6 @@ class BackupRunner:
     ) -> None:
         """Write the receipt proving this backup was produced by a writer that exited cleanly."""
         import json
-        marker_path = backup_dir / ".backup-complete.json"
         payload = {
             "schema": 1,
             "writer_exit": 0,
@@ -628,15 +678,64 @@ class BackupRunner:
             plan = plan_next_backup(state.scheduler, now)
             if not plan.due:
                 return "not-due"
+            if state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
+                return "backoff"
+            if state.scheduler.attempt_started_at is not None:
+                elapsed = now - state.scheduler.attempt_started_at
+                if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
+                    warned = state.scheduler.attempt_deadline_warned_at
+                    if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
+                        self._notify_attempt_deadline(plan.slot, elapsed, state)
+                        self._update_scheduler(attempt_deadline_warned_at=now)
+            accepted_slots = self._accepted_slots()
+            bootstrap = state.scheduler.bootstrap_completed_at is None
+            if bootstrap:
+                if Slot.A not in accepted_slots:
+                    plan = replace(plan, slot=Slot.A, full=True, due=True, reason="install bootstrap A")
+                elif Slot.B not in accepted_slots:
+                    plan = replace(plan, slot=Slot.B, full=True, due=True, reason="install bootstrap B")
+                else:
+                    self._update_scheduler(bootstrap_completed_at=now)
+                    bootstrap = False
+            if not bootstrap and plan.due_at is not None:
+                zone = ZoneInfo(self.config.timezone_name)
+                due_date = plan.due_at.astimezone(zone).date()
+                scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone)
+                if now.astimezone(zone) < scheduled_start:
+                    return "not-due"
             self._update_pending_slot(plan.slot)
 
             device = self.discovery.discover()
             if device is None:
-                self.logger.info("paired iPhone is not currently discoverable; slot remains pending")
+                self._record_attempt_failure(plan.slot, "paired iPhone is not currently discoverable")
                 return "device-unavailable"
             if device.udid.casefold() != self.config.device_udid.casefold():
                 raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
             device_udid = self.config.device_udid
+            try:
+                device_batteries = read_device_batteries(device.host, device.udid)
+            except BatteryReadError:
+                device_batteries = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
+            if self.state_store.load().scheduler.attempt_started_at is None:
+                self._update_scheduler(attempt_started_at=now)
+            if plan.full and plan.due_at is not None:
+                zone = ZoneInfo(self.config.timezone_name)
+                scheduled_full_start = datetime.combine(plan.due_at.astimezone(zone).date(), time(2, 0), tzinfo=zone)
+                seconds_until_full = (scheduled_full_start - now.astimezone(zone)).total_seconds()
+                for stage, seconds in (("6h", 21600), ("3h", 10800), ("15m", 900)):
+                    current_scheduler = self.state_store.load().scheduler
+                    if 0 < seconds_until_full <= seconds and stage not in current_scheduler.full_prewarned_stages:
+                        if not (device_batteries.laptop.charging is True and device_batteries.phone.charging is True):
+                            self._notify("Upcoming iPhone full backup", f"Full backup will start in {stage}. Connect both your phone and your laptop to a power source to make sure the transfer can be executed completely without draining the battery under the required limit.")
+                            self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*current_scheduler.full_prewarned_stages, stage))))
+            elif not plan.full and self.state_store.load().scheduler.attempt_started_at is None:
+                self._update_scheduler(full_prewarned_stages=())
+            if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
+                reason = (f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), "
+                          f"phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})")
+                self._notify_battery_postponed(plan.slot, reason)
+                self._record_attempt_failure(plan.slot, f"battery low: {reason}")
+                return "postponed-battery-low"
 
             slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
             ensure_directory(self.config.backup_root, slot_root)
@@ -736,10 +835,15 @@ class BackupRunner:
                 terminate_seconds=self.config.terminate_seconds,
                 kill_reap_seconds=self.config.kill_reap_seconds,
                 min_free_bytes=self.config.min_free_bytes,
+                battery_check_interval_seconds=float(self.config.battery_check_interval_seconds),
+                laptop_battery_during_floor_percent=self.config.laptop_battery_floor_during_percent,
+                phone_battery_during_floor_percent=self.config.phone_battery_floor_during_percent,
+                log_file=self.config.state_directory / "pymobiledevice3.log",
             )
             backup_tool = PymobiledeviceBackupTool(
                 tool_config,
                 free_space_probe=lambda path: self._validated_free_space(path, now),
+                device_battery_probe=lambda: read_device_batteries(device.host, device.udid),
                 on_started=lambda pgid: self.transaction_manager.mark_writer_running(
                     transaction_id, pgid
                 ),
@@ -749,7 +853,15 @@ class BackupRunner:
             self.transaction_manager.mark_writer_starting(transaction_id)
             writer_stopped = False
             try:
-                backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
+                try:
+                    backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
+                finally:
+                    if self._pending_storage_alert:
+                        self._pending_storage_alert = False
+                        try:
+                            self.alerts.storage_alert(available_bytes(self.config.storage_mountpoint), now)
+                        except Exception:
+                            self.logger.exception("could not send deferred low-space warning")
                 writer_stopped = True
                 self.storage_guard.validate()
                 info_signature_after = self._info_plist_signature(candidate_path)
@@ -863,7 +975,13 @@ class BackupRunner:
             return "needs-operator"
         except DeviceDiscoveryError as exc:
             self.logger.warning("paired iPhone discovery failed: %s", exc)
+            self._record_attempt_failure(Slot(self.state_store.load().scheduler.pending_slot or Slot.A), str(exc))
             return "device-unavailable"
+        except LowBatteryError as exc:
+            self.logger.warning("backup postponed by battery monitor: %s", exc)
+            slot = self.state_store.load().scheduler.pending_slot or Slot.A
+            self._record_attempt_failure(Slot(slot), str(exc))
+            return "postponed-battery-low"
         except AdoptionError as exc:
             self.logger.error("existing generation could not be adopted: %s", exc)
             return "legacy-adoption-failed"
@@ -876,7 +994,10 @@ class BackupRunner:
                     self._abort_preparing_if_safe(writer_stopped)
                 except Exception as cleanup_error:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
-            self.logger.error("backup attempt failed: %s", exc)
+            self.logger.error("backup attempt needs attention: %s", exc)
+            slot = self.state_store.load().scheduler.pending_slot or Slot.A
+            self._record_attempt_failure(Slot(slot), str(exc))
+            self._notify_attempt_failed(Slot(slot), str(exc))
             return "failed"
         except Exception:
             if self._committed_transaction_needs_recovery():
@@ -888,6 +1009,9 @@ class BackupRunner:
                 except Exception as cleanup_error:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
             self.logger.exception("unexpected backup runner failure")
+            slot = self.state_store.load().scheduler.pending_slot or Slot.A
+            self._record_attempt_failure(Slot(slot), "unexpected runner failure")
+            self._notify_attempt_failed(Slot(slot), "unexpected runner failure")
             return "error"
         finally:
             self.lock.release()

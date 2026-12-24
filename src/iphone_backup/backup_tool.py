@@ -7,7 +7,6 @@ import subprocess
 import time
 import threading
 from dataclasses import dataclass
-from .battery import DeviceBatteryStates, device_batteries_floor_ok
 from pathlib import Path
 from typing import Callable
 
@@ -20,10 +19,6 @@ class BackupToolError(RuntimeError):
 
 class LowSpaceError(BackupToolError):
     """The SSD crossed the non-negotiable 50 GiB reserve during transfer."""
-
-
-class LowBatteryError(BackupToolError):
-    """A monitored device fell below its configured battery floor."""
 
 
 class BackupTimeoutError(BackupToolError):
@@ -50,10 +45,6 @@ class BackupToolConfig:
     terminate_seconds: float = 10.0
     kill_reap_seconds: float = 10.0
     min_free_bytes: int = 50 * 1024**3
-    battery_check_interval_seconds: float = 60.0
-    laptop_battery_during_floor_percent: int = 20
-    phone_battery_during_floor_percent: int = 20
-    log_file: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.device_udid:
@@ -66,10 +57,6 @@ class BackupToolConfig:
             raise ValueError("shutdown waits must be positive and bounded")
         if self.min_free_bytes <= 0:
             raise ValueError("minimum free-space reserve must be positive")
-        if self.battery_check_interval_seconds <= 0:
-            raise ValueError("battery check interval must be positive")
-        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 100 for v in (self.laptop_battery_during_floor_percent, self.phone_battery_during_floor_percent)):
-            raise ValueError("battery floors must be integers from 0 to 99")
 
 
 def build_backup_command(config: BackupToolConfig, destination_parent: Path, *, full: bool) -> list[str]:
@@ -158,7 +145,6 @@ class PymobiledeviceBackupTool:
         sleeper: Callable[[float], None] = time.sleep,
         on_started: Callable[[int], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
-        device_battery_probe: Callable[[], DeviceBatteryStates] | None = None,
     ):
         self.config = config
         self.free_space_probe = free_space_probe
@@ -166,14 +152,12 @@ class PymobiledeviceBackupTool:
         self.sleeper = sleeper
         self.on_started = on_started
         self.on_stopped = on_stopped
-        self.device_battery_probe = device_battery_probe
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
         process = None
         previous_handlers: dict[int, object] = {}
         pending_signal: int | None = None
         stopped_notified = False
-        log_stream = None
 
         def notify_stopped() -> None:
             nonlocal stopped_notified
@@ -215,21 +199,11 @@ class PymobiledeviceBackupTool:
                     signal.signal(signum, handle_signal)
 
             try:
-                output = subprocess.DEVNULL
-                if self.config.log_file is not None:
-                    log_fd = os.open(
-                        self.config.log_file,
-                        os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                        0o600,
-                    )
-                    log_stream = os.fdopen(log_fd, "ab", buffering=0)
-                    output = log_stream
                 process = subprocess.Popen(
                     command,
                     stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=output,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     start_new_session=True,
                     close_fds=True,
                 )
@@ -252,7 +226,6 @@ class PymobiledeviceBackupTool:
 
             started = self.monotonic()
             next_space_check = started
-            next_battery_check = started
             while True:
                 if pending_signal is not None:
                     stop_and_notify()
@@ -295,24 +268,6 @@ class PymobiledeviceBackupTool:
                             f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
-                if self.device_battery_probe is not None and now >= next_battery_check:
-                    try:
-                        states = self.device_battery_probe()
-                    except Exception as exc:
-                        stop_and_notify()
-                        raise BackupToolError(f"cannot monitor device batteries: {exc}") from exc
-                    if states is not None and not device_batteries_floor_ok(
-                        states,
-                        laptop_floor_percent=self.config.laptop_battery_during_floor_percent,
-                        phone_floor_percent=self.config.phone_battery_during_floor_percent,
-                    ):
-                        stop_and_notify()
-                        raise LowBatteryError(
-                            "backup stopped below the configured battery floor "
-                            f"(laptop={states.laptop.percent}% charging={states.laptop.charging}, "
-                            f"phone={states.phone.percent}% charging={states.phone.charging})"
-                        )
-                    next_battery_check = now + self.config.battery_check_interval_seconds
                 remaining = max(0.0, self.config.timeout_seconds - (now - started))
                 self.sleeper(min(self.config.poll_interval_seconds, remaining))
         except BaseException:
@@ -323,5 +278,3 @@ class PymobiledeviceBackupTool:
         finally:
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
-            if log_stream is not None:
-                log_stream.close()

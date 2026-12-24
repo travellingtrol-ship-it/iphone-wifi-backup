@@ -28,17 +28,6 @@ space_check_interval_seconds = 30
 graceful_stop_seconds = 30
 terminate_seconds = 10
 kill_reap_seconds = 10
-laptop_battery_floor_start_percent = 30
-laptop_battery_floor_during_percent = 20
-phone_battery_floor_start_percent = 30
-phone_battery_floor_during_percent = 20
-battery_check_interval_seconds = 60
-attempt_deadline_hours = 48
-attempt_warning_repeat_hours = 24
-full_prewarning_stages_hours = [6, 3, 0.25]
-retry_backoff_base_seconds = 60
-retry_backoff_max_seconds = 3600
-retry_backoff_alert_after = 10
 
 # Configure both delivery channels when ready.
 [notifications]
