@@ -157,12 +157,12 @@ class BackupRunner:
 
     def _notify_attempt_failed(self, slot: Slot, reason: str) -> None:
         body = f"Slot {slot.value} remains work in progress; it is not an accepted backup and is not recorded as a failed backup. Reason: {reason}. The other slot's accepted backup is untouched. Remedy: resolve the reported device, storage, or verification issue and retry."
-        for result in self.dispatcher.send(Notification("iPhone backup attempt needs attention", body, 4), channels={"email", "iphone"}):
+        for result in self.alerts.send_typed_alert("attempt_failed", Notification("iPhone backup attempt needs attention", body, 4), datetime.now(timezone.utc)):
             if not result.delivered:
                 self.logger.error("attempt-failed notification delivery failed for %s: %s", result.channel, result.error)
 
     def _notify_battery_postponed(self, slot: Slot, reason: str) -> None:
-        for result in self.dispatcher.send(Notification("iPhone backup postponed: battery low", f"Backup slot {slot.value} remains work in progress. Battery is below the start floor: {reason}. Connect both devices to power or charge them before retrying.", 3), channels={"email", "iphone"}):
+        for result in self.alerts.send_typed_alert("battery_low", Notification("iPhone backup postponed: battery low", f"Backup slot {slot.value} remains work in progress. Battery is below the start floor: {reason}. Connect both devices to power or charge them before retrying.", 3), datetime.now(timezone.utc)):
             if not result.delivered:
                 self.logger.error("battery notification delivery failed for %s: %s", result.channel, result.error)
 
@@ -177,7 +177,7 @@ class BackupRunner:
     def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> None:
         other = Slot.B if slot is Slot.A else Slot.A
         body = f"Backup attempt in slot {slot.value} has not produced a fully operational backup after {elapsed.total_seconds()/3600:.0f}h. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}. The accepted backup in slot {other.value} is untouched. Remedy: check battery, device availability, storage and runner logs; resolve operator-required transactions."
-        for result in self.dispatcher.send(Notification("iPhone backup attempt deadline exceeded", body, 4), channels={"email", "iphone"}):
+        for result in self.alerts.send_typed_alert("attempt_deadline", Notification("iPhone backup attempt deadline exceeded", body, 4), datetime.now(timezone.utc)):
             if not result.delivered:
                 self.logger.error("attempt deadline notification failed for %s: %s", result.channel, result.error)
 
