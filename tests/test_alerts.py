@@ -32,7 +32,7 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
     assert len(first) == 2
     assert second == []
     assert len(dispatcher.sent) == 1
-    assert store.load().last_storage_alert_at is None
+    assert store.load().last_storage_alert_at == now
 
 
 def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
