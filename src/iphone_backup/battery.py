@@ -32,11 +32,21 @@ def read_laptop_battery() -> BatteryState:
             percents.append(value)
             statuses.append(status)
     if not percents:
-        return BatteryState(None, None)
-    return BatteryState(min(percents), all(x in {"charging", "full", "not charging"} for x in statuses))
+        return BatteryState(None, True)
+    ac_sources = list(Path("/sys/class/power_supply").glob("AC*/online"))
+    if ac_sources:
+        powered = False
+        for source in ac_sources:
+            try:
+                powered = powered or source.read_text().strip() == "1"
+            except OSError:
+                continue
+    else:
+        powered = any(x in {"charging", "full"} for x in statuses)
+    return BatteryState(min(percents), powered)
 
 def battery_floor_ok(state: BatteryState, *, floor_percent: int) -> bool:
-    return state.charging is True or state.percent is None or state.percent >= floor_percent
+    return state.charging is True or (state.percent is not None and state.percent >= floor_percent)
 
 async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState:
     try:

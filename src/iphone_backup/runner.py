@@ -700,6 +700,7 @@ class BackupRunner:
                 ), now)
             if not storage.proceed:
                 self.logger.warning("backup postponed: %s", storage.reason)
+                self._record_attempt_failure(state.scheduler.pending_slot or Slot.A, storage.reason)
                 return "postponed-low-space"
 
             plan = plan_next_backup(state.scheduler, now)
@@ -729,6 +730,8 @@ class BackupRunner:
                     return "not-due"
             self.transaction_manager.bootstrap_in_progress = bootstrap
             self._update_pending_slot(plan.slot)
+            if self.state_store.load().scheduler.attempt_started_at is None:
+                self._update_scheduler(attempt_started_at=now)
 
             device = self.discovery.discover()
             if device is None:
@@ -741,8 +744,6 @@ class BackupRunner:
                 device_batteries = read_device_batteries(device.host, device.udid)
             except BatteryReadError:
                 device_batteries = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
-            if self.state_store.load().scheduler.attempt_started_at is None:
-                self._update_scheduler(attempt_started_at=now)
             if plan.full and plan.due_at is not None and not bootstrap:
                 zone = ZoneInfo(self.config.timezone_name)
                 scheduled_full_start = datetime.combine(plan.due_at.astimezone(zone).date(), time(2, 0), tzinfo=zone)

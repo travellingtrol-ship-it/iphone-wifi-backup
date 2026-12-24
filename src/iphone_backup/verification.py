@@ -134,9 +134,9 @@ class EncryptedBackupVerifier:
                 raise VerificationError(f"cannot open backup metadata: {path.name}") from exc
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                raise VerificationError(f"backup metadata is not a regular file: {path.name}")
+                raise VerificationError(f"[check=metadata_type] backup metadata is not a regular file: {path.name}")
             if info.st_nlink != 1:
-                raise VerificationError(f"backup metadata must be a single-link file: {path.name}")
+                raise VerificationError(f"[check=metadata_link_count] backup metadata must be a single-link file: {path.name}")
             if info.st_size > max_size:
                 raise VerificationError(f"backup metadata is unexpectedly large: {path.name}")
             chunks: list[bytes] = []
@@ -330,7 +330,7 @@ class EncryptedBackupVerifier:
                 missing.append(name)
                 continue
             except OSError as exc:
-                raise VerificationError(f"cannot inspect backup metadata: {name}") from exc
+                raise VerificationError(f"[check=metadata_stat] cannot inspect backup metadata: {name}") from exc
             if not stat.S_ISREG(info.st_mode):
                 raise VerificationError(f"backup metadata is not a regular file: {name}")
             if info.st_nlink != 1:
@@ -465,7 +465,7 @@ class EncryptedBackupVerifier:
             directory_fd = os.open(path.parent, directory_flags)
             directory_info = os.fstat(directory_fd)
             if not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_dev != root_device:
-                raise VerificationError(f"payload hash directory is unsafe: {path.parent.name}")
+                raise VerificationError(f"[check=payload_hash_directory] payload hash directory is unsafe: {path.parent.name}")
             flags = (
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -539,10 +539,10 @@ class EncryptedBackupVerifier:
                         last_decrypted_block = combined
 
             if total_disk != expected_disk_size:
-                raise VerificationError(f"payload byte count differs from manifest size: {path.name}")
+                raise VerificationError(f"[check=payload_disk_size] payload byte count differs from manifest size: {path.name}")
             if encrypted:
                 if pending:
-                    raise VerificationError(f"encrypted payload has a partial final block: {path.name}")
+                    raise VerificationError(f"[check=payload_block_alignment] encrypted payload has a partial final block: {path.name}")
                 tail = decryptor.finalize()
                 combined = last_decrypted_block + tail
                 if len(combined) < 16:
@@ -557,17 +557,17 @@ class EncryptedBackupVerifier:
                     padding_size < 1 or padding_size > 16
                     or last_decrypted_block[-padding_size:] != bytes([padding_size]) * padding_size
                 ):
-                    raise VerificationError(f"decrypted payload has invalid PKCS7 padding: {path.name}")
+                    raise VerificationError(f"[check=payload_padding] decrypted payload has invalid PKCS7 padding: {path.name}")
                 plaintext_total += len(last_decrypted_block) - padding_size
             if plaintext_total != expected_size:
-                raise VerificationError(f"payload size differs from manifest: {path.name}")
+                raise VerificationError(f"[check=payload_plaintext_size] payload size differs from manifest: {path.name}")
             return plaintext_total, ""
         except VerificationError:
             raise
         except Exception as exc:
             if isinstance(exc, OSError):
-                raise VerificationError(f"payload is missing or unreadable: {path.name}") from exc
-            raise VerificationError(f"payload decryption failed: {path.name}") from exc
+                raise VerificationError(f"[check=payload_io] payload is missing or unreadable: {path.name}") from exc
+            raise VerificationError(f"[check=payload_decrypt] payload decryption failed: {path.name}") from exc
         finally:
             if fd >= 0:
                 try:
@@ -601,16 +601,16 @@ class EncryptedBackupVerifier:
             for entry in entries():
                 mode = getattr(entry, "mode", None)
                 if not isinstance(mode, int):
-                    raise VerificationError("manifest entry has no valid file mode")
+                    raise VerificationError("[check=manifest_mode] manifest entry has no valid file mode")
                 kind = stat.S_IFMT(mode)
                 if kind == stat.S_IFDIR or kind == stat.S_IFLNK:
                     continue
                 if kind != stat.S_IFREG:
-                    raise VerificationError("manifest contains an unsupported special-file entry")
+                    raise VerificationError("[check=manifest_special_entry] manifest contains an unsupported special-file entry")
                 payload_path = self._payload_path(backup_directory, entry)
                 relative = payload_path.relative_to(backup_directory).as_posix()
                 if relative in expected_paths:
-                    raise VerificationError("manifest contains duplicate payload file identifiers")
+                    raise VerificationError("[check=manifest_duplicate_id] manifest contains duplicate payload file identifiers")
                 expected_paths.add(relative)
                 size, _unused = self._read_payload_file(
                     payload_path, backup, entry, root_info.st_dev
@@ -620,7 +620,7 @@ class EncryptedBackupVerifier:
         except VerificationError:
             raise
         except Exception as exc:
-            raise VerificationError(f"manifest payload audit could not enumerate entries ({type(exc).__name__})") from exc
+            raise VerificationError(f"[check=manifest_enumeration] manifest payload audit could not enumerate entries ({type(exc).__name__})") from exc
 
         actual_paths: set[str] = set()
         allowed_metadata = set(self.REQUIRED_FILES) | {
@@ -639,7 +639,7 @@ class EncryptedBackupVerifier:
                 if name in allowed_metadata:
                     continue
                 if re.fullmatch(r"[0-9a-fA-F]{2}", name) is None:
-                    raise VerificationError(f"unaccounted backup entry is present: {name}")
+                    raise VerificationError(f"[check=payload_orphan_directory] unaccounted backup entry is present: {name}")
                 top_fd = -1
                 try:
                     top_fd = os.open(
@@ -655,21 +655,21 @@ class EncryptedBackupVerifier:
                         for item in payload_entries:
                             item_info = os.stat(item.name, dir_fd=top_fd, follow_symlinks=False)
                             if stat.S_ISLNK(item_info.st_mode) or not stat.S_ISREG(item_info.st_mode):
-                                raise VerificationError(f"payload tree contains a non-regular entry: {item.name}")
+                                raise VerificationError(f"[check=payload_special_file] payload tree contains a non-regular entry: {item.name}")
                             if item_info.st_nlink != 1 or item_info.st_dev != root_info.st_dev:
-                                raise VerificationError(f"payload tree contains an unsafe file: {item.name}")
+                                raise VerificationError(f"[check=payload_file_identity] payload tree contains an unsafe file: {item.name}")
                             actual_paths.add(f"{name}/{item.name}")
                 except VerificationError:
                     raise
                 except OSError as exc:
-                    raise VerificationError(f"payload hash directory is unreadable: {name}") from exc
+                    raise VerificationError(f"[check=payload_inventory] payload hash directory is unreadable: {name}") from exc
                 finally:
                     if top_fd >= 0:
                         os.close(top_fd)
         except VerificationError:
             raise
         except OSError as exc:
-            raise VerificationError("payload directory inventory is unreadable") from exc
+            raise VerificationError("[check=payload_inventory] payload directory inventory is unreadable") from exc
         finally:
             if backup_dir_fd >= 0:
                 os.close(backup_dir_fd)
@@ -677,11 +677,11 @@ class EncryptedBackupVerifier:
         missing = expected_paths - actual_paths
         extra = actual_paths - expected_paths
         if missing:
-            raise VerificationError(f"manifest payload file is missing: {sorted(missing)[0]}")
+            raise VerificationError(f"[check=payload_missing] manifest payload file is missing: {sorted(missing)[0]}")
         if extra:
-            raise VerificationError(f"unreferenced payload file is present: {sorted(extra)[0]}")
+            raise VerificationError(f"[check=payload_orphan] unreferenced payload file is present: {sorted(extra)[0]}")
         if file_count <= 0:
-            raise VerificationError("decrypted backup manifest contains no files")
+            raise VerificationError("[check=manifest_empty] decrypted backup manifest contains no files")
         details = (
             f"Full payload audit passed: {file_count} manifest files decrypted and size-checked; "
             f"{total_plaintext} plaintext bytes audited; no orphan payload files. "
