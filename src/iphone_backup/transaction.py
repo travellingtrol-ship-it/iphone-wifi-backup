@@ -241,7 +241,6 @@ class TransactionManager:
                 return
             message = f"non-target slot {other_slot.value} needs attention: {reason}"
             self._persist(replace(tx, recovery_note=message))
-            self._fallback_audit_memo.add(tx.transaction_id)
             if self.alert_on_fallback_warning is not None and tx.transaction_id not in self._fallback_alerted_transactions:
                 self._fallback_alerted_transactions.add(tx.transaction_id)
                 try:
@@ -706,7 +705,7 @@ class TransactionManager:
                 raise TransactionError("a committed generation cannot be rolled back")
             if tx.recovery_note == "abandonment in progress" and not self._exists(tx.candidate_path):
                 raise NeedsOperatorError(
-                    "Abandonment is already in progress. Retry the abandon-unapplied-swap action to finish safely before attempting any rollback."
+                    "Abandonment is already in progress. Re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
                 )
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("no previous generation exists to restore safely")

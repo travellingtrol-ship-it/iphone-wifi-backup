@@ -53,6 +53,8 @@ class BackupRunner:
         self.config = config
         self.logger = logger or logging.getLogger("iphone_backup")
         self._pending_storage_alert = False
+        self._pending_storage_free: int | None = None
+        self._writer_active = False
         self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
         self.state_store = StateStore(config.state_directory / "state.json")
         self.lock = ExclusiveRunLock(config.lock_path)
@@ -128,7 +130,14 @@ class BackupRunner:
             validate_backup_path(self.config.backup_root)
         free = available_bytes(path)
         if free < self.config.alert_free_bytes:
-            self._pending_storage_alert = True
+            if self._writer_active:
+                self._pending_storage_alert = True
+                self._pending_storage_free = free
+            else:
+                try:
+                    self.alerts.storage_alert(free, now or datetime.now(timezone.utc))
+                except Exception:
+                    self.logger.exception("could not send low-space warning")
         return free
 
     def _update_scheduler(self, **changes) -> None:
@@ -873,12 +882,17 @@ class BackupRunner:
             writer_stopped = False
             try:
                 try:
+                    self._writer_active = True
                     backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
                 finally:
+                    self._writer_active = False
                     if self._pending_storage_alert:
                         self._pending_storage_alert = False
+                        free_at_warning = self._pending_storage_free
+                        self._pending_storage_free = None
                         try:
-                            self.alerts.storage_alert(available_bytes(self.config.storage_mountpoint), now)
+                            if free_at_warning is not None:
+                                self.alerts.storage_alert(free_at_warning, now)
                         except Exception:
                             self.logger.exception("could not send deferred low-space warning")
                 writer_stopped = True
