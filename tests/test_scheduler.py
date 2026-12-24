@@ -28,6 +28,7 @@ def test_after_full_a_next_slot_is_incremental_b_until_stagger_date() -> None:
         last_success_at=dt(16),
         last_full_a_at=dt(16),
         last_slot=Slot.A,
+        bootstrap_completed_at=dt(16),
     )
     before = plan_next_backup(state, dt(20))
     assert not before.due
@@ -68,6 +69,7 @@ def test_success_interval_is_measured_from_last_success() -> None:
         last_success_at=dt(10),
         last_full_a_at=dt(1),
         last_slot=Slot.B,
+        bootstrap_completed_at=dt(1),
     )
     assert not plan_next_backup(state, dt(14)).due
     assert plan_next_backup(state, dt(15)).due

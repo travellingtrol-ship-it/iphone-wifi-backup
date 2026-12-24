@@ -1039,3 +1039,30 @@ def test_hash_directory_symlink_swap_is_rejected_by_descriptor_inventory(tmp_pat
     with pytest.raises(VerificationError,match="payload hash directory"):
         verifier._audit_payload(SimpleNamespace(iter_entries=lambda: iter(())),backup)
     assert swapped
+
+
+def test_open_candidate_streams_real_unencrypted_payload_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import plistlib
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+
+    device_udid = "0123456789abcdef0123456789abcdef01234567"
+    _install_pyiosbackup(monkeypatch, file_count=2)
+    backup_dir = tmp_path / "unencrypted-open-candidate"
+    backup_dir.mkdir()
+    (backup_dir / "Manifest.plist").write_bytes(
+        plistlib.dumps({"IsEncrypted": False, "Lockdown": {"ProductVersion": "17.0"}})
+    )
+    (backup_dir / "Info.plist").write_bytes(
+        plistlib.dumps({"Target Identifier": device_udid, "Unique Identifier": device_udid})
+    )
+    (backup_dir / "Status.plist").write_bytes(
+        plistlib.dumps({"SnapshotState": "finished"})
+    )
+    (backup_dir / "Manifest.db").write_bytes(b"synthetic sqlite manifest")
+
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
+    with verifier._open_candidate(backup_dir, device_udid) as backup:
+        count, total, _details = verifier._audit_payload(backup, backup_dir)
+
+    assert count == 2
+    assert total == len(b"payload-0") + len(b"payload-1")
