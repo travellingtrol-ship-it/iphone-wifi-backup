@@ -707,29 +707,45 @@ class BackupRunner:
             zone = ZoneInfo(self.config.timezone_name)
             due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
             scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone) if due_date is not None else None
-            if not plan.due:
-                if due_date is None or now.astimezone(zone).date() < due_date:
-                    return "not-due"
-                plan = replace(
-                    plan,
-                    due=True,
-                    full=full_refresh_due(state.scheduler, plan.slot, now, SchedulerPolicy()),
+            full_scheduled = bool(
+                plan.full
+                or (
+                    scheduled_start is not None
+                    and full_refresh_due(state.scheduler, plan.slot, scheduled_start, SchedulerPolicy())
                 )
-            if state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
+            )
+            prewarning_only = False
+            if not plan.due:
+                if scheduled_start is None:
+                    return "not-due"
+                seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
+                max_prewarning_seconds = int(max(self.config.full_prewarning_stages_hours) * 3600)
+                if full_scheduled and 0 < seconds_until_full <= max_prewarning_seconds:
+                    prewarning_only = True
+                    plan = replace(plan, full=True)
+                elif now.astimezone(zone).date() < due_date:
+                    return "not-due"
+                else:
+                    plan = replace(plan, due=True, full=full_refresh_due(state.scheduler, plan.slot, now, SchedulerPolicy()))
+            if full_scheduled:
+                plan = replace(plan, full=True)
+
+            if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
                 return "backoff"
-            if state.scheduler.attempt_started_at is not None:
+            if not prewarning_only and state.scheduler.attempt_started_at is not None:
                 elapsed = now - state.scheduler.attempt_started_at
                 if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
                     warned = state.scheduler.attempt_deadline_warned_at
                     if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
                         self._notify_attempt_deadline(plan.slot, elapsed, state)
                         self._update_scheduler(attempt_deadline_warned_at=now)
-            self._update_pending_slot(plan.slot)
-            if self.state_store.load().scheduler.attempt_started_at is None:
-                self._update_scheduler(attempt_started_at=now)
+            if not prewarning_only:
+                self._update_pending_slot(plan.slot)
 
             device = self.discovery.discover()
             if device is None:
+                if prewarning_only:
+                    return "not-due"
                 self._record_attempt_failure(plan.slot, "paired iPhone is not currently discoverable")
                 return "device-unavailable"
             if device.udid.casefold() != self.config.device_udid.casefold():
@@ -739,6 +755,31 @@ class BackupRunner:
                 device_batteries = read_device_batteries(device.host, device.udid)
             except BatteryReadError:
                 device_batteries = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
+
+            if prewarning_only:
+                seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
+                stage_labels = {6.0: "6h", 3.0: "3h", 0.25: "15m"}
+                eligible = [
+                    (hours, stage_labels[hours])
+                    for hours in self.config.full_prewarning_stages_hours
+                    if 0 < seconds_until_full <= int(hours * 3600)
+                    and stage_labels[hours] not in self.state_store.load().scheduler.full_prewarned_stages
+                ]
+                if eligible and not (device_batteries.laptop.charging is True and device_batteries.phone.charging is True):
+                    _hours, stage = min(eligible, key=lambda item: item[0])
+                    results = self.alerts.send_typed_alert(
+                        f"full_prewarning_{stage}",
+                        Notification(
+                            "Upcoming iPhone full backup",
+                            f"The full backup is scheduled within {stage}. Connect both your phone and laptop to power so the transfer can complete without either device dropping below its battery floor.",
+                            3,
+                        ),
+                        now,
+                    )
+                    if all(result.delivered for result in results):
+                        scheduler_now = self.state_store.load().scheduler
+                        self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*scheduler_now.full_prewarned_stages, stage))))
+                return "not-due"
 
             if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
                 reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
@@ -757,19 +798,33 @@ class BackupRunner:
             if plan.full and scheduled_start is not None and not bootstrap:
                 seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
                 stage_labels = {6.0: "6h", 3.0: "3h", 0.25: "15m"}
-                for hours in self.config.full_prewarning_stages_hours:
-                    stage = stage_labels[hours]
-                    seconds = int(hours * 3600)
-                    scheduler_now = self.state_store.load().scheduler
-                    if 0 < seconds_until_full <= seconds and stage not in scheduler_now.full_prewarned_stages:
-                        if not (device_batteries.laptop.charging is True and device_batteries.phone.charging is True):
-                            self.dispatcher.send(Notification("Upcoming iPhone full backup", f"Full backup will start in {stage}. Connect both your phone and your laptop to a power source to make sure the transfer can be executed completely without draining the battery under the required limit."), channels={"email", "iphone"})
-                            self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*scheduler_now.full_prewarned_stages, stage))))
-            elif not plan.full and self.state_store.load().scheduler.attempt_started_at is None:
-                self._update_scheduler(full_prewarned_stages=())
+                eligible = [
+                    (hours, stage_labels[hours])
+                    for hours in self.config.full_prewarning_stages_hours
+                    if 0 < seconds_until_full <= int(hours * 3600)
+                    and stage_labels[hours] not in self.state_store.load().scheduler.full_prewarned_stages
+                ]
+                if eligible and not (device_batteries.laptop.charging is True and device_batteries.phone.charging is True):
+                    _hours, stage = min(eligible, key=lambda item: item[0])
+                    results = self.alerts.send_typed_alert(
+                        f"full_prewarning_{stage}",
+                        Notification(
+                            "Upcoming iPhone full backup",
+                            f"The full backup is scheduled within {stage}. Connect both your phone and laptop to power so the transfer can complete without either device dropping below its battery floor.",
+                            3,
+                        ),
+                        now,
+                    )
+                    if all(result.delivered for result in results):
+                        scheduler_now = self.state_store.load().scheduler
+                        self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*scheduler_now.full_prewarned_stages, stage))))
 
             if not bootstrap and scheduled_start is not None and now.astimezone(zone) < scheduled_start:
                 return "not-due"
+            self._update_pending_slot(plan.slot)
+            if self.state_store.load().scheduler.attempt_started_at is None:
+                self._update_scheduler(attempt_started_at=now)
+
             slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
             ensure_directory(self.config.backup_root, slot_root)
             active_path = resolve_device_backup_path(
