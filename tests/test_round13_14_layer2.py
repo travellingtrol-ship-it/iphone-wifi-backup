@@ -118,3 +118,20 @@ def test_attempt_failure_persists_exponential_retry_backoff(tmp_path):
     assert second.attempt_failure_count == 2
     assert second.attempt_next_retry_at is not None
     assert second.attempt_next_retry_at >= first.attempt_next_retry_at + timedelta(seconds=29)
+
+
+def test_alert_quota_state_rejects_symlink(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"schema_version": 1}', encoding="utf-8")
+    (tmp_path / "alert-quota.json").symlink_to(outside)
+    alerts = AlertService(store, RecordingDispatcher(), timezone_name="Europe/Brussels")
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+
+    try:
+        alerts.send_typed_alert("needs_operator", Notification("test", "test", 3), now)
+    except RuntimeError as exc:
+        assert "single-link regular file" in str(exc)
+    else:
+        raise AssertionError("symlinked alert quota state was accepted")
