@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -204,6 +205,8 @@ def _run_exit_code(result: str) -> int:
         "not-due",
         "device-unavailable",
         "postponed-low-space",
+        "postponed-battery-low",
+        "backoff",
         "recovered:committed",
         "recovered:rolled_back",
     }:
@@ -269,6 +272,18 @@ def main(argv: list[str] | None = None) -> int:
         ))
         restorer = BackupRestorer(config, verifier)
         try:
+            if args.slot is not None:
+                if not args.expected_generation_uuid:
+                    print("Restore refused: --expected-generation-uuid is required before listing can authorize a restore.")
+                    return 2
+                try:
+                    uuid.UUID(args.expected_generation_uuid)
+                except (ValueError, AttributeError):
+                    print("Restore refused: --expected-generation-uuid must be a UUID.")
+                    return 2
+                if not args.target_udid or not args.confirm_target_udid or args.target_udid != args.confirm_target_udid:
+                    print("Restore refused: supply matching --target-udid and --confirm-target-udid before listing.")
+                    return 2
             available = restorer.list_accepted_backups()
             print(json.dumps({"available_backups": available}, indent=2, sort_keys=True))
             accepted = [item for item in available if item.get("accepted") is True]
@@ -303,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_udid=args.target_udid,
                 confirmed_target_udid=args.confirm_target_udid,
                 confirm_only_backup=args.confirm_only_backup,
+                available_slots=available,
             )
         except RestoreError as exc:
             print(f"Restore failed: {exc}")

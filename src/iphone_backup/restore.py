@@ -197,6 +197,7 @@ class BackupRestorer:
         target_udid: str,
         confirmed_target_udid: str,
         confirm_only_backup: bool = False,
+        available_slots: list[dict[str, object]] | None = None,
     ) -> None:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
@@ -210,13 +211,15 @@ class BackupRestorer:
             self._restore_locked(
                 slot, expected_generation_uuid, target_udid,
                 confirm_only_backup=confirm_only_backup,
+                available_slots=available_slots,
             )
         finally:
             self.lock.release()
 
     def _restore_locked(
         self, slot: Slot, expected_generation_uuid: str, target_udid: str,
-        *, confirm_only_backup: bool = False
+        *, confirm_only_backup: bool = False,
+        available_slots: list[dict[str, object]] | None = None,
     ) -> None:
         try:
             filesystem_type = self.storage_guard.validate()
@@ -227,7 +230,7 @@ class BackupRestorer:
             raise RestoreError("external backup SSD identity check failed") from exc
 
         source_udid = self.config.device_udid
-        available = self._inspect_restore_slots(filesystem_type)
+        available = available_slots if available_slots is not None else self._inspect_restore_slots(filesystem_type)
         accepted_backups = [item for item in available if item.get("accepted") is True]
         if len(accepted_backups) == 1 and not confirm_only_backup:
             raise RestoreError("only one accepted backup is available; repeat restore with explicit single-backup confirmation")
