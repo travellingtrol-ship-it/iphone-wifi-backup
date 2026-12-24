@@ -28,22 +28,6 @@ class FullBackupAssessment:
     reason: str
 
 
-@dataclass(frozen=True)
-class NoVerifiedBackupAssessment:
-    overdue: bool
-    alert_due: bool
-    days_since: int | None
-    reason: str
-
-
-def assess_no_verified_backup(state: PersistentState, now: datetime, *, max_days: int = 10) -> NoVerifiedBackupAssessment:
-    last = state.scheduler.last_success_at
-    if last is None:
-        return NoVerifiedBackupAssessment(True, True, None, "no successful verified backup recorded")
-    days = (now - last).days
-    return NoVerifiedBackupAssessment(days > max_days, days > max_days, days, f"{days} days since the last successful verified backup")
-
-
 def assess_storage(
     free_bytes: int,
     state: PersistentState,
@@ -90,5 +74,5 @@ def assess_full_backup_age(
     return FullBackupAssessment(
         overdue=overdue,
         alert_due=due,
-        reason="full backup is overdue" if overdue else "full backup age is within policy",
+        reason="more than ten days since the last successful full backup" if overdue else "full backup age is within policy",
     )

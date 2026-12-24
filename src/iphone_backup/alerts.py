@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .durability import atomic_write_json, open_directory_nofollow
 from .models import PersistentState
-from .monitor import GIB, assess_full_backup_age, assess_storage, assess_no_verified_backup
+from .monitor import GIB, assess_full_backup_age, assess_storage
 from .notifications import Notification, NotificationDispatcher
 from .state_store import StateStore
 
@@ -109,65 +109,6 @@ class AlertService:
             mode=0o600,
         )
 
-    def _alert_quota_path(self) -> Path:
-        return self.state_store.path.with_name("alert-quota.json")
-
-    def _type_deliveries(self) -> dict[str, dict[str, datetime]]:
-        path = self._alert_quota_path()
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"alert quota state cannot be read: {exc}") from exc
-        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
-            raise RuntimeError("alert quota state has an unsupported schema")
-        result: dict[str, dict[str, datetime]] = {}
-        for alert_type, channels in raw.items():
-            if alert_type == "schema_version":
-                continue
-            if not isinstance(alert_type, str) or not isinstance(channels, dict):
-                raise RuntimeError("alert quota record is malformed")
-            parsed = {}
-            for channel, value in channels.items():
-                if channel not in {"email", "iphone"} or not isinstance(value, str):
-                    raise RuntimeError("alert quota channel record is malformed")
-                stamp = datetime.fromisoformat(value)
-                if stamp.tzinfo is None or stamp.utcoffset() is None:
-                    raise RuntimeError("alert quota timestamp lacks timezone")
-                parsed[channel] = stamp
-            result[alert_type] = parsed
-        return result
-
-    def _type_channels_due_today(self, alert_type: str, now: datetime) -> set[str]:
-        deliveries = self._type_deliveries().get(alert_type, {})
-        local_date = now.astimezone(self.timezone).date()
-        return {channel for channel in ("email", "iphone") if channel not in deliveries or deliveries[channel].astimezone(self.timezone).date() != local_date}
-
-    def _record_type_delivery(self, alert_type: str, now: datetime, channels: set[str]) -> None:
-        deliveries = self._type_deliveries()
-        current = deliveries.setdefault(alert_type, {})
-        for channel in channels:
-            if channel in {"email", "iphone"}:
-                current[channel] = now
-        payload = {"schema_version": 1}
-        for kind, sent in deliveries.items():
-            payload[kind] = {channel: stamp.astimezone(self.timezone).isoformat() for channel, stamp in sent.items()}
-        atomic_write_json(self._alert_quota_path(), payload, mode=0o600)
-
-    def send_typed_alert(self, alert_type: str, notification: Notification, now: datetime):
-        return self._send(notification, now, storage_due=False, full_due=False, alert_type=alert_type)
-
-    def no_verified_backup_alert(self, now: datetime):
-        state = self.state_store.load()
-        assessment = assess_no_verified_backup(state, now)
-        if not assessment.alert_due:
-            return []
-        return self._send(
-            Notification("No verified iPhone backup recently", assessment.reason + ". The last accepted backup remains available; resolve the current attempt before the recovery window grows further.", 4),
-            now, storage_due=False, full_due=False, alert_type="no_verified",
-        )
-
     def _record_event(self, now: datetime, *, storage_due: bool, full_due: bool) -> None:
         def update(current: PersistentState) -> PersistentState:
             return PersistentState(
@@ -188,15 +129,14 @@ class AlertService:
         *,
         storage_due: bool,
         full_due: bool,
-        alert_type: str,
     ):
-        channels = self._type_channels_due_today(alert_type, now)
+        channels = self._channels_due_today(now)
         if not channels:
             return []
         results = self.dispatcher.send(notification, channels=channels)
         successful = {result.channel for result in results if result.delivered}
         if successful:
-            self._record_type_delivery(alert_type, now, successful)
+            self._record_channel_deliveries(now, successful)
             self._record_event(now, storage_due=storage_due, full_due=full_due)
         return results
 
@@ -230,7 +170,6 @@ class AlertService:
             now,
             storage_due=storage.alert_due,
             full_due=full_age.alert_due,
-            alert_type="maintenance",
         )
 
     def fallback_warning_alert(self, message: str, now: datetime):
@@ -259,7 +198,6 @@ class AlertService:
             now,
             storage_due=True,
             full_due=False,
-            alert_type="storage",
         )
 
     def full_backup_age_alert(self, now: datetime):
@@ -276,5 +214,4 @@ class AlertService:
             now,
             storage_due=False,
             full_due=True,
-            alert_type="full_age",
         )
