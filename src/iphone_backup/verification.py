@@ -221,7 +221,7 @@ class EncryptedBackupVerifier:
                 raise VerificationError("backup completion receipt must be a single-link file")
             if info.st_size > max_bytes:
                 raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
-            chunks: list[bytes] = []
+            raw = bytearray()
             total = 0
             while True:
                 try:
@@ -234,11 +234,10 @@ class EncryptedBackupVerifier:
                     raise VerificationError("backup completion receipt cannot be read") from exc
                 if not piece:
                     break
-                chunks.append(piece)
                 total += len(piece)
                 if total > max_bytes:
                     raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
-            raw = b"".join(chunks)
+                raw.extend(piece)
         except VerificationError:
             raise
         finally:
@@ -249,7 +248,7 @@ class EncryptedBackupVerifier:
                     pass
 
         try:
-            marker = json.loads(raw.decode("utf-8"))
+            marker = json.loads(raw)
         except (UnicodeError, ValueError) as exc:
             raise VerificationError("backup completion receipt is unreadable") from exc
         if not isinstance(marker, dict):
