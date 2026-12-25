@@ -1,4 +1,4 @@
-"""Single-run orchestration for discovery, staging, verification and A/B commit."""
+"""Single-run orchestration for discovery, in-place writing, verification and A/B commit."""
 from __future__ import annotations
 
 import importlib.metadata
