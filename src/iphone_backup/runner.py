@@ -1208,7 +1208,7 @@ class BackupRunner:
             tx=tx,
         )
 
-    def _execute_writer_and_audit(
+    def _run_writer(
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
     ) -> None:
         now = ctx.now
@@ -1270,6 +1270,12 @@ class BackupRunner:
             ctx.writer_stopped = True
             raise
 
+        return None
+
+    def _audit_and_publish_marker(
+        self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
+    ) -> None:
+        now = ctx.now
         if prepared.candidate_path.is_symlink() or not prepared.candidate_path.is_dir():
             raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
@@ -1341,6 +1347,12 @@ class BackupRunner:
         )
         write_marker(prepared.candidate_path, marker)
         return None
+
+    def _execute_writer_and_audit(
+        self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
+    ) -> None:
+        self._run_writer(ctx, prepared)
+        self._audit_and_publish_marker(ctx, prepared)
 
     def _register_and_promote(
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
