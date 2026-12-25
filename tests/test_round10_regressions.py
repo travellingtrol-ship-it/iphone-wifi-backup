@@ -32,7 +32,7 @@ def _cache_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     def audit(*_args):
         calls["audit"] += 1
-        return 1, 7, "ok"
+        return 1, 7, "ok", {}
 
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
