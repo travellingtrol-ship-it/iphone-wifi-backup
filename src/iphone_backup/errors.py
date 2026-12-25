@@ -9,13 +9,17 @@ def classify_error(exc: BaseException) -> str:
     from .backup_tool import BackupToolError, LowBatteryError, LowSpaceError
     from .device_discovery import DeviceDiscoveryError
     from .generation import GenerationError
-    from .storage import StorageIdentityError, StorageOperationError
+    from .storage import StorageIdentityError, StorageOperationError, UnsafeBackupPathError
     from .transaction import NeedsOperatorError, TransactionError
     from .verification import VerificationError
 
     if isinstance(exc, NeedsOperatorError):
         return "needs_operator"
     if isinstance(exc, TransactionError):
+        return "needs_operator"
+    # A symlink in the backup tree is a persistent unsafe layout, not a
+    # transient storage outage; an operator must inspect it before retrying.
+    if isinstance(exc, UnsafeBackupPathError):
         return "needs_operator"
     if isinstance(exc, (StorageIdentityError, StorageOperationError, DeviceDiscoveryError, LowBatteryError, LowSpaceError, OSError)):
         return "retryable"
