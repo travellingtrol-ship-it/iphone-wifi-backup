@@ -499,7 +499,7 @@ class BackupRunner:
         except FileNotFoundError:
             return False
         except OSError:
-            # An unreadable marker path is ambiguous; preserving staging is safer.
+            # An unreadable marker path is ambiguous; preserving target WIP is safer.
             return True
 
     def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
@@ -518,7 +518,7 @@ class BackupRunner:
         if current.phase not in precommit_phases:
             return
         if not self._writer_exit_confirmed(current):
-            self.logger.critical("preserving PREPARING staging because writer exit is not proven")
+            self.logger.critical("preserving PREPARING target WIP because writer exit is not proven")
             return
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
             marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
@@ -560,7 +560,7 @@ class BackupRunner:
             return True
         except OSError:
             # Permission errors and other ambiguous outcomes mean the group may
-            # still exist; preserving staging is the only safe decision.
+            # still exist; preserving target WIP is the only safe decision.
             return False
 
     def _recover_interrupted_preparing(self) -> str | None:
@@ -1399,7 +1399,7 @@ class BackupRunner:
                 return outcome
             return self._run_writer_and_verify(ctx)
         except ShutdownIncompleteError as exc:
-            self.logger.critical("backup writer shutdown could not be proven; staging preserved: %s", exc)
+            self.logger.critical("backup writer shutdown could not be proven; target WIP preserved: %s", exc)
             return "needs-operator:writer-shutdown"
         except NeedsOperatorError as exc:
             self.logger.critical("transaction requires operator resolution: %s", exc)
@@ -1433,7 +1433,7 @@ class BackupRunner:
                 try:
                     self._abort_preparing_if_safe(ctx.writer_stopped)
                 except Exception as cleanup_error:
-                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
+                    self.logger.critical("WIP cleanup failed; transaction preserved: %s", cleanup_error)
             classification = classify_error(exc)
             self.logger.error("backup attempt classification=%s: %s", classification, exc)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
