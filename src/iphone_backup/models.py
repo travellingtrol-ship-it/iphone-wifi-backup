@@ -35,6 +35,8 @@ class TransactionPhase(StrEnum):
     PREPARING = "PREPARING"
     CANDIDATE_READY = "CANDIDATE_READY"
     SWAP_INTENT = "SWAP_INTENT"
+    # Legacy staged-transaction compatibility only. New in-place transactions
+    # never park or roll back the target predecessor.
     OLD_PARKED = "OLD_PARKED"
     NEW_INSTALLED = "NEW_INSTALLED"
     INSTALLED_VERIFIED = "INSTALLED_VERIFIED"
@@ -42,6 +44,8 @@ class TransactionPhase(StrEnum):
     RETIRE_INTENT = "RETIRE_INTENT"
     RETIRING = "RETIRING"
     DONE = "DONE"
+    # Legacy recovery states retained for journal compatibility and the
+    # existing staged-transaction regression tests; not emitted in-place.
     ROLLBACK_INTENT = "ROLLBACK_INTENT"
     CANDIDATE_REJECT_INTENT = "CANDIDATE_REJECT_INTENT"
     CANDIDATE_REJECTED = "CANDIDATE_REJECTED"
