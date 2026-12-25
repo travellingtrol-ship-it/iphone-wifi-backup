@@ -57,7 +57,6 @@ class FakeVerifier:
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
-            payload_audit_ok=True,
             details="test verifier",
         )
 
@@ -539,7 +538,7 @@ def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
     sentinel.write_bytes(b"existing backup data")
 
     runner = make_runner(config)
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc))
 
     assert result == "needs-operator:state-missing"
     assert sentinel.read_bytes() == b"existing backup data"
@@ -621,6 +620,9 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
     ):
         (fallback / name).write_bytes(data)
     write_completion_receipt(fallback, config.device_udid)
+    fallback_receipt = json.loads((fallback / ".backup-complete.json").read_text(encoding="utf-8"))
+    fallback_receipt["finished_at"] = "2026-12-18T00:00:00+00:00"
+    (fallback / ".backup-complete.json").write_text(json.dumps(fallback_receipt), encoding="utf-8")
     write_marker(
         fallback,
         GenerationMarker(
@@ -734,6 +736,11 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
         ):
             (path / name).write_bytes(data)
         write_completion_receipt(path, config.device_udid)
+        if slot is Slot.B:
+            receipt_path = path / ".backup-complete.json"
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            receipt["finished_at"] = "2026-12-17T00:01:00+00:00"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
         payloads[slot] = (path, (path / "preserve.bin").read_bytes())
 
     result = runner.initialize_state(
@@ -745,7 +752,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     assert result == "initialized:next-slot-A-pending"
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.A
-    assert state.scheduler.last_success_at == datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
+    assert state.scheduler.last_success_at == datetime(2026, 12, 17, 0, 1, tzinfo=timezone.utc)
     for slot, (path, payload) in payloads.items():
         marker = read_marker(path)
         assert marker.slot is slot
@@ -1307,7 +1314,7 @@ def test_candidate_symlink_is_rejected_without_publishing_receipt(
     monkeypatch.setattr(FakeBackupTool, "run", symlink_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
-    assert result == "failed"
+    assert result == "postponed-storage"
     assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
 
@@ -1333,7 +1340,7 @@ def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
     monkeypatch.setattr(FakeBackupTool, "run", failing_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
-    assert result == "failed"
+    assert result == "postponed-storage"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
 
 
