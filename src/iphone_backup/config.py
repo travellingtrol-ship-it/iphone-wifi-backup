@@ -186,6 +186,8 @@ class BackupConfig:
             state_dir / "state.json.lock",
             state_dir / "runner.log",
             state_dir / "settings-audit",
+            state_dir / "alert-quota.json",
+            state_dir / "alert-delivery.json",
         }
         if lock_path.parent != state_dir or lock_path in reserved_lock_paths:
             raise ConfigurationError(
