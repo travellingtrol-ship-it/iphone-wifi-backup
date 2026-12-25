@@ -203,8 +203,8 @@ class EncryptedBackupVerifier:
                 raise VerificationError("backup completion receipt is not a regular file")
             if info.st_nlink != 1:
                 raise VerificationError("backup completion receipt must be a single-link file")
-            if info.st_size > 65536:
-                raise VerificationError("backup completion receipt is unexpectedly large")
+            if info.st_size > 2 * 1024 * 1024 * 1024:
+                raise VerificationError("backup completion receipt exceeds the 2 GiB safety limit")
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -220,8 +220,8 @@ class EncryptedBackupVerifier:
                     break
                 chunks.append(piece)
                 total += len(piece)
-                if total > 65536:
-                    raise VerificationError("backup completion receipt is unexpectedly large")
+                if total > 2 * 1024 * 1024 * 1024:
+                    raise VerificationError("backup completion receipt exceeds the 2 GiB safety limit")
             raw = b"".join(chunks)
         except VerificationError:
             raise

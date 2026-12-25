@@ -603,6 +603,30 @@ def test_recovery_registers_marked_in_place_target_before_registration(tmp_path:
     assert store.load().transaction is None
 
 
+@pytest.mark.parametrize("phase", [TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT])
+def test_first_full_a_bootstrap_recovers_after_registration_in_each_precommit_phase(
+    tmp_path: Path, phase: TransactionPhase
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
+    current = store.load().transaction
+    assert current is not None and current.phase is TransactionPhase.CANDIDATE_READY
+    if phase is TransactionPhase.SWAP_INTENT:
+        manager._phase(current, TransactionPhase.SWAP_INTENT)
+
+    # Simulate a fresh process: the in-memory bootstrap flag is not persisted.
+    restarted = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    assert restarted.bootstrap_in_progress is False
+    assert restarted.recover() == "committed"
+    assert restarted.bootstrap_in_progress is True
+    assert Path(tx.active_path).is_dir()
+    assert store.load().transaction is None
+    assert store.load().scheduler.last_full_a_at is not None
+    assert not (root / "Backup-B").exists()
+
+
 def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
     from iphone_backup.state_store import StateStoreError
 

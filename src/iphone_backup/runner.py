@@ -287,8 +287,18 @@ class BackupRunner:
             try:
                 path = resolve_device_backup_path(self.config.backup_root, self.config.backup_root / f"Backup-{slot.value}", self.config.device_udid)
                 marker = read_marker(path)
-                if marker.slot is slot and marker.device_udid.casefold() == self.config.device_udid.casefold() and has_payload_audit_evidence(marker.verification):
-                    accepted.add(slot)
+                if (
+                    marker.slot is slot
+                    and marker.device_udid.casefold() == self.config.device_udid.casefold()
+                    and has_payload_audit_evidence(marker.verification)
+                    and marker.durability is not None
+                ):
+                    fresh = self.verifier.verify(path, self.config.device_udid)
+                    if (
+                        has_payload_audit_evidence(fresh)
+                        and fresh.file_count == marker.verification.file_count
+                    ):
+                        accepted.add(slot)
             except (OSError, GenerationError, StorageOperationError):
                 continue
         return accepted
@@ -969,10 +979,25 @@ class BackupRunner:
             scheduled_start is not None
             and full_refresh_due(state.scheduler, Slot.B, scheduled_start, self._scheduler_policy())
         )
-        full_scheduled = bool(plan.full or full_a_scheduled or full_b_scheduled)
-        if not plan.due and full_a_scheduled:
+        # A periodic refresh may replace the opposite slot's ordinary run
+        # only when that opposite slot is independently accepted. The sole
+        # missing-peer exception is the initial Full A bootstrap transaction.
+        initial_full_a_bootstrap = bool(
+            plan.slot is Slot.A
+            and plan.full
+            and state.scheduler.last_full_a_at is None
+            and state.scheduler.last_success_at is None
+            and state.scheduler.bootstrap_completed_at is None
+            and Slot.A not in accepted_slots
+        )
+        full_a_allowed = Slot.B in accepted_slots or initial_full_a_bootstrap
+        full_b_allowed = Slot.A in accepted_slots
+        full_a_active = full_a_scheduled and full_a_allowed
+        full_b_active = full_b_scheduled and full_b_allowed
+        full_scheduled = bool(plan.full or full_a_active or full_b_active)
+        if full_a_active:
             plan = replace(plan, slot=Slot.A, full=True)
-        elif not plan.due and full_b_scheduled:
+        elif full_b_active:
             plan = replace(plan, slot=Slot.B, full=True)
         prewarning_only = False
         if not plan.due:

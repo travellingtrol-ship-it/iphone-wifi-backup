@@ -1,4 +1,7 @@
 from dataclasses import replace
+import hashlib
+import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -8,11 +11,12 @@ from uuid import uuid4
 import pytest
 
 from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.adoption import LegacyGenerationAdopter
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.models import (DurabilityEvidence, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, VerificationEvidence, VerificationLevel, WriterState)
 from iphone_backup.restore import BackupRestorer, RestoreError
-from iphone_backup.verification import VerificationError
+from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
 from iphone_backup.state_store import StateStore
 
 
@@ -173,6 +177,75 @@ def test_restore_requires_single_backup_confirmation(tmp_path: Path) -> None:
             confirmed_target_udid="target-device",
             confirm_only_backup=False,
         )
+
+
+def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    backup = config.backup_root / "Backup-A" / config.device_udid
+    backup.mkdir(parents=True)
+    manifest = b"large-map-manifest"
+    (backup / "Manifest.db").write_bytes(manifest)
+
+    payload_hashes: dict[str, str] = {}
+    for index in range(720):
+        file_id = f"{index:040x}"
+        payload_dir = backup / file_id[:2]
+        payload_dir.mkdir(exist_ok=True)
+        payload = payload_dir / file_id
+        payload.write_bytes(f"payload-{index}".encode())
+        payload_hashes[file_id] = hashlib.sha256(payload.read_bytes()).hexdigest()
+
+    receipt = {
+        "schema": 1,
+        "writer_exit": 0,
+        "backup_udid": config.device_udid,
+        "finished_at": "2026-12-25T00:00:00+00:00",
+        "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+        "payload_hashes": payload_hashes,
+    }
+    receipt_path = backup / ".backup-complete.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert receipt_path.stat().st_size > 65536
+
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=config.device_udid))
+    audit_calls = 0
+
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
+        yield object()
+
+    def audit(_backup, path):
+        nonlocal audit_calls
+        audit_calls += 1
+        actual = {
+            item.name: hashlib.sha256(item.read_bytes()).hexdigest()
+            for directory in path.iterdir() if directory.is_dir()
+            for item in directory.iterdir() if item.is_file()
+        }
+        total = sum(item.stat().st_size for directory in path.iterdir() if directory.is_dir()
+                    for item in directory.iterdir() if item.is_file())
+        return len(actual), total, "large receipt payload audit", actual
+
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+
+    # Receipt parsing + content verification, then automatic legacy adoption.
+    first_evidence = verifier.verify(backup, config.device_udid)
+    assert first_evidence.file_count == 720
+    adopter = LegacyGenerationAdopter(config.backup_root, FakeGuard(), verifier.verify)
+    adopted = adopter.adopt(backup, slot=Slot.A, device_udid=config.device_udid)
+    assert adopted.durability is not None
+    assert adopted.verification.file_count == 720
+
+    # Restore inventory performs another fresh payload audit before listing it.
+    restorer = BackupRestorer(
+        config, verifier, storage_guard=FakeGuard(), discovery_factory=FakeDiscovery
+    )
+    accepted = restorer.list_accepted_backups()
+    assert any(item.get("slot") == "A" and item.get("accepted") is True for item in accepted)
+    assert audit_calls >= 4
 
 
 def test_restore_lists_latest_and_previous_and_uses_explicit_previous_choice(

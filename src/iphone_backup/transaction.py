@@ -839,7 +839,11 @@ class TransactionManager:
         # an accepted fallback. Reconstruct that exception after a process
         # restart from the persisted scheduler state and transaction identity.
         if (
-            tx.phase is TransactionPhase.PREPARING
+            tx.phase in {
+                TransactionPhase.PREPARING,
+                TransactionPhase.CANDIDATE_READY,
+                TransactionPhase.SWAP_INTENT,
+            }
             and tx.slot is Slot.A
             and tx.full_backup
             and state.scheduler.bootstrap_completed_at is None

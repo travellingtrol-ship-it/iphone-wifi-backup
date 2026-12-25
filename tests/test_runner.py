@@ -188,6 +188,102 @@ def test_runner_dependencies_are_injected_without_default_construction(
     assert injected.lock is original.lock
 
 
+@pytest.mark.parametrize(
+    ("due_slot", "accepted", "ordinary_slot", "expected_slot", "expected_full"),
+    [
+        (Slot.A, {Slot.B}, Slot.B, Slot.A, True),
+        (Slot.A, set(), Slot.B, Slot.B, False),
+        (Slot.B, {Slot.A}, Slot.A, Slot.B, True),
+        (Slot.B, set(), Slot.A, Slot.A, False),
+    ],
+)
+def test_full_refresh_redirect_requires_accepted_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    due_slot: Slot, accepted: set[Slot], ordinary_slot: Slot,
+    expected_slot: Slot, expected_full: bool,
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.runner import _RunContext
+    from iphone_backup.scheduler import BackupPlan
+
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    state = PersistentState(scheduler=SchedulerState(
+        last_success_at=now - timedelta(days=5),
+        pending_slot=None,
+    ))
+    monkeypatch.setattr(runner, "_accepted_slots", lambda: set(accepted))
+    monkeypatch.setattr(
+        runner_module, "plan_next_backup",
+        lambda *_args, **_kwargs: BackupPlan(
+            ordinary_slot, True, False, now - timedelta(hours=1), "ordinary due"
+        ),
+    )
+    monkeypatch.setattr(
+        runner_module, "full_refresh_due",
+        lambda _state, slot, *_args, **_kwargs: slot is due_slot,
+    )
+    ctx = _RunContext(now=now, state=state, storage=SimpleNamespace(proceed=True, reason=""))
+    assert runner._plan_due_and_gate(ctx) is None
+    assert ctx.plan.slot is expected_slot
+    assert ctx.plan.full is expected_full
+
+
+def test_deferred_full_refresh_does_not_promote_other_slots_ordinary_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.runner import _RunContext
+    from iphone_backup.scheduler import BackupPlan
+
+    install_fakes(monkeypatch)
+    runner = make_runner(make_config(tmp_path))
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(runner, "_accepted_slots", lambda: {Slot.A})
+    monkeypatch.setattr(
+        runner_module, "plan_next_backup",
+        lambda *_args, **_kwargs: BackupPlan(
+            Slot.B, True, False, now - timedelta(hours=1), "ordinary B run"
+        ),
+    )
+    monkeypatch.setattr(
+        runner_module, "full_refresh_due",
+        lambda _state, slot, *_args, **_kwargs: slot is Slot.A,
+    )
+    ctx = _RunContext(
+        now=now,
+        state=PersistentState(scheduler=SchedulerState(last_success_at=now - timedelta(days=5))),
+        storage=SimpleNamespace(proceed=True, reason=""),
+    )
+    assert runner._plan_due_and_gate(ctx) is None
+    assert ctx.plan.slot is Slot.B
+    assert ctx.plan.full is False
+
+
+def test_initial_full_a_bootstrap_remains_the_only_missing_peer_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.runner import _RunContext
+    from iphone_backup.scheduler import BackupPlan
+
+    install_fakes(monkeypatch)
+    runner = make_runner(make_config(tmp_path))
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(runner, "_accepted_slots", lambda: set())
+    monkeypatch.setattr(
+        runner_module, "plan_next_backup",
+        lambda *_args, **_kwargs: BackupPlan(Slot.A, True, True, now, "initial Full A"),
+    )
+    monkeypatch.setattr(runner_module, "full_refresh_due", lambda *_args, **_kwargs: False)
+    ctx = _RunContext(now=now, state=PersistentState(), storage=SimpleNamespace(proceed=True, reason=""))
+    assert runner._plan_due_and_gate(ctx) is None
+    assert ctx.plan.slot is Slot.A
+    assert ctx.plan.full is True
+
+
 def test_runner_executes_full_a_then_full_b_then_incremental_a(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
