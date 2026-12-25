@@ -622,6 +622,7 @@ class BackupRunner:
                     marker_a = adopted_markers.get(Slot.A)
                     marker_b = adopted_markers.get(Slot.B)
                     scheduler = SchedulerState(
+                        last_success_at=max(marker.created_at for marker in adopted_markers.values()),
                         last_slot=latest_slot,
                         last_full_a_at=(
                             marker_a.created_at
@@ -631,6 +632,11 @@ class BackupRunner:
                         last_full_b_at=(
                             marker_b.created_at
                             if marker_b is not None and marker_b.full_backup is True
+                            else None
+                        ),
+                        full_a_anchor_at=(
+                            marker_a.created_at
+                            if marker_a is not None and marker_a.full_backup is True
                             else None
                         ),
                         pending_slot=next_slot,
