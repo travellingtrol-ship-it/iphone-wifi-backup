@@ -1261,6 +1261,10 @@ class BackupRunner:
                         self.logger.exception("could not send deferred low-space warning")
             ctx.writer_stopped = True
             self.storage_guard.validate()
+            if prepared.candidate_path.is_symlink():
+                raise BackupToolError(
+                    "pymobiledevice3 produced a symlink instead of a device backup directory"
+                )
             info_signature_after = self._info_plist_signature(prepared.candidate_path)
             if info_signature_after is None or info_signature_after == info_signature_before:
                 raise BackupToolError(
