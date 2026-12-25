@@ -38,6 +38,10 @@ class StorageOperationError(RuntimeError):
     """A safe filesystem operation could not be completed."""
 
 
+class UnsafeBackupPathError(StorageOperationError):
+    """A backup path contains a symlink or other unsafe directory component."""
+
+
 class StorageGuard:
     """Require the configured mountpoint to be backed by the expected UUID."""
 
@@ -170,7 +174,7 @@ def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Pa
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect path {current}: {exc}") from exc
         if stat.S_ISLNK(info.st_mode):
-            raise StorageOperationError(f"symlink in backup path: {current}")
+            raise UnsafeBackupPathError(f"symlink in backup path: {current}")
     return path
 
 
@@ -184,7 +188,9 @@ def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: 
         return slot_root / device_udid
     except OSError as exc:
         raise StorageOperationError(f"cannot inspect backup slot directory: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(info.st_mode):
+        raise UnsafeBackupPathError("backup slot must not be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
         raise StorageOperationError("backup slot must be a real directory")
     try:
         children = list(slot_root.iterdir())
@@ -199,7 +205,9 @@ def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: 
         )
     child = matches[0]
     child_info = child.lstat()
-    if stat.S_ISLNK(child_info.st_mode) or not stat.S_ISDIR(child_info.st_mode):
+    if stat.S_ISLNK(child_info.st_mode):
+        raise UnsafeBackupPathError("iPhone backup directory must not be a symlink")
+    if not stat.S_ISDIR(child_info.st_mode):
         raise StorageOperationError("iPhone backup directory must be a real directory")
     return child
 
