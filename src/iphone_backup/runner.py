@@ -300,7 +300,12 @@ class BackupRunner:
                         and fresh.file_count == marker.verification.file_count
                     ):
                         accepted.add(slot)
-            except (OSError, GenerationError, StorageOperationError, VerificationError):
+            except (OSError, GenerationError, StorageOperationError, VerificationError) as exc:
+                self.logger.warning(
+                    "slot %s is not currently accepted; continuing to inspect its peer: %s",
+                    slot.value,
+                    exc,
+                )
                 continue
         return accepted
 
