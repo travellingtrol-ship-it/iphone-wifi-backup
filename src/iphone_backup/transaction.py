@@ -26,6 +26,7 @@ from .models import (
     VerificationEvidence,
     VerificationLevel,
     WriterState,
+    RecoveryReason,
 )
 from .state_store import StateStore, StateStoreError
 from .verification import CompletionReceiptMissingError, has_payload_audit_evidence
@@ -185,7 +186,7 @@ class TransactionManager:
                 and self._exists(tx.active_path)
                 and not self._exists(tx.rollback_path)
             ):
-                self._operator(tx, "staged candidate lacks completion receipt; swap not applied")
+                self._operator(tx, "staged candidate lacks completion receipt; swap not applied", recovery_reason=RecoveryReason.RECEIPT_MISSING_SWAP)
             raise TransactionError("candidate verification could not be completed: completion receipt missing")
         except Exception as exc:
             raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
@@ -240,7 +241,7 @@ class TransactionManager:
                 self._fallback_audit_memo.add(tx.transaction_id)
                 return
             message = f"non-target slot {other_slot.value} needs attention: {reason}"
-            self._persist(replace(tx, recovery_note=message))
+            self._persist(replace(tx, recovery_note=message, recovery_reason=RecoveryReason.FALLBACK_ATTENTION))
             if self.alert_on_fallback_warning is not None and tx.transaction_id not in self._fallback_alerted_transactions:
                 self._fallback_alerted_transactions.add(tx.transaction_id)
                 try:
@@ -287,7 +288,7 @@ class TransactionManager:
         if warning is not None and warning.startswith(f"non-target slot {other_slot.value} "):
             self.state_store.update(lambda state: replace(state, last_fallback_warning=None), clear_fallback_warning=True)
         current = self._tx()
-        if current.recovery_note is not None and current.recovery_note.startswith("non-target slot "):
+        if current.recovery_reason is RecoveryReason.FALLBACK_ATTENTION:
             self._persist(replace(current, recovery_note=None))
         return
 
@@ -302,7 +303,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
-                last_fallback_warning=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else state.last_fallback_warning),
+                last_fallback_warning=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else state.last_fallback_warning),
             )
         try:
             self.state_store.update(transform)
@@ -312,7 +313,8 @@ class TransactionManager:
     def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
         updated = replace(
             tx, phase=phase,
-            recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None),
+            recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None),
+            recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE),
             operator_resume_phase=None
         )
         self._persist(updated)
@@ -339,12 +341,13 @@ class TransactionManager:
                 os.close(parent_fd)
         self._validate_storage()
 
-    def _operator(self, tx: TransactionRecord, reason: str) -> None:
+    def _operator(self, tx: TransactionRecord, reason: str, *, recovery_reason: RecoveryReason = RecoveryReason.NONE) -> None:
         resume_phase = tx.operator_resume_phase or tx.phase
         updated = replace(
             tx,
             phase=TransactionPhase.NEEDS_OPERATOR,
             recovery_note=reason[:1000],
+            recovery_reason=recovery_reason,
             operator_resume_phase=(
                 resume_phase if resume_phase is not TransactionPhase.NEEDS_OPERATOR else None
             ),
@@ -569,7 +572,7 @@ class TransactionManager:
         # The fallback helper persists attention notes; refresh the transaction
         # before carrying that note into candidate registration.
         tx = self._tx()
-        fallback_note = tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None
+        fallback_note = tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None
         ready = replace(
             tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=fallback_note,
             verification=candidate_marker.verification, durability=durability,
@@ -625,9 +628,9 @@ class TransactionManager:
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
             raise NeedsOperatorError("writer process-group exit is not confirmed")
         if action == "abandon-unapplied-swap":
-            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_note not in (
-                "staged candidate lacks completion receipt; swap not applied",
-                "abandonment in progress",
+            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_reason not in (
+                RecoveryReason.RECEIPT_MISSING_SWAP,
+                RecoveryReason.ABANDONMENT_IN_PROGRESS,
             ):
                 raise TransactionError("abandon-unapplied-swap is only permitted for a receipt-less unapplied swap")
             if tx.previous_uuid is None:
@@ -640,7 +643,7 @@ class TransactionManager:
                 # Preserve the original receipt-less diagnosis so this explicit
                 # abandonment action remains retryable after a transient audit failure.
                 latest = self._tx()
-                if latest.recovery_note != tx.recovery_note:
+                if latest.recovery_reason is not tx.recovery_reason or latest.recovery_note != tx.recovery_note:
                     self._persist(replace(latest, recovery_note=tx.recovery_note))
                 raise
             intent = replace(
@@ -648,6 +651,7 @@ class TransactionManager:
                 phase=TransactionPhase.NEEDS_OPERATOR,
                 operator_resume_phase=resume_phase,
                 recovery_note="abandonment in progress",
+                recovery_reason=RecoveryReason.ABANDONMENT_IN_PROGRESS,
             )
             self._persist(intent)
             candidate_path = Path(intent.candidate_path)
@@ -703,7 +707,7 @@ class TransactionManager:
         if action == "rollback":
             if resume_phase in post_commit_phases:
                 raise TransactionError("a committed generation cannot be rolled back")
-            if tx.recovery_note == "abandonment in progress" and not self._exists(tx.candidate_path):
+            if tx.recovery_reason is RecoveryReason.ABANDONMENT_IN_PROGRESS and not self._exists(tx.candidate_path):
                 raise NeedsOperatorError(
                     "Abandonment is already in progress; re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
                 )
@@ -951,7 +955,7 @@ class TransactionManager:
                     return PersistentState(
                         revision=state.revision,
                         scheduler=scheduler,
-                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None)),
+                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None)),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=PendingSettingsAudit(
