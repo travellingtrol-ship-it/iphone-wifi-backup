@@ -1343,4 +1343,8 @@ class BackupRunner:
                 return "postponed-storage"
             return "error"
         finally:
+            try:
+                self._storage_report("after")
+            except Exception:
+                self.logger.exception("could not write final storage accounting report")
             self.lock.release()
