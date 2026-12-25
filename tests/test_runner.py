@@ -539,7 +539,7 @@ def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
     sentinel.write_bytes(b"existing backup data")
 
     runner = make_runner(config)
-    result = runner.run_once(datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
     assert result == "needs-operator:state-missing"
     assert sentinel.read_bytes() == b"existing backup data"
@@ -1203,7 +1203,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
         config.device_udid.upper(), config.discovery_timeout_seconds
     )
 
-    result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
+    result = runner.run_once(datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc))
 
     assert result.startswith("backup-complete:A:full")
     assert FakeBackupTool.calls[0][0] == legacy_name
