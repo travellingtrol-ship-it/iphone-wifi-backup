@@ -259,7 +259,10 @@ class SettingsAudit:
                 if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                     raise SettingsAuditError(f"settings audit segment changed while opening: {name}")
                 raw = stream.read(self.MAX_LOG_SEGMENT_BYTES + 1)
-                os.fsync(stream.fileno())
+                if repair_tail:
+                    # Only the live append log may need a durability retry.
+                    # Archived segments were fsynced before atomic rotation.
+                    os.fsync(stream.fileno())
         except SettingsAuditError:
             raise
         except OSError as exc:
