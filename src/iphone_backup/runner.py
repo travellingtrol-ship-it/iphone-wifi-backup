@@ -316,7 +316,7 @@ class BackupRunner:
             return True
         return False
 
-    def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> None:
+    def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> bool:
         other = Slot.B if slot is Slot.A else Slot.A
         body = f"Backup attempt in slot {slot.value} has not produced a fully operational backup after {elapsed.total_seconds()/3600:.0f}h. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}. The accepted backup in slot {other.value} is untouched. Remedy: check battery, device availability, storage and runner logs; resolve operator-required transactions."
         results = self.alerts.send_typed_alert(
