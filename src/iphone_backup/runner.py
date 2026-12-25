@@ -751,6 +751,8 @@ class BackupRunner:
                 self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
                 return "notifications-not-configured"
 
+            accepted_slots = self._accepted_slots()
+            bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
             plan = plan_next_backup(state.scheduler, now, self._scheduler_policy())
             zone = ZoneInfo(self.config.timezone_name)
             due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
@@ -852,8 +854,6 @@ class BackupRunner:
                 self._record_attempt_failure(plan.slot, f"battery low: {reason}")
                 return "postponed-battery-low"
 
-            accepted_slots = self._accepted_slots()
-            bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
             if bootstrap:
                 bootstrap_slot = Slot.A if Slot.A not in accepted_slots else Slot.B
                 plan = replace(plan, slot=bootstrap_slot, full=True, due=True, reason=f"install bootstrap {bootstrap_slot.value}")
