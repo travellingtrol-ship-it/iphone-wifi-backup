@@ -659,7 +659,7 @@ def test_installed_verified_in_place_candidate_can_be_abandoned_as_wip_without_t
     in_place = replace(
         current,
         candidate_path=tx.active_path,
-        phase=phase,
+        phase=TransactionPhase.INSTALLED_VERIFIED,
         previous_uuid=None,
         writer_state=WriterState.STOPPED,
     )
@@ -1825,7 +1825,7 @@ def test_first_full_a_in_place_restart_commits_and_schedules_b(
     in_place = replace(
         current,
         candidate_path=tx.active_path,
-        phase=TransactionPhase.INSTALLED_VERIFIED,
+        phase=phase,
         previous_uuid=None,
         writer_state=WriterState.STOPPED,
     )
@@ -1868,6 +1868,8 @@ def test_in_place_preparing_predecessor_marker_is_not_mistaken_for_candidate(
         candidate_path=tx.active_path,
         phase=TransactionPhase.PREPARING,
         writer_state=WriterState.NOT_STARTED,
+        writer_pgid=None,
+        writer_boot_id=None,
     ))
 
     restarted = TransactionManager(
