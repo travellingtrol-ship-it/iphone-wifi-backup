@@ -60,17 +60,18 @@ async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState
         async with await create_using_mobdev2(host) as lockdown:
             if lockdown.udid.casefold() != device_udid.casefold():
                 raise BatteryReadError("connected phone UDID does not match configured device")
-            raw = await DiagnosticsService(lockdown=lockdown).get_battery()
-            if not isinstance(raw, dict):
-                raise BatteryReadError("phone did not report battery information")
-            percent = raw.get("CurrentCapacity")
-            if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
-                percent = None
-            charging_value = raw.get("IsCharging")
-            external_value = raw.get("ExternalConnected")
-            known = isinstance(charging_value, bool) or isinstance(external_value, bool)
-            charging = bool(charging_value is True or external_value is True) if known else None
-            return BatteryState(percent, charging)
+            async with DiagnosticsService(lockdown=lockdown) as diagnostics:
+                raw = await diagnostics.get_battery()
+                if not isinstance(raw, dict):
+                    raise BatteryReadError("phone did not report battery information")
+                percent = raw.get("CurrentCapacity")
+                if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
+                    percent = None
+                charging_value = raw.get("IsCharging")
+                external_value = raw.get("ExternalConnected")
+                known = isinstance(charging_value, bool) or isinstance(external_value, bool)
+                charging = bool(charging_value is True or external_value is True) if known else None
+                return BatteryState(percent, charging)
     try:
         return await asyncio.wait_for(read(), timeout=15.0)
     except asyncio.TimeoutError as exc:

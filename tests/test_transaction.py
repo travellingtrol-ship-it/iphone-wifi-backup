@@ -1608,6 +1608,7 @@ def test_abandonment_note_survives_predecessor_verification_failure(tmp_path: Pa
     pending = store.load().transaction
     assert pending is not None
     assert pending.recovery_note == "staged candidate lacks completion receipt; swap not applied"
+    assert pending.recovery_reason is RecoveryReason.RECEIPT_MISSING_SWAP
 
 
 def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

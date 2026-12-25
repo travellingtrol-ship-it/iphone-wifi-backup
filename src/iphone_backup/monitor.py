@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .models import PersistentState
-from .scheduler import full_backup_overdue
+from .scheduler import SchedulerPolicy, full_backup_overdue
 
 
 GIB = 1024**3
@@ -40,8 +40,10 @@ def assess_no_verified_backup(state: PersistentState, now: datetime, *, max_days
     last = state.scheduler.last_success_at
     if last is None:
         return NoVerifiedBackupAssessment(True, True, None, "no successful verified backup recorded")
-    days = (now - last).days
-    return NoVerifiedBackupAssessment(days > max_days, days > max_days, days, f"{days} days since the last successful verified backup")
+    elapsed = now - last
+    days = elapsed.days
+    overdue = elapsed > timedelta(days=max_days)
+    return NoVerifiedBackupAssessment(overdue, overdue, days, f"{days} days since the last successful verified backup")
 
 
 def assess_storage(
@@ -84,8 +86,13 @@ def assess_full_backup_age(
     state: PersistentState,
     now: datetime,
     timezone_name: str,
+    *,
+    full_interval_months: int = 3,
 ) -> FullBackupAssessment:
-    overdue = full_backup_overdue(state.scheduler, now)
+    overdue = full_backup_overdue(
+        state.scheduler, now,
+        SchedulerPolicy(full_interval_months=full_interval_months),
+    )
     due = overdue
     return FullBackupAssessment(
         overdue=overdue,

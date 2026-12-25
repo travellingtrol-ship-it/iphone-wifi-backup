@@ -284,6 +284,129 @@ def test_initial_full_a_bootstrap_remains_the_only_missing_peer_exception(
     assert ctx.plan.full is True
 
 
+def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.verification import VerificationError
+
+    runner = make_runner(make_config(tmp_path))
+    now = datetime.now(timezone.utc)
+    evidence = VerificationEvidence(
+        level=VerificationLevel.PAYLOAD_AUDIT,
+        verified_at=now,
+        file_count=1,
+        manifest_ok=True,
+        payload_audit_ok=True,
+    )
+    monkeypatch.setattr(
+        runner_module, "resolve_device_backup_path",
+        lambda root, slot_root, udid: Path(root) / slot_root.name / udid,
+    )
+    monkeypatch.setattr(
+        runner_module, "read_marker",
+        lambda path: SimpleNamespace(
+            slot=Slot(path.parent.name[-1]),
+            device_udid=runner.config.device_udid,
+            verification=evidence,
+            durability=object(),
+        ),
+    )
+    class Verifier:
+        def verify(self, path, _udid):
+            if Path(path).parent.name == "Backup-A":
+                raise VerificationError("malformed receipt in A")
+            return evidence
+    runner.verifier = Verifier()
+    assert runner._accepted_slots() == {Slot.B}
+
+
+def test_full_prewarning_quota_state_error_does_not_abort_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.battery import BatteryState, DeviceBatteryStates
+
+    runner = make_runner(make_config(tmp_path))
+    runner.alerts.send_typed_alert = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        RuntimeError("quota state unreadable")
+    )
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    assert runner._maybe_send_full_prewarning(
+        now + timedelta(hours=1),
+        now,
+        DeviceBatteryStates(BatteryState(50, False), BatteryState(50, False)),
+    ) is False
+
+
+def test_attempt_deadline_is_checked_before_low_space_postponement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.runner import _RunContext
+    from iphone_backup.scheduler import BackupPlan
+
+    runner = make_runner(make_config(tmp_path))
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    old_attempt = now - timedelta(hours=runner.config.attempt_deadline_hours + 1)
+    state = PersistentState(scheduler=SchedulerState(
+        last_success_at=now - timedelta(days=5),
+        attempt_started_at=old_attempt,
+    ))
+    monkeypatch.setattr(runner, "_accepted_slots", lambda: {Slot.A, Slot.B})
+    monkeypatch.setattr(
+        runner_module, "plan_next_backup",
+        lambda *_args, **_kwargs: BackupPlan(Slot.A, True, False, now - timedelta(hours=1), "due"),
+    )
+    monkeypatch.setattr(runner_module, "full_refresh_due", lambda *_args, **_kwargs: False)
+    notified = []
+    runner._notify_attempt_deadline = lambda slot, elapsed, state: notified.append((slot, elapsed)) or True
+    runner._record_failure_safely = lambda *_args: None
+    ctx = _RunContext(now=now, state=state, storage=SimpleNamespace(proceed=False, reason="low space"))
+    assert runner._plan_due_and_gate(ctx) == "postponed-low-space"
+    assert notified and notified[0][0] is Slot.A
+
+
+def test_existing_completion_receipt_is_removed_before_writer_and_replaced_afterward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    assert runner.run_once(start).startswith("backup-complete:A:full")
+    assert runner.run_once(start).startswith("backup-complete:B:full")
+
+    original_run = FakeBackupTool.run
+    observed = []
+
+    def check_receipt_removed(self, destination_parent, *, full, storage_mount):
+        active = Path(destination_parent) / self.config.device_udid
+        observed.append(
+            not (active / ".backup-complete.json").exists()
+            and not (active / ".iphone-backup-generation.json").exists()
+        )
+        return original_run(self, destination_parent, full=full, storage_mount=storage_mount)
+
+    monkeypatch.setattr(FakeBackupTool, "run", check_receipt_removed)
+    third = runner.run_once(start + timedelta(days=5))
+    active_a = config.backup_root / "Backup-A" / config.device_udid
+    assert third.startswith("backup-complete:A:incremental")
+    assert observed == [True]
+    assert (active_a / ".backup-complete.json").is_file()
+    assert (active_a / ".iphone-backup-generation.json").is_file()
+
+
+def test_runner_passes_configured_full_interval_to_alert_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    install_fakes(monkeypatch)
+    config = replace(make_config(tmp_path), full_interval_months=7)
+    runner = make_runner(config)
+    assert runner.alerts.full_interval_months == 7
+
+
 def test_runner_executes_full_a_then_full_b_then_incremental_a(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

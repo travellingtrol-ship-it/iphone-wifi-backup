@@ -86,9 +86,14 @@ def test_phone_external_power_status_exempts_percentage_floor(monkeypatch: pytes
     async def create_using_mobdev2(_host):
         return Lockdown()
 
+    service_closed = []
     class DiagnosticsService:
         def __init__(self, *, lockdown):
             self.lockdown = lockdown
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_args):
+            service_closed.append(True)
         async def get_battery(self):
             return {"CurrentCapacity": 10, "IsCharging": False, "ExternalConnected": True}
 
@@ -102,16 +107,54 @@ def test_phone_external_power_status_exempts_percentage_floor(monkeypatch: pytes
     state = asyncio.run(_read_phone_battery_async("192.0.2.1", "device-1"))
     assert state == BatteryState(10, True)
     assert battery_floor_ok(state, floor_percent=30)
+    assert service_closed == [True]
 
 
-def test_phone_probe_timeout_becomes_battery_read_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_phone_probe_timeout_closes_diagnostics_service(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = types.ModuleType("pymobiledevice3")
+    package.__path__ = []
+    lockdown_module = types.ModuleType("pymobiledevice3.lockdown")
+    diagnostics_module = types.ModuleType("pymobiledevice3.services.diagnostics")
+    services_module = types.ModuleType("pymobiledevice3.services")
+    services_module.__path__ = []
+    lockdown_closed = []
+    service_closed = []
+
+    class Lockdown:
+        udid = "device-1"
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): lockdown_closed.append(True)
+
+    async def create_using_mobdev2(_host): return Lockdown()
+
+    class DiagnosticsService:
+        def __init__(self, *, lockdown): self.lockdown = lockdown
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): service_closed.append(True)
+        async def get_battery(self): await asyncio.Event().wait()
+
+    lockdown_module.create_using_mobdev2 = create_using_mobdev2
+    diagnostics_module.DiagnosticsService = DiagnosticsService
+    monkeypatch.setitem(sys.modules, "pymobiledevice3", package)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", lockdown_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services", services_module)
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.services.diagnostics", diagnostics_module)
+
     async def timeout(coro, *, timeout):
-        coro.close()
+        task = asyncio.create_task(coro)
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
         raise asyncio.TimeoutError
 
     monkeypatch.setattr("iphone_backup.battery.asyncio.wait_for", timeout)
     with pytest.raises(BatteryReadError, match="timed out"):
         asyncio.run(_read_phone_battery_async("192.0.2.1", "device-1"))
+    assert service_closed == [True]
+    assert lockdown_closed == [True]
 
 
 def test_phone_probe_failure_is_unknown_and_preserves_laptop_state(monkeypatch: pytest.MonkeyPatch) -> None:

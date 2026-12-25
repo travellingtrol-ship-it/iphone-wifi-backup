@@ -720,7 +720,11 @@ class TransactionManager:
                 # abandonment action remains retryable after a transient audit failure.
                 latest = self._tx()
                 if latest.recovery_reason is not tx.recovery_reason or latest.recovery_note != tx.recovery_note:
-                    self._persist(replace(latest, recovery_note=tx.recovery_note))
+                    self._persist(replace(
+                        latest,
+                        recovery_note=tx.recovery_note,
+                        recovery_reason=tx.recovery_reason,
+                    ))
                 raise
             intent = replace(
                 tx,

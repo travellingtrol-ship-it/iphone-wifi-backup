@@ -44,6 +44,46 @@ def test_log_rotation_keeps_previous_rotated_file_until_replacement_is_ready(
     assert not temporary.exists()
 
 
+def test_battery_probe_time_counts_toward_writer_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup.battery import BatteryState, DeviceBatteryStates
+
+    process = FakeProcess(987655, None)
+    clock = [0.0]
+    stopped = []
+    monkeypatch.setattr("iphone_backup.backup_tool.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("iphone_backup.backup_tool._group_exists", lambda _pid: False)
+
+    def stop(_process, **_kwargs):
+        process.returncode = 0
+
+    monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", stop)
+
+    def slow_probe():
+        clock[0] = 11.0
+        return DeviceBatteryStates(BatteryState(90, True), BatteryState(90, True))
+
+    config = BackupToolConfig(
+        executable=executable(tmp_path),
+        device_udid="device-1",
+        timeout_seconds=10,
+        poll_interval_seconds=1,
+        battery_check_interval_seconds=1,
+    )
+    tool = PymobiledeviceBackupTool(
+        config,
+        free_space_probe=lambda _path: 200 * 1024**3,
+        monotonic=lambda: clock[0],
+        sleeper=lambda _seconds: None,
+        on_stopped=lambda: stopped.append(True),
+        device_battery_probe=slow_probe,
+    )
+    with pytest.raises(BackupTimeoutError, match="during battery monitoring"):
+        tool.run(tmp_path, full=False, storage_mount=tmp_path)
+    assert stopped == [True]
+
+
 def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:
     config = BackupToolConfig(
         executable=Path("/opt/venv/bin/pymobiledevice3"),

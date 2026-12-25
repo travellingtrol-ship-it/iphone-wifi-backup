@@ -24,6 +24,7 @@ class AlertService:
         timezone_name: str,
         min_free_bytes: int = 50 * GIB,
         alert_free_bytes: int = 100 * GIB,
+        full_interval_months: int = 3,
     ):
         self.state_store = state_store
         self.dispatcher = dispatcher
@@ -31,6 +32,7 @@ class AlertService:
         self.timezone = ZoneInfo(timezone_name)
         self.min_free_bytes = min_free_bytes
         self.alert_free_bytes = alert_free_bytes
+        self.full_interval_months = full_interval_months
 
     def _channel_deliveries(self) -> dict[str, datetime]:
         path = self.state_store.path.with_name("alert-delivery.json")
@@ -291,7 +293,10 @@ class AlertService:
 
     def full_backup_age_alert(self, now: datetime):
         state = self.state_store.load()
-        assessment = assess_full_backup_age(state, now, self.timezone_name)
+        assessment = assess_full_backup_age(
+            state, now, self.timezone_name,
+            full_interval_months=self.full_interval_months,
+        )
         if not assessment.alert_due:
             return []
         body = (

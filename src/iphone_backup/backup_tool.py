@@ -364,7 +364,13 @@ class PymobiledeviceBackupTool:
                     if states is not None and not device_batteries_floor_ok(states, laptop_floor_percent=self.config.laptop_battery_during_floor_percent, phone_floor_percent=self.config.phone_battery_during_floor_percent):
                         stop_and_notify()
                         raise LowBatteryError(f"backup stopped below the configured battery floor (laptop={states.laptop.percent}% charging={states.laptop.charging}, phone={states.phone.percent}% charging={states.phone.charging})")
-                    next_battery_check = now + self.config.battery_check_interval_seconds
+                    probe_finished = self.monotonic()
+                    if probe_finished - started >= self.config.timeout_seconds:
+                        stop_and_notify()
+                        raise BackupTimeoutError(
+                            f"backup exceeded {self.config.timeout_seconds} seconds during battery monitoring"
+                        )
+                    next_battery_check = probe_finished + self.config.battery_check_interval_seconds
                 remaining = max(0.0, self.config.timeout_seconds - (now - started))
                 self.sleeper(min(self.config.poll_interval_seconds, remaining))
         except BaseException:

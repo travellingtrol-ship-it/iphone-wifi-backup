@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -33,6 +33,38 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
     assert second == []
     assert len(dispatcher.sent) == 1
     assert store.load().last_storage_alert_at == now
+
+
+def test_full_backup_age_alert_uses_configured_full_interval(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    last_a = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    last_b = last_a + timedelta(days=5)
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+    store.save(PersistentState(
+        scheduler=SchedulerState(
+            last_success_at=last_b,
+            last_full_a_at=last_a,
+            last_full_b_at=last_b,
+        )
+    ), expected_revision=None)
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(
+        store, dispatcher, timezone_name="Europe/Brussels",
+        full_interval_months=6,
+    )
+    assert alerts.full_backup_age_alert(now) == []
+    assert dispatcher.sent == []
+
+
+def test_no_verified_backup_uses_full_elapsed_duration_not_truncated_days(tmp_path: Path) -> None:
+    from iphone_backup.monitor import assess_no_verified_backup
+
+    last = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    now = last + timedelta(days=10, hours=23)
+    state = PersistentState(scheduler=SchedulerState(last_success_at=last))
+    assessment = assess_no_verified_backup(state, now, max_days=10)
+    assert assessment.days_since == 10
+    assert assessment.overdue is True
 
 
 def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:

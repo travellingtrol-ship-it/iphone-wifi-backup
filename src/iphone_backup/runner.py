@@ -159,6 +159,7 @@ class BackupRunner:
                 timezone_name=config.timezone_name,
                 min_free_bytes=config.min_free_bytes,
                 alert_free_bytes=config.alert_free_bytes,
+                full_interval_months=config.full_interval_months,
             )
             self.transaction_manager = TransactionManager(
                 config.backup_root,
@@ -299,18 +300,40 @@ class BackupRunner:
                         and fresh.file_count == marker.verification.file_count
                     ):
                         accepted.add(slot)
-            except (OSError, GenerationError, StorageOperationError):
+            except (OSError, GenerationError, StorageOperationError, VerificationError):
                 continue
         return accepted
 
     def _notify_attempt_failed(self, slot: Slot, reason: str) -> None:
         body = f"Slot {slot.value} remains work in progress; it is not an accepted backup and is not recorded as a failed backup. Reason: {reason}. The other slot's accepted backup is untouched. Remedy: resolve the reported device, storage, or verification issue and retry."
-        for result in self.alerts.send_typed_alert("attempt_failed", Notification("iPhone backup attempt needs attention", body, 4), datetime.now(timezone.utc)):
+        try:
+            results = self.alerts.send_typed_alert(
+                "attempt_failed",
+                Notification("iPhone backup attempt needs attention", body, 4),
+                datetime.now(timezone.utc),
+            )
+        except Exception:
+            self.logger.exception("could not read alert quota state or deliver attempt-failure warning")
+            return
+        for result in results:
             if not result.delivered:
                 self.logger.error("attempt-failed notification delivery failed for %s: %s", result.channel, result.error)
 
     def _notify_battery_postponed(self, slot: Slot, reason: str) -> None:
-        for result in self.alerts.send_typed_alert("battery_low", Notification("iPhone backup postponed: battery low", f"Backup slot {slot.value} remains work in progress. Battery is below the start floor: {reason}. Connect both devices to power or charge them before retrying.", 3), datetime.now(timezone.utc)):
+        try:
+            results = self.alerts.send_typed_alert(
+                "battery_low",
+                Notification(
+                    "iPhone backup postponed: battery low",
+                    f"Backup slot {slot.value} remains work in progress. Battery is below the start floor: {reason}. Connect both devices to power or charge them before retrying.",
+                    3,
+                ),
+                datetime.now(timezone.utc),
+            )
+        except Exception:
+            self.logger.exception("could not read alert quota state or deliver battery warning")
+            return
+        for result in results:
             if not result.delivered:
                 self.logger.error("battery notification delivery failed for %s: %s", result.channel, result.error)
 
@@ -349,15 +372,19 @@ class BackupRunner:
         ):
             return False
         _hours, stage = min(eligible, key=lambda item: item[0])
-        results = self.alerts.send_typed_alert(
-            f"full_prewarning_{stage}",
-            Notification(
-                "Upcoming iPhone full backup",
-                f"The full backup is scheduled within {stage}. Connect both your phone and laptop to power so the transfer can complete without either device dropping below its battery floor.",
-                3,
-            ),
-            now,
-        )
+        try:
+            results = self.alerts.send_typed_alert(
+                f"full_prewarning_{stage}",
+                Notification(
+                    "Upcoming iPhone full backup",
+                    f"The full backup is scheduled within {stage}. Connect both your phone and laptop to power so the transfer can complete without either device dropping below its battery floor.",
+                    3,
+                ),
+                now,
+            )
+        except Exception:
+            self.logger.exception("could not read alert quota state or deliver full-backup prewarning")
+            return False
         if results and all(result.delivered for result in results):
             current = self.state_store.load().scheduler
             self._update_scheduler(
@@ -369,11 +396,15 @@ class BackupRunner:
     def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> bool:
         other = Slot.B if slot is Slot.A else Slot.A
         body = f"Backup attempt in slot {slot.value} has not produced a fully operational backup after {elapsed.total_seconds()/3600:.0f}h. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}. The accepted backup in slot {other.value} is untouched. Remedy: check battery, device availability, storage and runner logs; resolve operator-required transactions."
-        results = self.alerts.send_typed_alert(
-            "attempt_deadline",
-            Notification("iPhone backup attempt deadline exceeded", body, 4),
-            datetime.now(timezone.utc),
-        )
+        try:
+            results = self.alerts.send_typed_alert(
+                "attempt_deadline",
+                Notification("iPhone backup attempt deadline exceeded", body, 4),
+                datetime.now(timezone.utc),
+            )
+        except Exception:
+            self.logger.exception("could not read alert quota state or deliver attempt-deadline warning")
+            return False
         for result in results:
             if not result.delivered:
                 self.logger.error("attempt deadline notification failed for %s: %s", result.channel, result.error)
@@ -1019,13 +1050,6 @@ class BackupRunner:
         if not prewarning_only and scheduled_start is not None and not bootstrap and now.astimezone(zone) < scheduled_start:
             return "not-due"
 
-        if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
-            return "backoff"
-        if not prewarning_only and not storage.proceed:
-            self.logger.warning("backup postponed: %s", storage.reason)
-            self._record_failure_safely(state.scheduler.pending_slot or Slot.A, storage.reason)
-            return "postponed-low-space"
-
         if not prewarning_only and state.scheduler.attempt_started_at is not None:
             elapsed = now - state.scheduler.attempt_started_at
             if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
@@ -1033,6 +1057,13 @@ class BackupRunner:
                 if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
                     if self._notify_attempt_deadline(plan.slot, elapsed, state):
                         self._update_scheduler(attempt_deadline_warned_at=now)
+
+        if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
+            return "backoff"
+        if not prewarning_only and not storage.proceed:
+            self.logger.warning("backup postponed: %s", storage.reason)
+            self._record_failure_safely(state.scheduler.pending_slot or Slot.A, storage.reason)
+            return "postponed-low-space"
         if not prewarning_only:
             self._update_pending_slot(plan.slot)
 
