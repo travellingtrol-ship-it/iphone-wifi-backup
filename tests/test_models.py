@@ -9,6 +9,7 @@ from iphone_backup.models import (
     ModelError,
     PersistentState,
     PendingSettingsAudit,
+    RecoveryReason,
     SchedulerState,
     Slot,
     TransactionPhase,
@@ -199,3 +200,40 @@ def test_physical_restore_requires_explicit_payload_audit_evidence() -> None:
         payload_audit_ok=True,
     )
     assert VerificationEvidence.from_dict(evidence.to_dict()) == evidence
+
+
+
+def test_fixed_quarterly_anchor_and_recovery_reason_round_trip() -> None:
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    state = replace(
+        sample_state(),
+        scheduler=SchedulerState(last_success_at=now, full_a_anchor_at=now),
+        transaction=replace(
+            sample_state().transaction,
+            recovery_reason=RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+            recovery_note="target predecessor is WIP",
+        ),
+    )
+    restored = PersistentState.from_dict(state.to_dict())
+    assert restored.scheduler.full_a_anchor_at == now
+    assert restored.transaction is not None
+    assert restored.transaction.recovery_reason is RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS
+
+
+def test_in_place_candidate_path_may_equal_active_path() -> None:
+    now = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+    transaction = TransactionRecord(
+        transaction_id=str(uuid4()),
+        slot=Slot.A,
+        phase=TransactionPhase.PREPARING,
+        candidate_path="/mnt/backup/Backup-A/device-1",
+        active_path="/mnt/backup/Backup-A/device-1",
+        rollback_path="/mnt/backup/.rollback/tx/device-1",
+        rejected_path="/mnt/backup/.rejected/tx/device-1",
+        quarantine_path="/mnt/backup/.quarantine/tx/device-1",
+        candidate_uuid=str(uuid4()),
+        device_udid="test-device",
+        full_backup=True,
+        created_at=now,
+    )
+    assert transaction.candidate_path == transaction.active_path
