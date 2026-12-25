@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
+import stat
 import subprocess
 import time
 import threading
@@ -12,6 +13,43 @@ from pathlib import Path
 from typing import Callable
 
 from .storage import available_bytes
+
+
+def _rotate_log_if_needed(path: Path, *, max_bytes: int = 5 * 1024 * 1024) -> None:
+    """Keep the current writer log bounded, using a pinned parent directory."""
+    parent_fd = -1
+    try:
+        parent_fd = os.open(
+            path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupToolError("pymobiledevice3 log must be a single-link regular file")
+        if info.st_size <= max_bytes:
+            return
+        rotated = path.name + ".1"
+        try:
+            old = os.stat(rotated, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            old = None
+        if old is not None:
+            if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1:
+                raise BackupToolError("rotated pymobiledevice3 log is unsafe")
+            os.unlink(rotated, dir_fd=parent_fd)
+        os.rename(path.name, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BackupToolError:
+        raise
+    except OSError as exc:
+        raise BackupToolError(f"cannot safely rotate pymobiledevice3 log: {exc}") from exc
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
 
 
 class BackupToolError(RuntimeError):
@@ -217,6 +255,7 @@ class PymobiledeviceBackupTool:
             try:
                 output = subprocess.DEVNULL
                 if self.config.log_file is not None:
+                    _rotate_log_if_needed(self.config.log_file)
                     log_fd = os.open(self.config.log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
                     log_stream = os.fdopen(log_fd, "ab", buffering=0)
                     output = log_stream
