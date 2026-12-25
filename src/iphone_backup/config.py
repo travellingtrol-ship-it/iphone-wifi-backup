@@ -62,6 +62,8 @@ class BackupConfig:
     retry_backoff_base_seconds: int = 60
     retry_backoff_max_seconds: int = 3600
     retry_backoff_alert_after: int = 10
+    backup_interval_days: int = 5
+    full_interval_months: int = 3
 
     @classmethod
     def load(cls, path: Path) -> "BackupConfig":
@@ -97,7 +99,7 @@ class BackupConfig:
             "battery_check_interval_seconds", "attempt_deadline_hours",
             "attempt_warning_repeat_hours", "full_prewarning_stages_hours",
             "retry_backoff_base_seconds", "retry_backoff_max_seconds",
-            "retry_backoff_alert_after",
+            "retry_backoff_alert_after", "backup_interval_days", "full_interval_months",
         })
         notifications = section("notifications", {
             "sendmail", "email_sender", "email_recipient", "ntfy_server",
@@ -277,6 +279,8 @@ class BackupConfig:
         backoff_base = positive_integer(schedule, "retry_backoff_base_seconds", 60)
         backoff_max = positive_integer(schedule, "retry_backoff_max_seconds", 3600)
         backoff_alert = positive_integer(schedule, "retry_backoff_alert_after", 10)
+        backup_interval_days = positive_integer(schedule, "backup_interval_days", 5)
+        full_interval_months = positive_integer(schedule, "full_interval_months", 3)
         if backoff_max < backoff_base:
             raise ConfigurationError("retry_backoff_max_seconds must be >= retry_backoff_base_seconds")
         stages = schedule.get("full_prewarning_stages_hours", [6, 3, 0.25])
@@ -311,4 +315,6 @@ class BackupConfig:
             retry_backoff_base_seconds=backoff_base,
             retry_backoff_max_seconds=backoff_max,
             retry_backoff_alert_after=backoff_alert,
+            backup_interval_days=backup_interval_days,
+            full_interval_months=full_interval_months,
         )
