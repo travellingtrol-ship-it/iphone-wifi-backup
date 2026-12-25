@@ -92,6 +92,24 @@ def test_quarterly_full_a_grid_does_not_drift_when_refresh_is_late() -> None:
     assert full_refresh_due(state, Slot.B, datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
 
 
+def test_future_full_a_precedes_later_five_day_incremental_due_date() -> None:
+    anchor = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    delayed_a = datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc)
+    last_success = datetime(2026, 7, 29, 12, 0, tzinfo=timezone.utc)
+    state = SchedulerState(
+        last_success_at=last_success,
+        last_full_a_at=delayed_a,
+        last_full_b_at=datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc),
+        last_slot=Slot.B,
+        full_a_anchor_at=anchor,
+        bootstrap_completed_at=anchor,
+    )
+    plan = plan_next_backup(state, datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc))
+    assert not plan.due
+    assert plan.full and plan.slot is Slot.A
+    assert plan.due_at == datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)
+
+
 def test_pending_wip_slot_is_not_overtaken_by_full_refresh_in_other_slot() -> None:
     now = dt(25)
     state = SchedulerState(
