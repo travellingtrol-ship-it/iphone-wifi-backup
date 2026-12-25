@@ -90,5 +90,5 @@ def assess_full_backup_age(
     return FullBackupAssessment(
         overdue=overdue,
         alert_due=due,
-        reason="more than ten days since the last successful full backup" if overdue else "full backup age is within policy",
+        reason="full refresh is overdue beyond the fourteen-day grace period after its due date" if overdue else "full backup age is within policy",
     )
