@@ -103,12 +103,14 @@ def plan_next_backup(
         and state.last_full_a_at is not None
         and state.last_full_b_at is None
     )
-    if due_at is not None and now < due_at and not bootstrap_second_due:
-        return BackupPlan(next_slot(state), False, False, due_at, "backup interval has not elapsed")
-    if bootstrap_second_due:
-        return BackupPlan(Slot.B, True, True, due_at, "immediate bootstrap Full B")
+    # A quarterly Full A is anchored to its original calendar grid and is not
+    # delayed by the ordinary five-day incremental interval.
     if full_refresh_due(state, Slot.A, now, policy):
         return BackupPlan(Slot.A, True, True, due_at, "fixed-grid quarterly Full A due")
+    if bootstrap_second_due:
+        return BackupPlan(Slot.B, True, True, due_at, "immediate bootstrap Full B")
+    if due_at is not None and now < due_at:
+        return BackupPlan(next_slot(state), False, False, due_at, "backup interval has not elapsed")
     slot = next_slot(state)
     if full_refresh_due(state, Slot.B, now, policy):
         return BackupPlan(Slot.B, True, True, due_at, "Full B due five days after Full A")
