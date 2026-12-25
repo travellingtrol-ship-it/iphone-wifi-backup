@@ -111,16 +111,32 @@ def plan_next_backup(
         and state.last_full_a_at is not None
         and state.last_full_b_at is None
     )
+    a_due_at = next_full_a_due_at(state, policy)
+    b_due_at = full_b_due_at(state, policy)
+
+    # A failed or postponed attempt owns its slot until it is accepted. Do not
+    # let a newly due full refresh in the other slot overtake that WIP retry.
+    if state.pending_slot is not None:
+        slot = state.pending_slot
+        full = (
+            (slot is Slot.A and (state.last_full_a_at is None or (a_due_at is not None and now >= a_due_at)))
+            or (slot is Slot.B and (bootstrap_second_due or (b_due_at is not None and now >= b_due_at)))
+        )
+        pending_due_at = (
+            a_due_at if slot is Slot.A and full and a_due_at is not None
+            else b_due_at if slot is Slot.B and full and b_due_at is not None
+            else due_at
+        )
+        return BackupPlan(slot, True, full, pending_due_at, "retry pending slot")
+
     # A quarterly Full A is anchored to its original calendar grid and is not
     # delayed by the ordinary five-day incremental interval.
     if state.last_full_a_at is None:
         return BackupPlan(Slot.A, True, True, due_at, "initial Full A due")
-    a_due_at = next_full_a_due_at(state, policy)
     if a_due_at is not None and now >= a_due_at:
         return BackupPlan(Slot.A, True, True, a_due_at, "fixed-grid quarterly Full A due")
     if bootstrap_second_due:
         return BackupPlan(Slot.B, True, True, None, "immediate bootstrap Full B")
-    b_due_at = full_b_due_at(state, policy)
     if b_due_at is not None and now >= b_due_at:
         return BackupPlan(Slot.B, True, True, b_due_at, "Full B due five days after Full A")
     if due_at is not None and now < due_at:
