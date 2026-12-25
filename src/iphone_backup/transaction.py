@@ -571,21 +571,26 @@ class TransactionManager:
         candidate_marker = self._assert_candidate(
             tx, tx.candidate_path, require_durability=False
         )
-        if self._exists(tx.active_path):
-            if tx.previous_uuid is None:
-                if not tx.full_backup:
-                    raise TransactionError("damaged target predecessor requires a full replacement")
-                warning = f"target predecessor in slot {tx.slot.value} could not be adopted; preserving it in quarantine and installing a full replacement"
-                tx = replace(tx, recovery_note=warning)
-                self._persist(tx)
-                if self.alert_on_fallback_warning is not None:
-                    self.alert_on_fallback_warning(warning)
-            else:
-                previous_marker = self._assert_previous(tx, tx.active_path)
-                if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
-                    raise TransactionError("candidate and previous generation device identities differ")
-        elif tx.previous_uuid is not None:
-            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        in_place = tx.candidate_path == tx.active_path
+        if not in_place:
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    if not tx.full_backup:
+                        raise TransactionError("damaged target predecessor requires a full replacement")
+                    warning = f"target predecessor in slot {tx.slot.value} could not be adopted; installing a full replacement"
+                    tx = replace(
+                        tx, recovery_note=warning,
+                        recovery_reason=RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+                    )
+                    self._persist(tx)
+                    if self.alert_on_fallback_warning is not None:
+                        self.alert_on_fallback_warning(warning)
+                else:
+                    previous_marker = self._assert_previous(tx, tx.active_path)
+                    if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
+                        raise TransactionError("candidate and previous generation device identities differ")
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
             if self._exists(value):
                 raise TransactionError(f"transaction destination already exists: {value}")
@@ -608,18 +613,18 @@ class TransactionManager:
         self._validate_storage()
         candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
         self._verify_candidate(tx, tx.candidate_path)
-        if tx.previous_uuid is not None:
-            # The generation occupying the target slot is the one that would
-            # otherwise be parked and later retired. Prove it is still fully
-            # restore-ready before any promotion namespace change.
+        if tx.previous_uuid is not None and not in_place:
+            # The staged-copy transaction still retains the target predecessor.
             self._verify_previous_generation(tx, tx.active_path)
         self._verify_other_slot_fallback(tx)
         # The fallback helper persists attention notes; refresh the transaction
         # before carrying that note into candidate registration.
         tx = self._tx()
         fallback_note = tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None
+        fallback_reason = tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE
         ready = replace(
             tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=fallback_note,
+            recovery_reason=fallback_reason,
             verification=candidate_marker.verification, durability=durability,
         )
         try:
@@ -636,6 +641,12 @@ class TransactionManager:
             )
         except StateStoreError as exc:
             raise TransactionError(f"cannot register candidate: {exc}") from exc
+
+    def verify_other_slot_fallback_before_write(self, tx: TransactionRecord) -> None:
+        """Require the non-target accepted backup before any in-place target mutation."""
+        if tx.candidate_path != tx.active_path:
+            raise TransactionError("pre-write fallback check is reserved for in-place transactions")
+        self._verify_other_slot_fallback(tx)
 
     def promote(self) -> str:
         """Promote a registered candidate, commit scheduler credit, then retire old data."""
