@@ -54,7 +54,9 @@ def read_laptop_battery() -> BatteryState:
 def battery_floor_ok(state: BatteryState, *, floor_percent: int) -> bool:
     return state.charging is True or state.percent is None or state.percent >= floor_percent
 
-async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState:
+async def _read_phone_battery_async(
+    host: str, device_udid: str, *, timeout_seconds: float = 15.0
+) -> BatteryState:
     async def read() -> BatteryState:
         from pymobiledevice3.lockdown import create_using_mobdev2
         from pymobiledevice3.services.diagnostics import DiagnosticsService
@@ -74,25 +76,34 @@ async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState
                 charging = bool(charging_value is True or external_value is True) if known else None
                 return BatteryState(percent, charging)
     try:
-        return await asyncio.wait_for(read(), timeout=15.0)
+        bounded_timeout = max(0.01, float(timeout_seconds))
+        return await asyncio.wait_for(read(), timeout=bounded_timeout)
     except asyncio.TimeoutError as exc:
-        raise BatteryReadError("phone battery read timed out after 15 seconds") from exc
+        raise BatteryReadError(
+            f"phone battery read timed out after {timeout_seconds:.2f} seconds"
+        ) from exc
     except BatteryReadError:
         raise
     except Exception as exc:
         raise BatteryReadError(f"phone battery read failed ({type(exc).__name__})") from exc
 
-def read_phone_battery(host: str, device_udid: str) -> BatteryState:
+def read_phone_battery(
+    host: str, device_udid: str, *, timeout_seconds: float = 15.0
+) -> BatteryState:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(_read_phone_battery_async(host, device_udid))
+        return asyncio.run(
+            _read_phone_battery_async(host, device_udid, timeout_seconds=timeout_seconds)
+        )
     raise BatteryReadError("synchronous battery probe cannot run inside an event loop")
 
-def read_device_batteries(host: str, device_udid: str) -> DeviceBatteryStates:
+def read_device_batteries(
+    host: str, device_udid: str, *, timeout_seconds: float = 15.0
+) -> DeviceBatteryStates:
     laptop = read_laptop_battery()
     try:
-        phone = read_phone_battery(host, device_udid)
+        phone = read_phone_battery(host, device_udid, timeout_seconds=timeout_seconds)
     except BatteryReadError as exc:
         logging.getLogger("iphone_backup").warning(
             "phone battery telemetry unavailable; treating phone battery as unknown and non-blocking: %s",
