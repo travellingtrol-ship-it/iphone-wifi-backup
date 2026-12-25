@@ -4,6 +4,10 @@
 **Platform target:** Ubuntu 26.04, Python 3.12, systemd user services.  
 **Backup engine:** `pymobiledevice3` MobileBackup2 with `pyiosbackup` encrypted-manifest verification.
 
+## About this project
+
+I am not a programmer. I wanted a working solution for my own iPhone backups and am sharing the code publicly so it cannot be patented or otherwise abused. Independent reviews are welcome. All usage is at your own risk: I do not guarantee this is a safe way to back up personal data. See `LICENSE`, `LICENSING.md` and `LEGAL-NOTICE.md`.
+
 This branch is a clean implementation in `src/iphone_backup/`. It does not use the previous runner as its implementation foundation.
 
 ## Intended backup policy
@@ -28,7 +32,7 @@ The package is split by responsibility:
 - `config.py` — strict TOML configuration and path validation.
 - `device_discovery.py` — paired-UDID Bonjour discovery.
 - `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks.
-- `working_copy.py` — independent incremental staging with symlink/hardlink/special-file rejection and byte verification.
+- `runner.py` and `transaction.py` — in-place A/B writes, WIP recovery, verified fallback protection and durable commit.
 - `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
 - `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
 - `transaction.py` — journalled PREPARING, candidate registration, promotion, rollback, retirement, recovery and phase-aware operator resolution.
@@ -41,7 +45,7 @@ The package is split by responsibility:
 
 Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a writer-exit receipt. Before the receipt is written, the candidate verifier decrypts and enumerates the manifest, resolves every regular-file entry by its 40-character file identifier to the MobileBackup2 payload path `<first-two-id-characters>/<file-id>`, opens each payload without following symlinks, requires a single-link regular file on the backup filesystem, decrypts it, and compares the plaintext length with the manifest's recorded size. It also inventories the two-character payload directories and rejects missing, extra/orphan, symlinked, hard-linked or special payload entries. An unresolved identifier or unsafe path fails the whole audit; no entries are silently skipped.
 
-The current `pyiosbackup` manifest adapter exposes the per-file identifier and plaintext size but no per-file content digest. Payload integrity is therefore verified by reading/decrypting each payload and checking its recorded plaintext size; no per-file content hash is available. The completion receipt is an integrity consistency check (writer-exit status plus the Manifest.db digest), not cryptographic authentication: a local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed. Full end-to-end restore success is proven only by the hardware restore test.
+The completion receipt now also carries a per-payload SHA-256 map computed during the same plaintext-decryption pass as PAYLOAD_AUDIT. On later verification, the freshly computed map is compared with the receipt; this detects a payload that changed after the receipt was written. It is a consistency check, not cryptographic authentication, and it does not prove that the writer originally wrote the correct bytes. A local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed; that hardware restore remains the correctness proof.
 
 A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before an ordinary in-place update begins, the non-target A/B slot is freshly verified to PAYLOAD_AUDIT standard. If it is missing, damaged, or fails verification, the runner refuses to modify the target slot. The first Full A during initial bootstrap is the only exception because no accepted backup exists yet; the immediately following bootstrap Full B requires accepted A.
 
