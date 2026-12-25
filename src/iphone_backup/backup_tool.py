@@ -225,7 +225,7 @@ class PymobiledeviceBackupTool:
         sleeper: Callable[[float], None] = time.sleep,
         on_started: Callable[[int], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
-        device_battery_probe: Callable[[], DeviceBatteryStates] | None = None,
+        device_battery_probe: Callable[[float], DeviceBatteryStates] | None = None,
     ):
         self.config = config
         self.free_space_probe = free_space_probe
@@ -353,7 +353,14 @@ class PymobiledeviceBackupTool:
                     next_space_check = now + self.config.space_check_interval_seconds
                 if self.device_battery_probe is not None and now >= next_battery_check:
                     try:
-                        states = self.device_battery_probe()
+                        probe_started = self.monotonic()
+                        remaining = self.config.timeout_seconds - (probe_started - started)
+                        if remaining <= 0:
+                            stop_and_notify()
+                            raise BackupTimeoutError(
+                                f"backup exceeded {self.config.timeout_seconds} seconds before battery monitoring"
+                            )
+                        states = self.device_battery_probe(remaining)
                     except BatteryReadError as exc:
                         logging.getLogger("iphone_backup").warning(
                             "phone battery probe failed during transfer; phone battery is unknown and non-blocking: %s",
