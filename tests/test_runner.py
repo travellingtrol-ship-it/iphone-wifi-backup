@@ -140,6 +140,10 @@ def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
     monkeypatch.setattr("iphone_backup.runner.PymobiledeviceBackupTool", FakeBackupTool)
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
+    monkeypatch.setattr(
+        "iphone_backup.runner.shutil.disk_usage",
+        lambda path: SimpleNamespace(total=500 * 1024**3, free=200 * 1024**3),
+    )
     safe_battery = SimpleNamespace(
         laptop=SimpleNamespace(percent=100, charging=True),
         phone=SimpleNamespace(percent=100, charging=True),
