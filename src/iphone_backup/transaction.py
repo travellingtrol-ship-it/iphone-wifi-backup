@@ -189,6 +189,7 @@ class TransactionManager:
             if (
                 tx.phase in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT)
                 and path_value == tx.candidate_path
+                and tx.candidate_path != tx.active_path
                 and tx.previous_uuid is not None
                 and self._exists(tx.active_path)
                 and not self._exists(tx.rollback_path)
@@ -874,6 +875,15 @@ class TransactionManager:
 
     def _continue_forward(self, tx: TransactionRecord) -> str:
         while True:
+            in_place = tx.candidate_path == tx.active_path
+            if in_place and tx.phase is TransactionPhase.SWAP_INTENT:
+                self._verify_other_slot_fallback(tx)
+                self._verify_candidate(tx, tx.active_path)
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
+            if in_place and tx.phase is TransactionPhase.OLD_PARKED:
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
             if tx.phase is TransactionPhase.SWAP_INTENT:
                 self._verify_other_slot_fallback(tx)
                 tx = self._tx()
@@ -937,9 +947,9 @@ class TransactionManager:
 
             if tx.phase is TransactionPhase.NEW_INSTALLED:
                 self._assert_candidate(tx, tx.active_path)
-                if tx.previous_uuid is not None:
+                if tx.previous_uuid is not None and not in_place:
                     self._assert_previous(tx, tx.rollback_path)
-                elif self._exists(tx.rollback_path):
+                elif not in_place and self._exists(tx.rollback_path):
                     self._operator(tx, "unexpected rollback generation for first backup")
                 tx = self._phase(tx, TransactionPhase.INSTALLED_VERIFIED)
                 continue
@@ -950,6 +960,10 @@ class TransactionManager:
                 try:
                     self._verify_candidate(tx, tx.active_path)
                 except TransactionError as candidate_error:
+                    if in_place:
+                        raise TransactionError(
+                            f"in-place target remains work in progress after verification failure: {candidate_error}"
+                        ) from candidate_error
                     if tx.previous_uuid is None:
                         self._operator(
                             tx,
@@ -966,7 +980,7 @@ class TransactionManager:
                     # previous generation that has just passed fresh verification.
                     tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
                     return self._continue_rollback(tx)
-                if tx.previous_uuid is not None:
+                if tx.previous_uuid is not None and not in_place:
                     self._verify_previous_generation(tx, tx.rollback_path)
                 self._verify_other_slot_fallback(tx)
                 tx = self._tx()
@@ -1047,6 +1061,13 @@ class TransactionManager:
 
     def _continue_retirement(self, tx: TransactionRecord) -> str:
         self._validate_storage()
+        if tx.candidate_path == tx.active_path:
+            self._verify_candidate(tx, tx.active_path)
+            if tx.phase in (TransactionPhase.COMMITTED, TransactionPhase.RETIRE_INTENT, TransactionPhase.RETIRING):
+                tx = self._phase(tx, TransactionPhase.DONE)
+            if tx.phase is TransactionPhase.DONE:
+                return self._clear_done(tx)
+            raise TransactionError(f"cannot finish in-place transaction from {tx.phase.value}")
         try:
             self._verify_candidate(tx, tx.active_path)
         except NeedsOperatorError:
