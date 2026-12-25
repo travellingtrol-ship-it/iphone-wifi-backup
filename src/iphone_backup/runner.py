@@ -176,9 +176,15 @@ class BackupRunner:
     def _notify_attempt_deadline(self, slot: Slot, elapsed: timedelta, state: PersistentState) -> None:
         other = Slot.B if slot is Slot.A else Slot.A
         body = f"Backup attempt in slot {slot.value} has not produced a fully operational backup after {elapsed.total_seconds()/3600:.0f}h. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}. The accepted backup in slot {other.value} is untouched. Remedy: check battery, device availability, storage and runner logs; resolve operator-required transactions."
-        for result in self.alerts.send_typed_alert("attempt_deadline", Notification("iPhone backup attempt deadline exceeded", body, 4), datetime.now(timezone.utc)):
+        results = self.alerts.send_typed_alert(
+            "attempt_deadline",
+            Notification("iPhone backup attempt deadline exceeded", body, 4),
+            datetime.now(timezone.utc),
+        )
+        for result in results:
             if not result.delivered:
                 self.logger.error("attempt deadline notification failed for %s: %s", result.channel, result.error)
+        return any(result.delivered for result in results)
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
@@ -666,19 +672,45 @@ class BackupRunner:
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
                 return "writer-still-running"
-            recovery = self.transaction_manager.recover()
+            try:
+                recovery = self.transaction_manager.recover()
+            except NeedsOperatorError:
+                operator_state = self.state_store.load()
+                if operator_state.transaction is not None:
+                    try:
+                        self.alerts.send_typed_alert(
+                            "needs_operator",
+                            Notification(
+                                "iPhone backup needs operator action",
+                                f"Transaction {operator_state.transaction.transaction_id} requires operator attention: {operator_state.transaction.recovery_note or 'reason unavailable'}.",
+                                5,
+                            ),
+                            now,
+                        )
+                    except Exception:
+                        self.logger.exception("could not send needs-operator alert")
+                raise
             if recovery != "idle":
                 self.logger.info("recovery completed: %s", recovery)
                 if recovery == "committed" and not self._complete_pending_settings_audit():
+                    pending_state = self.state_store.load()
+                    if pending_state.pending_settings_audit is not None:
+                        try:
+                            self.alerts.send_typed_alert(
+                                "settings_audit_pending",
+                                Notification(
+                                    "iPhone backup settings audit is pending",
+                                    f"Settings audit for generation {pending_state.pending_settings_audit.generation_uuid} remains incomplete.",
+                                    4,
+                                ),
+                                now,
+                            )
+                        except Exception:
+                            self.logger.exception("could not send pending settings-audit alert")
                     return "recovered:settings-audit-pending"
                 return f"recovered:{recovery}"
 
-            if not self._complete_pending_settings_audit():
-                return "settings-audit-pending"
-
-            if not self.notifications_configured:
-                self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
-                return "notifications-not-configured"
+            settings_audit_ready = self._complete_pending_settings_audit()
 
             state = self.state_store.load()
             free = available_bytes(self.config.storage_mountpoint)
@@ -690,19 +722,19 @@ class BackupRunner:
             state = self.state_store.load()
             tx = state.transaction
             if tx is not None and tx.phase is TransactionPhase.NEEDS_OPERATOR:
-                self.alerts.send_typed_alert("needs_operator", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                self.alerts.send_typed_alert("needs_operator", Notification(
                     "iPhone backup needs operator action",
                     f"Transaction {tx.transaction_id} requires operator attention: {tx.recovery_note or 'reason unavailable'}.",
                     5,
                 ), now)
             if state.pending_settings_audit is not None and now - state.pending_settings_audit.captured_at > timedelta(hours=24):
-                self.alerts.send_typed_alert("settings_audit_pending", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                self.alerts.send_typed_alert("settings_audit_pending", Notification(
                     "iPhone backup settings audit is pending",
                     f"Settings audit for generation {state.pending_settings_audit.generation_uuid} has been pending for more than 24 hours.",
                     4,
                 ), now)
             if not self.notifications_configured:
-                self.alerts.send_typed_alert("notifications_missing", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                self.alerts.send_typed_alert("notifications_missing", Notification(
                     "iPhone backup notifications are not configured",
                     "Configure both email and iPhone push channels to receive backup safety alerts.",
                     4,
@@ -713,10 +745,11 @@ class BackupRunner:
                     f"{state.scheduler.attempt_failure_count} consecutive attempts have been postponed or unsuccessful. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}.",
                     4,
                 ), now)
-            if not storage.proceed:
-                self.logger.warning("backup postponed: %s", storage.reason)
-                self._record_attempt_failure(state.scheduler.pending_slot or Slot.A, storage.reason)
-                return "postponed-low-space"
+            if not settings_audit_ready:
+                return "settings-audit-pending"
+            if not self.notifications_configured:
+                self.logger.error("both email and iPhone push alert channels must be configured before backups can run")
+                return "notifications-not-configured"
 
             plan = plan_next_backup(state.scheduler, now, self._scheduler_policy())
             zone = ZoneInfo(self.config.timezone_name)
@@ -747,13 +780,24 @@ class BackupRunner:
 
             if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
                 return "backoff"
+            if not prewarning_only and not storage.proceed:
+                self.logger.warning("backup postponed: %s", storage.reason)
+                try:
+                    self._record_attempt_failure(state.scheduler.pending_slot or Slot.A, storage.reason)
+                except Exception:
+                    self.logger.exception("could not record low-storage postponement")
+                return "postponed-low-space"
+
+            if not prewarning_only and scheduled_start is not None and not bootstrap and now.astimezone(zone) < scheduled_start:
+                return "not-due"
+
             if not prewarning_only and state.scheduler.attempt_started_at is not None:
                 elapsed = now - state.scheduler.attempt_started_at
                 if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
                     warned = state.scheduler.attempt_deadline_warned_at
                     if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
-                        self._notify_attempt_deadline(plan.slot, elapsed, state)
-                        self._update_scheduler(attempt_deadline_warned_at=now)
+                        if self._notify_attempt_deadline(plan.slot, elapsed, state):
+                            self._update_scheduler(attempt_deadline_warned_at=now)
             if not prewarning_only:
                 self._update_pending_slot(plan.slot)
 
