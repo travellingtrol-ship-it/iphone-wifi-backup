@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import signal
 import stat
 import subprocess
@@ -353,7 +354,11 @@ class PymobiledeviceBackupTool:
                 if self.device_battery_probe is not None and now >= next_battery_check:
                     try:
                         states = self.device_battery_probe()
-                    except BatteryReadError:
+                    except BatteryReadError as exc:
+                        logging.getLogger("iphone_backup").warning(
+                            "phone battery probe failed during transfer; phone battery is unknown and non-blocking: %s",
+                            exc,
+                        )
                         states = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
                     except Exception as exc:
                         stop_and_notify()
