@@ -60,7 +60,9 @@ def test_battery_probe_time_counts_toward_writer_deadline(
 
     monkeypatch.setattr("iphone_backup.backup_tool.stop_process_group", stop)
 
-    def slow_probe():
+    probe_timeouts = []
+    def slow_probe(timeout_seconds):
+        probe_timeouts.append(timeout_seconds)
         clock[0] = 11.0
         return DeviceBatteryStates(BatteryState(90, True), BatteryState(90, True))
 
@@ -82,6 +84,7 @@ def test_battery_probe_time_counts_toward_writer_deadline(
     with pytest.raises(BackupTimeoutError, match="during battery monitoring"):
         tool.run(tmp_path, full=False, storage_mount=tmp_path)
     assert stopped == [True]
+    assert probe_timeouts == [10.0]
 
 
 def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:
