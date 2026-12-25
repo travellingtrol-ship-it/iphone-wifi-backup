@@ -1163,3 +1163,43 @@ def test_verifier_rejects_receipt_over_small_manifest_derived_limit(tmp_path: Pa
         verifier._require_completion_marker(
             backup, "00008110-001234567890001E", max_bytes=limit
         )
+
+def test_persisted_acceptance_checks_receipt_and_manifest_without_payload_decryption(
+    tmp_path: Path,
+) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    receipt_path = backup_dir / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["payload_hashes"] = {"a" * 40: "b" * 64}
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+
+    verifier.verify_persisted_acceptance(
+        backup_dir, expected_file_count=1
+    )
+    with pytest.raises(VerificationError, match="payload count differs"):
+        verifier.verify_persisted_acceptance(
+            backup_dir, expected_file_count=2
+        )
+
+
+def test_verify_rejects_manifest_digest_before_payload_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup_dir = _make_fake_backup(tmp_path)
+    receipt = json.loads((backup_dir / ".backup-complete.json").read_text())
+    receipt["manifest_sha256"] = "0" * 64
+    (backup_dir / ".backup-complete.json").write_text(json.dumps(receipt))
+    verifier = EncryptedBackupVerifier(
+        VerificationConfig(device_udid="00008110-001234567890001E")
+    )
+
+    def forbidden_audit(*_args, **_kwargs):
+        raise AssertionError("payload audit must not run after manifest digest mismatch")
+
+    monkeypatch.setattr(verifier, "_audit_payload", forbidden_audit)
+    with pytest.raises(VerificationError, match="does not match Manifest.db"):
+        verifier.verify(backup_dir)
+
