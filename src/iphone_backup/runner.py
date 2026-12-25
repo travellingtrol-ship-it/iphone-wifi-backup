@@ -763,6 +763,7 @@ class BackupRunner:
                     last_success_at=legacy_time(legacy_state["last_success"]),
                     last_full_a_at=legacy_time(legacy_state["last_full_A"]),
                     last_full_b_at=legacy_time(legacy_state["last_full_B"]),
+                    full_a_anchor_at=legacy_time(legacy_state["last_full_A"]),
                     last_slot=last_slot,
                     pending_slot=Slot.B if last_slot is Slot.A else Slot.A,
                 )
