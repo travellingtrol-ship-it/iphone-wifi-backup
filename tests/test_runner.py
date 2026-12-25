@@ -819,6 +819,43 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
             ),
         ),
     )
+    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"fallback-manifest"),
+        ("Manifest.db", b"fallback-database"),
+        ("Info.plist", b"fallback-info"),
+        ("Status.plist", b"fallback-status"),
+    ):
+        (fallback / name).write_bytes(data)
+    write_completion_receipt(fallback, config.device_udid)
+    write_marker(
+        fallback,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now - timedelta(days=15),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.PAYLOAD_AUDIT,
+                verified_at=now - timedelta(days=15),
+                file_count=2,
+                manifest_ok=True,
+                payload_audit_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now - timedelta(days=15),
+            ),
+        ),
+    )
     runner.state_store.save(
         PersistentState(
             scheduler=SchedulerState(
@@ -843,8 +880,10 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
 
     assert result == "failed"
     assert FakeBackupTool.calls[-1][1] is False
-    assert read_marker(active).generation_uuid == previous_uuid
+    assert not (active / ".iphone-backup-generation.json").exists()
+    assert not (active / ".backup-complete.json").exists()
     assert (active / "preserve.bin").read_bytes() == b"verified active payload"
+    assert (fallback / ".iphone-backup-generation.json").is_file()
     state = runner.state_store.load()
     assert state.scheduler.last_success_at == last_success
     assert state.scheduler.pending_slot is Slot.A
@@ -877,7 +916,7 @@ def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
             raise StorageIdentityError("simulated SSD disconnect")
     runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
 
-    assert runner.run_once(now) == "failed"
+    assert runner.run_once(now) == "postponed-storage"
     assert alert_calls == [now]
 
 
@@ -895,7 +934,7 @@ def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
 
     monkeypatch.setattr(runner.transaction_manager, "register_candidate", fail_registration)
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
-    assert runner.run_once(now) == "failed"
+    assert runner.run_once(now).startswith("needs-operator")
 
     state = runner.state_store.load()
     assert state.transaction is not None
