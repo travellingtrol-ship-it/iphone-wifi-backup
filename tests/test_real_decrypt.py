@@ -66,7 +66,7 @@ def _make_keybag(password: str) -> tuple[bytes, bytes, bytes]:
     return keybag, wrapped_manifest_key, class_key
 
 
-def _make_real_encrypted_backup(path: Path, device_udid: str, password: str) -> tuple[str, bytes]:
+def _make_real_encrypted_backup(path: Path, device_udid: str, password: str, monkeypatch: pytest.MonkeyPatch) -> tuple[str, bytes]:
     from bpylist2 import archiver
     from pyiosbackup.manifest_dbs.sqlite3 import MBFile
 
@@ -92,7 +92,7 @@ def _make_real_encrypted_backup(path: Path, device_udid: str, password: str) -> 
         archive.encode("UserID", self.user_id)
         archive.encode("EncryptionKey", self.encryption_key)
 
-    MBFile.encode_archive = encode_mbfile
+    monkeypatch.setattr(MBFile, "encode_archive", encode_mbfile, raising=False)
     archived_entry = archiver.archive(MBFile(
         relative_path="Test.txt",
         last_modified=1,
@@ -148,7 +148,7 @@ def test_real_pyiosbackup_encrypted_manifest_and_payload_decrypt(tmp_path: Path,
     device_udid = "0123456789abcdef0123456789abcdef01234567"
     password = "round15-integration-password"
     backup_path = tmp_path / "real-encrypted-backup"
-    file_id, plaintext = _make_real_encrypted_backup(backup_path, device_udid, password)
+    file_id, plaintext = _make_real_encrypted_backup(backup_path, device_udid, password, monkeypatch)
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
     monkeypatch.setattr(verifier, "_password", lambda: password)
 
