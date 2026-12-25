@@ -384,7 +384,7 @@ def test_manifest_sqlite_temp_store_is_memory_only() -> None:
 
 def test_verify_accepts_valid_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path)
-    digest, payload_hashes = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E")
+    digest, payload_hashes = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E", max_bytes=receipt_size_limit(3))
     assert isinstance(digest, str) and len(digest) == 64
     assert payload_hashes == {}
 
@@ -1013,7 +1013,7 @@ def test_verify_rejects_receipt_without_payload_hashes(tmp_path: Path) -> None:
     receipt_path.write_text(json.dumps(receipt))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
     with pytest.raises(VerificationError, match="no per-payload hash map"):
-        verifier._require_completion_marker(backup, "00008110-001234567890001E")
+        verifier._require_completion_marker(backup, "00008110-001234567890001E", max_bytes=receipt_size_limit(3))
 
 
 def test_verify_rejects_same_size_payload_mutation_after_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1128,3 +1128,37 @@ def test_unencrypted_synthetic_backup_audits_real_payload_files(tmp_path: Path, 
     assert count == 2
     assert total == len(b"payload-0") + len(b"payload-1")
     assert len(payload_hashes) == 2
+
+
+
+def test_receipt_size_limit_is_count_derived_and_capped() -> None:
+    from iphone_backup.verification import MAX_RECEIPT_BYTES, receipt_size_limit
+    assert receipt_size_limit(2) == 64 * 1024 + 2 * 128 + 64 * 1024
+    assert receipt_size_limit(1_000_000) == MAX_RECEIPT_BYTES
+
+
+def test_verifier_rejects_receipt_over_absolute_64_mib_limit(tmp_path: Path) -> None:
+    from iphone_backup.verification import MAX_RECEIPT_BYTES, receipt_size_limit
+    backup = _make_fake_backup(tmp_path)
+    receipt = backup / ".backup-complete.json"
+    with receipt.open("r+b") as stream:
+        stream.truncate(MAX_RECEIPT_BYTES + 1)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="manifest-derived size limit"):
+        verifier._require_completion_marker(
+            backup, "00008110-001234567890001E", max_bytes=MAX_RECEIPT_BYTES
+        )
+
+
+def test_verifier_rejects_receipt_over_small_manifest_derived_limit(tmp_path: Path) -> None:
+    from iphone_backup.verification import receipt_size_limit
+    backup = _make_fake_backup(tmp_path)
+    receipt = backup / ".backup-complete.json"
+    limit = receipt_size_limit(2)
+    with receipt.open("r+b") as stream:
+        stream.truncate(limit + 1)
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="manifest-derived size limit"):
+        verifier._require_completion_marker(
+            backup, "00008110-001234567890001E", max_bytes=limit
+        )
