@@ -161,7 +161,7 @@ def test_phone_probe_failure_is_unknown_and_preserves_laptop_state(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr("iphone_backup.battery.read_laptop_battery", lambda: BatteryState(80, False))
-    def fail(_host, _udid):
+    def fail(_host, _udid, *, timeout_seconds=15.0):
         raise BatteryReadError("temporary diagnostic failure")
     monkeypatch.setattr("iphone_backup.battery.read_phone_battery", fail)
 
