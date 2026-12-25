@@ -621,9 +621,6 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
     ):
         (fallback / name).write_bytes(data)
     write_completion_receipt(fallback, config.device_udid)
-    fallback_receipt = json.loads((fallback / ".backup-complete.json").read_text(encoding="utf-8"))
-    fallback_receipt["finished_at"] = "2026-12-18T00:00:00+00:00"
-    (fallback / ".backup-complete.json").write_text(json.dumps(fallback_receipt), encoding="utf-8")
     write_marker(
         fallback,
         GenerationMarker(
@@ -1166,6 +1163,9 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     ):
         (fallback / name).write_bytes(data)
     write_completion_receipt(fallback, config.device_udid)
+    fallback_receipt = json.loads((fallback / ".backup-complete.json").read_text(encoding="utf-8"))
+    fallback_receipt["finished_at"] = "2026-12-18T00:00:00+00:00"
+    (fallback / ".backup-complete.json").write_text(json.dumps(fallback_receipt), encoding="utf-8")
     write_marker(
         fallback,
         GenerationMarker(
