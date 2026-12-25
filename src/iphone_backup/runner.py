@@ -283,23 +283,32 @@ class BackupRunner:
         self.state_store.update(lambda state: replace(state, scheduler=replace(state.scheduler, **changes)))
 
     def _accepted_slots(self) -> set[Slot]:
+        """Read persisted acceptance evidence for planning; never decrypt on a scheduler tick."""
         accepted: set[Slot] = set()
         for slot in (Slot.A, Slot.B):
             try:
-                path = resolve_device_backup_path(self.config.backup_root, self.config.backup_root / f"Backup-{slot.value}", self.config.device_udid)
+                path = resolve_device_backup_path(
+                    self.config.backup_root,
+                    self.config.backup_root / f"Backup-{slot.value}",
+                    self.config.device_udid,
+                )
                 marker = read_marker(path)
+                file_count = marker.verification.file_count
                 if (
                     marker.slot is slot
                     and marker.device_udid.casefold() == self.config.device_udid.casefold()
                     and has_payload_audit_evidence(marker.verification)
+                    and isinstance(file_count, int)
+                    and not isinstance(file_count, bool)
+                    and file_count > 0
                     and marker.durability is not None
                 ):
-                    fresh = self.verifier.verify(path, self.config.device_udid)
-                    if (
-                        has_payload_audit_evidence(fresh)
-                        and fresh.file_count == marker.verification.file_count
-                    ):
-                        accepted.add(slot)
+                    self.verifier.verify_persisted_acceptance(
+                        path,
+                        self.config.device_udid,
+                        expected_file_count=file_count,
+                    )
+                    accepted.add(slot)
             except (OSError, GenerationError, StorageOperationError, VerificationError) as exc:
                 self.logger.warning(
                     "slot %s is not currently accepted; continuing to inspect its peer: %s",
@@ -1001,12 +1010,16 @@ class BackupRunner:
         storage = ctx.storage
         if state is None or storage is None:
             raise RuntimeError("run context has no state or storage assessment")
-        accepted_slots = self._accepted_slots()
-        bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
+
+        # Schedule and time gates are intentionally cheap. A routine five-minute
+        # tick, retry backoff, or pre-02:00 tick must not decrypt either backup.
         plan = plan_next_backup(state.scheduler, now, self._scheduler_policy())
         zone = ZoneInfo(self.config.timezone_name)
         due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
-        scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone) if due_date is not None else None
+        scheduled_start = (
+            datetime.combine(due_date, time(2, 0), tzinfo=zone)
+            if due_date is not None else None
+        )
         full_a_scheduled = bool(
             scheduled_start is not None
             and full_refresh_due(state.scheduler, Slot.A, scheduled_start, self._scheduler_policy())
@@ -1015,6 +1028,69 @@ class BackupRunner:
             scheduled_start is not None
             and full_refresh_due(state.scheduler, Slot.B, scheduled_start, self._scheduler_policy())
         )
+        scheduled_full_hint = bool(plan.full or full_a_scheduled or full_b_scheduled)
+        prewarning_only = False
+        if not plan.due:
+            if scheduled_start is None:
+                return "not-due"
+            seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
+            max_prewarning_seconds = int(max(self.config.full_prewarning_stages_hours) * 3600)
+            if scheduled_full_hint and 0 < seconds_until_full <= max_prewarning_seconds:
+                prewarning_only = True
+                plan = replace(plan, full=True)
+                ctx.plan = plan
+                ctx.accepted_slots = set()
+                ctx.bootstrap = False
+                ctx.full_scheduled = scheduled_full_hint
+                ctx.scheduled_start = scheduled_start
+                ctx.prewarning_only = True
+                return None
+            if now.astimezone(zone).date() < due_date:
+                return "not-due"
+            plan = replace(
+                plan,
+                due=True,
+                full=full_refresh_due(state.scheduler, plan.slot, now, self._scheduler_policy()),
+            )
+
+        bootstrap_hint = (
+            state.scheduler.bootstrap_completed_at is None
+            and (
+                state.scheduler.last_full_a_at is None
+                or state.scheduler.last_full_b_at is None
+            )
+        )
+        # The 02:00 gate precedes retry bookkeeping and any persisted acceptance
+        # inspection. The bootstrap schedule itself is sufficient to identify
+        # the two initial full generations without decrypting either slot.
+        if (
+            scheduled_start is not None
+            and not bootstrap_hint
+            and now.astimezone(zone) < scheduled_start
+        ):
+            return "not-due"
+
+        if state.scheduler.attempt_started_at is not None:
+            elapsed = now - state.scheduler.attempt_started_at
+            if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
+                warned = state.scheduler.attempt_deadline_warned_at
+                if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
+                    if self._notify_attempt_deadline(plan.slot, elapsed, state):
+                        self._update_scheduler(attempt_deadline_warned_at=now)
+
+        if state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
+            return "backoff"
+        if not storage.proceed:
+            self.logger.warning("backup postponed: %s", storage.reason)
+            self._record_failure_safely(state.scheduler.pending_slot or Slot.A, storage.reason)
+            return "postponed-low-space"
+
+        # This is persisted-evidence inspection only (marker + receipt +
+        # Manifest.db digest + last recorded PAYLOAD_AUDIT count). The write
+        # boundary independently performs a fresh R3 peer payload audit.
+        accepted_slots = self._accepted_slots()
+        bootstrap = state.scheduler.bootstrap_completed_at is None and len(accepted_slots) < 2
+
         # A periodic refresh may replace the opposite slot's ordinary run
         # only when that opposite slot is independently accepted. The sole
         # missing-peer exception is the initial Full A bootstrap transaction.
@@ -1035,44 +1111,10 @@ class BackupRunner:
             plan = replace(plan, slot=Slot.A, full=True)
         elif full_b_active:
             plan = replace(plan, slot=Slot.B, full=True)
-        prewarning_only = False
-        if not plan.due:
-            if scheduled_start is None:
-                return "not-due"
-            seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
-            max_prewarning_seconds = int(max(self.config.full_prewarning_stages_hours) * 3600)
-            if full_scheduled and 0 < seconds_until_full <= max_prewarning_seconds:
-                prewarning_only = True
-                plan = replace(plan, full=True)
-            elif now.astimezone(zone).date() < due_date:
-                return "not-due"
-            else:
-                plan = replace(plan, due=True, full=full_refresh_due(state.scheduler, plan.slot, now, self._scheduler_policy()))
         if full_scheduled:
             plan = replace(plan, full=True)
 
-        # Decide the 02:00 gate before any attempt/deadline/backoff bookkeeping.
-        if not prewarning_only and scheduled_start is not None and not bootstrap and now.astimezone(zone) < scheduled_start:
-            return "not-due"
-
-        if not prewarning_only and state.scheduler.attempt_started_at is not None:
-            elapsed = now - state.scheduler.attempt_started_at
-            if elapsed > timedelta(hours=self.config.attempt_deadline_hours):
-                warned = state.scheduler.attempt_deadline_warned_at
-                if warned is None or now - warned >= timedelta(hours=self.config.attempt_warning_repeat_hours):
-                    if self._notify_attempt_deadline(plan.slot, elapsed, state):
-                        self._update_scheduler(attempt_deadline_warned_at=now)
-
-        if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
-            return "backoff"
-        if not prewarning_only and not storage.proceed:
-            self.logger.warning("backup postponed: %s", storage.reason)
-            self._record_failure_safely(state.scheduler.pending_slot or Slot.A, storage.reason)
-            return "postponed-low-space"
-        if not prewarning_only:
-            self._update_pending_slot(plan.slot)
-
-
+        self._update_pending_slot(plan.slot)
         ctx.plan = plan
         ctx.accepted_slots = accepted_slots
         ctx.bootstrap = bootstrap
