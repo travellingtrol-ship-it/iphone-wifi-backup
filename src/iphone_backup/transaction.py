@@ -236,7 +236,7 @@ class TransactionManager:
             self._operator(tx, f"previous generation failed fresh PAYLOAD_AUDIT verification at {path_value}")
 
     def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
-        """Verify the non-target slot, but never let a damaged fallback block replacement."""
+        """Verify the non-target slot; ordinary in-place writes require it to be accepted."""
         if tx.transaction_id in self._fallback_audit_memo:
             return
         other_slot = Slot.B if tx.slot is Slot.A else Slot.A
@@ -258,6 +258,9 @@ class TransactionManager:
                     logging.getLogger("iphone_backup").exception(
                         "could not deliver fallback-warning alert: %s", exc
                     )
+            raise TransactionError(
+                f"refusing to modify slot {tx.slot.value}: the other slot {other_slot.value} is not a verified accepted backup"
+            )
 
         try:
             other_slot_root = self.root / f"Backup-{other_slot.value}"
@@ -296,7 +299,7 @@ class TransactionManager:
             self.state_store.update(lambda state: replace(state, last_fallback_warning=None), clear_fallback_warning=True)
         current = self._tx()
         if current.recovery_reason is RecoveryReason.FALLBACK_ATTENTION:
-            self._persist(replace(current, recovery_note=None))
+            self._persist(replace(current, recovery_note=None, recovery_reason=RecoveryReason.NONE))
         return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
