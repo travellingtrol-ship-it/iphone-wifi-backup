@@ -303,7 +303,7 @@ def test_runner_keeps_slot_pending_when_phone_is_unavailable(
     assert FakeBackupTool.calls == []
 
 
-def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure(
+def test_runner_aborts_in_place_writer_failure_and_leaves_target_wip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
@@ -580,7 +580,7 @@ def test_runner_transfer_space_probe_revalidates_ssd_identity(
     assert calls == ["identity", ("mount", config.backup_root), "space"]
 
 
-def test_transfer_failure_removes_only_partial_staging_and_preserves_active_generation(
+def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from iphone_backup.backup_tool import BackupToolError
