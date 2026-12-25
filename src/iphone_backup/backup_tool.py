@@ -330,6 +330,9 @@ class PymobiledeviceBackupTool:
                     except Exception as exc:
                         stop_and_notify()
                         raise BackupToolError(f"cannot monitor device batteries: {exc}") from exc
+                    if states is not None and states.laptop.percent is None and states.laptop.charging is None:
+                        stop_and_notify()
+                        raise BackupToolError("cannot establish laptop battery state during transfer")
                     if states is not None and not device_batteries_floor_ok(states, laptop_floor_percent=self.config.laptop_battery_during_floor_percent, phone_floor_percent=self.config.phone_battery_during_floor_percent):
                         stop_and_notify()
                         raise LowBatteryError(f"backup stopped below the configured battery floor (laptop={states.laptop.percent}% charging={states.laptop.charging}, phone={states.phone.percent}% charging={states.phone.charging})")
