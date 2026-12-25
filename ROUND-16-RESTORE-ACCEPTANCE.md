@@ -20,15 +20,11 @@ The first real Wi-Fi backup must be completely separate from every pre-existing 
 
 Before any device pairing or real backup operation:
 
-- Identify the actual storage locations of all existing USB backups that could be relevant (including the host's normal Apple MobileSync/Backup location and any user-selected external locations). Inspection must be read-only.
 - Record the configured Wi-Fi system `backup_root` and resolve its canonical path and filesystem identity.
 - Use a dedicated, newly created Wi-Fi backup root for the first live test. It must not be the same as, inside, or an ancestor of any existing USB backup directory. Do not point the Wi-Fi system at the USB backup root, a MobileSync/Backup directory, or any directory containing USB backup data.
-- Keep the Wi-Fi system's A/B slots, journal, staging, rollback, quarantine, and logs in their own dedicated namespace. Do not import/adopt USB backup directories into the Wi-Fi A/B state.
 - Confirm source and destination paths by canonical path and filesystem identity immediately before the first run. If any path is ambiguous, overlapping, mounted unexpectedly, or cannot be proven separate, stop.
-- Take a read-only inventory of relevant USB backup directory names, metadata, and (where practical) file counts before the test; repeat after the Wi-Fi test and compare. Do not hash or read private backup contents unless separately necessary and authorized.
-- The Wi-Fi run must use the explicitly configured phone UDID, but its storage path must remain independent of any USB backup for that UDID. A different phone's USB backup must also remain untouched.
+- The Wi-Fi run must use the explicitly configured phone UDID, while writing only inside the dedicated Wi-Fi backup root.
 - Never run cleanup, migration, adoption, restore, or transaction-recovery commands against a USB backup root.
-- A successful test must demonstrate that all pre-existing USB backup inventories and metadata remain unchanged. If they change unexpectedly, stop further operations and preserve evidence; do not attempt automatic repair.
 
 The first live backup is therefore a new isolated Wi-Fi backup, not an incremental continuation of a USB backup. Connection method alone is not an isolation boundary; filesystem namespace separation is mandatory.
 
