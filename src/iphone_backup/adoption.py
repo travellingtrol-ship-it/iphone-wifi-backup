@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import os
 import stat
@@ -33,6 +34,38 @@ class LegacyGenerationAdopter:
         self.storage_guard = storage_guard
         self.verifier = verifier
         self.tool_version = tool_version
+
+    @staticmethod
+    def _receipt_finished_at(path: Path) -> datetime:
+        receipt = path / ".backup-complete.json"
+        fd = -1
+        try:
+            fd = os.open(
+                receipt,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+                raise AdoptionError("completion receipt is not a safe bounded regular file")
+            raw = os.read(fd, 65537)
+            if len(raw) > 65536:
+                raise AdoptionError("completion receipt exceeds its size limit")
+            payload = json.loads(raw.decode("utf-8"))
+            value = payload.get("finished_at") if isinstance(payload, dict) else None
+            if not isinstance(value, str):
+                raise AdoptionError("completion receipt has no finished_at timestamp")
+            finished_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if finished_at.tzinfo is None or finished_at.utcoffset() is None:
+                raise AdoptionError("completion receipt finished_at is not timezone-aware")
+            return finished_at.astimezone(timezone.utc)
+        except AdoptionError:
+            raise
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            raise AdoptionError("cannot read original backup completion time from receipt") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     def adopt(self, path: Path, *, slot: Slot, device_udid: str) -> GenerationMarker:
         path = path_under_root(self.backup_root, path, allow_missing=False)
@@ -98,7 +131,7 @@ class LegacyGenerationAdopter:
                 device_udid=device_udid,
                 backup_format="mobilebackup2",
                 tool_version=self.tool_version,
-                created_at=datetime.now(timezone.utc),
+                created_at=self._receipt_finished_at(path),
                 full_backup=None,
                 parent_uuid=None,
                 verification=evidence,
