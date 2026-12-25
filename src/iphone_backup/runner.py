@@ -578,6 +578,28 @@ class BackupRunner:
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
             marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
             if self._marker_entry_present(marker):
+                if in_place:
+                    try:
+                        observed = read_marker(Path(current.candidate_path))
+                    except GenerationError:
+                        # An unreadable marker is ambiguous; retain the journal and
+                        # WIP for operator-safe recovery rather than guessing.
+                        self.logger.critical(
+                            "preserving in-place PREPARING journal because its marker cannot be identified"
+                        )
+                        return
+                    is_candidate_marker = (
+                        observed.generation_uuid == current.candidate_uuid
+                        and observed.transaction_id == current.transaction_id
+                        and observed.slot is current.slot
+                    )
+                    if not is_candidate_marker and current.writer_state in (
+                        WriterState.NOT_STARTED, WriterState.STOPPED
+                    ):
+                        # The marker is the untouched predecessor, not output from
+                        # this attempt. Clear only the journal; keep the directory.
+                        self.transaction_manager.abort_preparing(writer_stopped=True)
+                        return
                 # A marked in-place target has completed its writer and PAYLOAD_AUDIT
                 # marker publication. Preserve its PREPARING journal so recovery can
                 # revalidate it and finish registration; do not erase its evidence.
