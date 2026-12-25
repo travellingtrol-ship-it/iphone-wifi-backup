@@ -1809,3 +1809,48 @@ def test_rollback_refused_while_abandonment_interrupted_and_retry_can_finish(tmp
         manager.resolve_operator_state(tx.transaction_id,"rollback")
     monkeypatch.undo()
     assert manager.resolve_operator_state(tx.transaction_id,"abandon-unapplied-swap")=="unapplied-swap-abandoned"
+
+def test_first_full_a_in_place_installed_verified_restart_commits_and_schedules_b(
+    tmp_path: Path,
+) -> None:
+    from iphone_backup.scheduler import SchedulerPolicy, plan_next_backup
+
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
+    candidate = Path(tx.candidate_path)
+    active = Path(tx.active_path)
+    candidate.rename(active)
+    current = store.load().transaction
+    assert current is not None
+    in_place = replace(
+        current,
+        candidate_path=tx.active_path,
+        phase=TransactionPhase.INSTALLED_VERIFIED,
+        previous_uuid=None,
+        writer_state=WriterState.STOPPED,
+    )
+    manager._persist(in_place)
+
+    # A new process must reconstruct the one permitted empty-peer bootstrap
+    # exception while the first Full A is installed but not yet committed.
+    restarted = TransactionManager(
+        root,
+        store,
+        FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    assert restarted.bootstrap_in_progress is False
+    assert restarted.recover() == "committed"
+    assert restarted.bootstrap_in_progress is True
+    assert store.load().transaction is None
+    scheduler = store.load().scheduler
+    assert scheduler.last_full_a_at is not None
+    assert scheduler.last_success_at is not None
+    assert scheduler.last_full_b_at is None
+    assert scheduler.bootstrap_completed_at is None
+
+    next_plan = plan_next_backup(scheduler, scheduler.last_success_at, SchedulerPolicy())
+    assert next_plan.slot is Slot.B
+    assert next_plan.full is True
+    assert next_plan.due is True
+    assert store.load().last_fallback_warning is None
+
