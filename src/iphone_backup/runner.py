@@ -205,7 +205,8 @@ class BackupRunner:
             raise BackupToolError("pymobiledevice3 package version cannot be identified") from exc
 
     def _write_completion_marker(
-        self, backup_dir: Path, device_udid: str, now: datetime, manifest_sha256: str
+        self, backup_dir: Path, device_udid: str, now: datetime, manifest_sha256: str,
+        payload_hashes: dict[str, str],
     ) -> None:
         """Write the receipt proving this backup was produced by a writer that exited cleanly."""
         import json
@@ -215,6 +216,7 @@ class BackupRunner:
             "backup_udid": device_udid,
             "finished_at": now.astimezone(timezone.utc).isoformat(),
             "manifest_sha256": manifest_sha256,
+            "payload_hashes": payload_hashes,
         }
         tmp_name = f".backup-complete.json.tmp.{uuid4().hex}"
         marker_name = ".backup-complete.json"
@@ -978,7 +980,7 @@ class BackupRunner:
             if candidate_path.is_symlink() or not candidate_path.is_dir():
                 raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
 
-            pre_receipt_evidence = self.verifier.verify_candidate(candidate_path, device_udid)
+            pre_receipt_evidence, payload_hashes = self.verifier.verify_candidate_with_hashes(candidate_path, device_udid)
             if (
                 not isinstance(pre_receipt_evidence, VerificationEvidence)
                 or not has_payload_audit_evidence(pre_receipt_evidence)
@@ -1018,7 +1020,8 @@ class BackupRunner:
                     os.close(manifest_fd)
 
             self._write_completion_marker(
-                candidate_path, device_udid, datetime.now(timezone.utc), manifest_digest
+                candidate_path, device_udid, datetime.now(timezone.utc), manifest_digest,
+                payload_hashes,
             )
 
             # The strict verifier is authoritative after the receipt is published.
