@@ -30,7 +30,18 @@ class PyiosbackupSettingsInventory:
                     if not filter_settings_inventory({key: "0" * 64}):
                         continue
                     try:
+                        size = getattr(entry, "size", None)
+                        if isinstance(size, int) and size > 4 * 1024 * 1024:
+                            raise SettingsInventoryError(
+                                f"settings artifact exceeds the 4 MiB audit limit: {key}"
+                            )
                         content = entry.read_bytes()
+                        if len(content) > 4 * 1024 * 1024:
+                            raise SettingsInventoryError(
+                                f"settings artifact exceeds the 4 MiB audit limit: {key}"
+                            )
+                    except SettingsInventoryError:
+                        raise
                     except Exception as exc:
                         raise SettingsInventoryError(
                             f"cannot decrypt settings artifact {key} ({type(exc).__name__})"
