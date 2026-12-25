@@ -73,6 +73,7 @@ class _RunContext:
     state: PersistentState | None = None
     storage: Any | None = None
     plan: Any | None = None
+    accepted_slots: set[Slot] | None = None
     bootstrap: bool = False
     full_scheduled: bool = False
     scheduled_start: datetime | None = None
@@ -991,6 +992,7 @@ class BackupRunner:
 
 
         ctx.plan = plan
+        ctx.accepted_slots = accepted_slots
         ctx.bootstrap = bootstrap
         ctx.full_scheduled = full_scheduled
         ctx.scheduled_start = scheduled_start
@@ -1004,6 +1006,7 @@ class BackupRunner:
         full_scheduled = ctx.full_scheduled
         scheduled_start = ctx.scheduled_start
         prewarning_only = ctx.prewarning_only
+        accepted_slots = ctx.accepted_slots or set()
         if plan is None:
             raise RuntimeError("run context has no backup plan")
         device = self.discovery.discover()
