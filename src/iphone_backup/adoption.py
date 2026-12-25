@@ -63,8 +63,12 @@ class LegacyGenerationAdopter:
             return finished_at.astimezone(timezone.utc)
         except AdoptionError:
             raise
-        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
-            raise AdoptionError("cannot read original backup completion time from receipt") from exc
+        except FileNotFoundError as exc:
+            raise AdoptionError("legacy generation has no completion receipt") from exc
+        except OSError as exc:
+            raise AdoptionError("completion receipt is not a safe regular single-link file") from exc
+        except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            raise AdoptionError("cannot read original backup completion time from completion receipt") from exc
         finally:
             if fd >= 0:
                 os.close(fd)
