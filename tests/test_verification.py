@@ -385,7 +385,7 @@ def test_manifest_sqlite_temp_store_is_memory_only() -> None:
 
 def test_verify_accepts_valid_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path)
-    digest, payload_hashes = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E", max_bytes=receipt_size_limit(3))
+    digest, payload_hashes, _receipt_size = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E", max_bytes=receipt_size_limit(3))
     assert isinstance(digest, str) and len(digest) == 64
     assert payload_hashes == {}
 
