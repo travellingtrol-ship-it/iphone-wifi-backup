@@ -494,8 +494,8 @@ def test_verify_rejects_hardlinked_receipt(tmp_path: Path) -> None:
 def test_verify_rejects_oversized_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path)
     with (backup_dir / ".backup-complete.json").open("wb") as stream:
-        stream.truncate(2 * 1024 * 1024 * 1024 + 1)
-    with pytest.raises(VerificationError, match="2 GiB safety limit"):
+        stream.truncate(64 * 1024 * 1024 + 1)
+    with pytest.raises(VerificationError, match="manifest-derived size limit"):
         with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
 
 def test_verify_rejects_malformed_json(tmp_path: Path) -> None:
