@@ -24,6 +24,7 @@ from .backup_tool import (
 from .config import BackupConfig
 from .battery import BatteryReadError, BatteryState, DeviceBatteryStates, device_batteries_floor_ok, read_device_batteries, read_laptop_battery
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
+from .errors import classify_error
 from .generation import GenerationError, GenerationMarker, read_marker, write_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
 from .models import VerificationEvidence, VerificationLevel, PersistentState, SchedulerState, Slot, TransactionPhase, TransactionRecord, WriterState
@@ -1177,13 +1178,18 @@ class BackupRunner:
                     self._abort_preparing_if_safe(writer_stopped)
                 except Exception as cleanup_error:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
-            self.logger.error("backup attempt needs attention: %s", exc)
+            classification = classify_error(exc)
+            self.logger.error("backup attempt classification=%s: %s", classification, exc)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
             try:
                 self._record_attempt_failure(Slot(slot), str(exc))
                 self._notify_attempt_failed(Slot(slot), str(exc))
             except Exception:
                 self.logger.exception("could not persist or deliver failure bookkeeping")
+            if classification == "needs_operator":
+                return "needs-operator"
+            if classification == "retryable":
+                return "postponed-storage"
             return "failed"
         except Exception:
             if self._committed_transaction_needs_recovery():
