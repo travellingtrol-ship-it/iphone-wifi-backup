@@ -270,6 +270,12 @@ class BackupRunner:
             if not result.delivered:
                 self.logger.error("battery notification delivery failed for %s: %s", result.channel, result.error)
 
+    def _record_failure_safely(self, slot: Slot, reason: str) -> None:
+        try:
+            self._record_attempt_failure(slot, reason)
+        except Exception:
+            self.logger.exception("could not persist or deliver attempt-failure bookkeeping")
+
     def _record_attempt_failure(self, slot: Slot, reason: str) -> None:
         scheduler = self.state_store.load().scheduler
         count = scheduler.attempt_failure_count + 1
@@ -976,7 +982,7 @@ class BackupRunner:
                     )
                 if prewarning_only:
                     return "not-due"
-                self._record_attempt_failure(plan.slot, "paired iPhone is not currently discoverable")
+                self._record_failure_safely(plan.slot, "paired iPhone is not currently discoverable")
                 return "device-unavailable"
             if device.udid.casefold() != self.config.device_udid.casefold():
                 raise DeviceDiscoveryError("Bonjour returned an unexpected device identity")
@@ -994,13 +1000,13 @@ class BackupRunner:
             if device_batteries.laptop.percent is None and device_batteries.laptop.charging is None:
                 reason = "laptop battery unreadable"
                 self._notify_battery_postponed(plan.slot, reason)
-                self._record_attempt_failure(plan.slot, reason)
+                self._record_failure_safely(plan.slot, reason)
                 return "postponed-battery-low"
 
             if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
                 reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
                 self._notify_battery_postponed(plan.slot, reason)
-                self._record_attempt_failure(plan.slot, f"battery low: {reason}")
+                self._record_failure_safely(plan.slot, f"battery low: {reason}")
                 return "postponed-battery-low"
 
             if bootstrap:
@@ -1044,7 +1050,7 @@ class BackupRunner:
                     f"(estimate={estimate.get('estimated_next_operation_bytes')} bytes, "
                     f"free={estimate.get('free_bytes')} bytes, reserve={estimate.get('reserve_bytes')} bytes)"
                 )
-                self._record_attempt_failure(plan.slot, reason)
+                self._record_failure_safely(plan.slot, reason)
                 return "postponed-low-space"
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
@@ -1275,7 +1281,7 @@ class BackupRunner:
         except DeviceDiscoveryError as exc:
             self.logger.warning("paired iPhone discovery failed: %s", exc)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
-            self._record_attempt_failure(Slot(slot), str(exc))
+            self._record_failure_safely(Slot(slot), str(exc))
             return "device-unavailable"
         except LowBatteryError as exc:
             self.logger.warning("backup postponed by battery monitor: %s", exc)
