@@ -162,10 +162,10 @@ def test_adoption_mismatch_keeps_marker_incomplete_and_can_be_retried(tmp_path: 
     path = legacy_backup(root)
     calls = 0
 
+    verifier_counts = iter((2, 3, 2, 2))
+
     def changing_verifier(directory, device_udid):
-        nonlocal calls
-        calls += 1
-        return evidence(2 if calls in (1, 3) else 3)
+        return evidence(next(verifier_counts))
 
     adopter = LegacyGenerationAdopter(root, FakeGuard(), changing_verifier)
     with pytest.raises(AdoptionError, match="file count changed"):
