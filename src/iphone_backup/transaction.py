@@ -324,8 +324,8 @@ class TransactionManager:
     def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
         updated = replace(
             tx, phase=phase,
-            recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None),
-            recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE),
+            recovery_note=(tx.recovery_note if tx.recovery_reason in (RecoveryReason.FALLBACK_ATTENTION, RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS) else None),
+            recovery_reason=(tx.recovery_reason if tx.recovery_reason in (RecoveryReason.FALLBACK_ATTENTION, RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS) else RecoveryReason.NONE),
             operator_resume_phase=None
         )
         self._persist(updated)
@@ -394,6 +394,14 @@ class TransactionManager:
                 if tx.previous_uuid is None:
                     if not tx.full_backup:
                         raise TransactionError("damaged target predecessor requires a full replacement")
+                    warning = (
+                        f"target predecessor in slot {tx.slot.value} is not accepted; "
+                        "the slot is work in progress and will be replaced by a full backup"
+                    )
+                    tx = replace(
+                        tx, recovery_note=warning,
+                        recovery_reason=RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+                    )
                 else:
                     self._assert_previous(tx, tx.active_path)
             elif tx.previous_uuid is not None:
@@ -624,11 +632,15 @@ class TransactionManager:
         # The fallback helper persists attention notes; refresh the transaction
         # before carrying that note into candidate registration.
         tx = self._tx()
-        fallback_note = tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None
-        fallback_reason = tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE
+        keep_warning = tx.recovery_reason in (
+            RecoveryReason.FALLBACK_ATTENTION,
+            RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+        )
+        warning_note = tx.recovery_note if keep_warning else None
+        warning_reason = tx.recovery_reason if keep_warning else RecoveryReason.NONE
         ready = replace(
-            tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=fallback_note,
-            recovery_reason=fallback_reason,
+            tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=warning_note,
+            recovery_reason=warning_reason,
             verification=candidate_marker.verification, durability=durability,
         )
         try:
