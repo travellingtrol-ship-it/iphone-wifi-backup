@@ -831,9 +831,21 @@ class TransactionManager:
     def recover(self) -> str:
         """Resume the one persisted transaction from observed UUIDs and its phase."""
         self._validate_storage()
-        tx = self.state_store.load().transaction
+        state = self.state_store.load()
+        tx = state.transaction
         if tx is None:
             return "idle"
+        # The first bootstrap Full A is the sole case allowed to start without
+        # an accepted fallback. Reconstruct that exception after a process
+        # restart from the persisted scheduler state and transaction identity.
+        if (
+            tx.phase is TransactionPhase.PREPARING
+            and tx.slot is Slot.A
+            and tx.full_backup
+            and state.scheduler.bootstrap_completed_at is None
+            and state.scheduler.last_success_at is None
+        ):
+            self.bootstrap_in_progress = True
         if tx.phase is TransactionPhase.NEEDS_OPERATOR:
             raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
