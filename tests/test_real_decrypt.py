@@ -155,5 +155,5 @@ def test_real_pyiosbackup_encrypted_manifest_and_payload_decrypt(tmp_path: Path,
     evidence, payload_hashes = verifier.verify_candidate_with_hashes(backup_path, device_udid)
 
     assert evidence.file_count == 1
-    assert evidence.level.value == "PAYLOAD_AUDIT"
+    assert evidence.level.value == "payload_audit"
     assert payload_hashes == {file_id: hashlib.sha256(plaintext).hexdigest()}
