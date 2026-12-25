@@ -76,7 +76,7 @@ async def _read_phone_battery_async(
                 charging = bool(charging_value is True or external_value is True) if known else None
                 return BatteryState(percent, charging)
     try:
-        bounded_timeout = max(0.01, float(timeout_seconds))
+        bounded_timeout = max(0.0, float(timeout_seconds))
         return await asyncio.wait_for(read(), timeout=bounded_timeout)
     except asyncio.TimeoutError as exc:
         raise BatteryReadError(
