@@ -880,6 +880,7 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
             "backup_udid": config.device_udid,
             "finished_at": "2026-12-16T00:00:00+00:00",
             "manifest_sha256": "0" * 64,
+            "payload_hashes": {},
         }),
         encoding="utf-8",
     )
