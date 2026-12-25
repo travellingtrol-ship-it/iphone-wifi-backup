@@ -475,6 +475,7 @@ class BackupRunner:
                 last_fallback_warning=state.last_fallback_warning,
             )
 
+        marker = None
         try:
             existing = self.settings_audit.record_for_generation(pending.generation_uuid)
             if existing is not None:
@@ -511,7 +512,10 @@ class BackupRunner:
             try:
                 self.settings_audit.capture_failure(
                     generation_uuid=pending.generation_uuid,
-                    slot=marker.slot.value,
+                    slot=(
+                        marker.slot.value if marker is not None
+                        else Path(pending.active_path).parent.name.removeprefix("Backup-")
+                    ),
                     captured_at=pending.captured_at,
                     error_type=type(exc).__name__,
                 )
@@ -1150,7 +1154,10 @@ class BackupRunner:
                     self._abort_preparing_if_safe(writer_stopped)
                 except Exception:
                     self.logger.exception("could not clean up battery-postponed work-in-progress")
-            self._record_attempt_failure(Slot(slot), str(exc))
+            try:
+                self._record_attempt_failure(Slot(slot), str(exc))
+            except Exception:
+                self.logger.exception("could not record battery-postponed attempt")
             return "postponed-battery-low"
         except AdoptionError as exc:
             self.logger.error("existing generation could not be adopted: %s", exc)
@@ -1166,8 +1173,11 @@ class BackupRunner:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
             self.logger.error("backup attempt needs attention: %s", exc)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
-            self._record_attempt_failure(Slot(slot), str(exc))
-            self._notify_attempt_failed(Slot(slot), str(exc))
+            try:
+                self._record_attempt_failure(Slot(slot), str(exc))
+                self._notify_attempt_failed(Slot(slot), str(exc))
+            except Exception:
+                self.logger.exception("could not persist or deliver failure bookkeeping")
             return "failed"
         except Exception:
             if self._committed_transaction_needs_recovery():
@@ -1180,8 +1190,11 @@ class BackupRunner:
                     self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
             self.logger.exception("unexpected backup runner failure")
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
-            self._record_attempt_failure(Slot(slot), "unexpected runner failure")
-            self._notify_attempt_failed(Slot(slot), "unexpected runner failure")
+            try:
+                self._record_attempt_failure(Slot(slot), "unexpected runner failure")
+                self._notify_attempt_failed(Slot(slot), "unexpected runner failure")
+            except Exception:
+                self.logger.exception("could not persist or deliver unexpected-failure bookkeeping")
             return "error"
         finally:
             self.lock.release()
