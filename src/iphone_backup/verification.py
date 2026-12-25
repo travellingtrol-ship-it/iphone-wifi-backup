@@ -173,9 +173,9 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
-    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> str:
+    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> tuple[str, dict[str, str]]:
         """Completion proof: receipt written only after clean writer exit.
-        Returns the recorded manifest_sha256 so the caller can verify it."""
+        Returns the manifest digest and per-payload SHA-256 map."""
         import json
         marker_path = backup_directory / self.COMPLETION_MARKER
         # The parent directory is trusted after open_backup validates it as a real directory.
@@ -266,7 +266,18 @@ class EncryptedBackupVerifier:
             or any(ch not in "0123456789abcdef" for ch in digest)
         ):
             raise VerificationError("backup completion receipt has an invalid manifest digest")
-        return digest
+        payload_hashes = marker.get("payload_hashes")
+        if not isinstance(payload_hashes, dict):
+            raise VerificationError("backup completion receipt has no per-payload hash map")
+        for file_id, value in payload_hashes.items():
+            if (
+                not isinstance(file_id, str)
+                or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None
+                or not isinstance(value, str)
+                or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise VerificationError("backup completion receipt has an invalid per-payload hash map")
+        return digest, payload_hashes
 
     @staticmethod
     def _read_manifest_bytes(backup_directory: Path) -> bytes:
@@ -431,7 +442,7 @@ class EncryptedBackupVerifier:
             raise VerificationError("requested device identity differs from verifier configuration")
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
-        expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+        expected_manifest_digest, _receipt_payload_hashes = self._require_completion_marker(backup_directory, expected_udid)
         manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
         actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
         if actual_digest != expected_manifest_digest:
@@ -489,6 +500,7 @@ class EncryptedBackupVerifier:
 
             total_disk = 0
             plaintext_total = 0
+            payload_hasher = hashlib.sha256()
             pending = b""
             last_decrypted_block = b""
             decryptor = None
@@ -525,6 +537,7 @@ class EncryptedBackupVerifier:
                 total_disk += len(piece)
                 if not encrypted:
                     plaintext_total += len(piece)
+                    payload_hasher.update(piece)
                     continue
                 pending += piece
                 usable = (len(pending) // 16) * 16
@@ -533,7 +546,9 @@ class EncryptedBackupVerifier:
                     pending = pending[usable:]
                     combined = last_decrypted_block + decrypted_piece
                     if len(combined) >= 16:
-                        plaintext_total += len(combined) - 16
+                        plaintext_piece = combined[:-16]
+                        plaintext_total += len(plaintext_piece)
+                        payload_hasher.update(plaintext_piece)
                         last_decrypted_block = combined[-16:]
                     else:
                         last_decrypted_block = combined
@@ -558,10 +573,12 @@ class EncryptedBackupVerifier:
                     or last_decrypted_block[-padding_size:] != bytes([padding_size]) * padding_size
                 ):
                     raise VerificationError(f"[check=payload_padding] decrypted payload has invalid PKCS7 padding: {path.name}")
-                plaintext_total += len(last_decrypted_block) - padding_size
+                final_plaintext = last_decrypted_block[:-padding_size]
+                plaintext_total += len(final_plaintext)
+                payload_hasher.update(final_plaintext)
             if plaintext_total != expected_size:
                 raise VerificationError(f"[check=payload_plaintext_size] payload size differs from manifest: {path.name}")
-            return plaintext_total, ""
+            return plaintext_total, payload_hasher.hexdigest()
         except VerificationError:
             raise
         except Exception as exc:
@@ -580,19 +597,15 @@ class EncryptedBackupVerifier:
                 except OSError:
                     pass
 
-    def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str]:
-        """Read and decrypt every regular-file entry and reject unreferenced payload files.
-
-        pyiosbackup exposes the per-file identifier and plaintext size from the
-        decrypted Files table. Its current MBFile schema has no per-file content
-        digest, so this audit intentionally performs no manifest-hash comparison.
-        """
+    def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str, dict[str, str]]:
+        """Decrypt every payload once, checking size and recording plaintext SHA-256."""
         root_info = backup_directory.lstat()
         if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
             raise VerificationError("backup directory is not a real directory")
         expected_paths: set[str] = set()
         file_count = 0
         total_plaintext = 0
+        payload_hashes: dict[str, str] = {}
         entries = getattr(backup, "iter_entries", None)
         if not callable(entries):
             raise VerificationError("decrypted manifest adapter cannot enumerate every entry")
@@ -612,9 +625,13 @@ class EncryptedBackupVerifier:
                 if relative in expected_paths:
                     raise VerificationError("[check=manifest_duplicate_id] manifest contains duplicate payload file identifiers")
                 expected_paths.add(relative)
-                size, _unused = self._read_payload_file(
+                size, digest = self._read_payload_file(
                     payload_path, backup, entry, root_info.st_dev
                 )
+                file_id = getattr(entry, "file_id", None)
+                if not isinstance(file_id, str):
+                    raise VerificationError("[check=manifest_id] manifest entry has no file identifier")
+                payload_hashes[file_id] = digest
                 total_plaintext += size
                 file_count += 1
         except VerificationError:
@@ -684,15 +701,15 @@ class EncryptedBackupVerifier:
             raise VerificationError("[check=manifest_empty] decrypted backup manifest contains no files")
         details = (
             f"Full payload audit passed: {file_count} manifest files decrypted and size-checked; "
-            f"{total_plaintext} plaintext bytes audited; no orphan payload files. "
-            "Payload integrity is verified by size only because the manifest provides no per-file content hash."
+            f"{total_plaintext} plaintext bytes audited; no orphan payload files; "
+            "per-payload SHA-256 values recorded for post-receipt consistency checking."
         )
-        return file_count, total_plaintext, details
+        return file_count, total_plaintext, details, payload_hashes
 
-    def verify_candidate(
+    def verify_candidate_with_hashes(
         self, backup_directory: Path, device_udid: str | None = None
-    ) -> VerificationEvidence:
-        """Require a complete payload audit before a candidate can receive its receipt."""
+    ) -> tuple[VerificationEvidence, dict[str, str]]:
+        """Audit a candidate once and return evidence plus plaintext payload hashes."""
         backup_directory = Path(backup_directory)
         expected_udid = device_udid or self.config.device_udid
         if expected_udid.casefold() != self.config.device_udid.casefold():
@@ -701,7 +718,7 @@ class EncryptedBackupVerifier:
             if not backup_directory.is_dir() or backup_directory.is_symlink():
                 raise VerificationError("backup directory is missing or is not a real directory")
             with self._open_candidate(backup_directory, expected_udid) as backup:
-                file_count, _total_size, details = self._audit_payload(
+                file_count, _total_size, details, payload_hashes = self._audit_payload(
                     backup, backup_directory
                 )
         except VerificationError:
@@ -710,13 +727,20 @@ class EncryptedBackupVerifier:
             raise VerificationError(
                 f"encrypted manifest payload audit failed ({type(exc).__name__})"
             ) from exc
-        return VerificationEvidence(
+        evidence = VerificationEvidence(
             level=VerificationLevel.PAYLOAD_AUDIT,
             verified_at=datetime.now(timezone.utc),
             file_count=file_count,
             manifest_ok=True,
             details=details,
         )
+        return evidence, payload_hashes
+
+    def verify_candidate(
+        self, backup_directory: Path, device_udid: str | None = None
+    ) -> VerificationEvidence:
+        evidence, _payload_hashes = self.verify_candidate_with_hashes(backup_directory, device_udid)
+        return evidence
 
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Require receipt integrity and a complete payload audit for accepted backups."""
@@ -727,7 +751,7 @@ class EncryptedBackupVerifier:
         try:
             if not backup_directory.is_dir() or backup_directory.is_symlink():
                 raise VerificationError("backup directory is missing or is not a real directory")
-            expected_manifest_digest = self._require_completion_marker(backup_directory, expected_udid)
+            expected_manifest_digest, receipt_payload_hashes = self._require_completion_marker(backup_directory, expected_udid)
             manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
             actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
             if actual_digest != expected_manifest_digest:
@@ -735,9 +759,11 @@ class EncryptedBackupVerifier:
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
-                file_count, _total_size, details = self._audit_payload(
+                file_count, _total_size, details, actual_payload_hashes = self._audit_payload(
                     backup, backup_directory
                 )
+            if receipt_payload_hashes != actual_payload_hashes:
+                raise VerificationError("payload content changed since the receipt was written")
         except VerificationError:
             raise
         except Exception as exc:
