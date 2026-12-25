@@ -373,6 +373,7 @@ def test_existing_completion_receipt_is_removed_before_writer_and_replaced_after
     config = make_config(tmp_path)
     runner = make_runner(config)
     start = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    runner.transaction_manager.clock = lambda: start
     assert runner.run_once(start).startswith("backup-complete:A:full")
     assert runner.run_once(start).startswith("backup-complete:B:full")
 
@@ -388,6 +389,7 @@ def test_existing_completion_receipt_is_removed_before_writer_and_replaced_after
         return original_run(self, destination_parent, full=full, storage_mount=storage_mount)
 
     monkeypatch.setattr(FakeBackupTool, "run", check_receipt_removed)
+    runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     third = runner.run_once(start + timedelta(days=5))
     active_a = config.backup_root / "Backup-A" / config.device_udid
     assert third.startswith("backup-complete:A:incremental")
