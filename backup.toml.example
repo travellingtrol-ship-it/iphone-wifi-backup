@@ -22,6 +22,8 @@ keyring_service = "iphone-backup"
 
 [schedule]
 timezone = "Europe/Brussels"
+backup_interval_days = 5
+full_interval_months = 3
 discovery_timeout_seconds = 8
 backup_timeout_seconds = 28800
 space_check_interval_seconds = 30
