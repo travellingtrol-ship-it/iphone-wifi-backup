@@ -206,6 +206,7 @@ def _run_exit_code(result: str) -> int:
         "device-unavailable",
         "postponed-low-space",
         "postponed-battery-low",
+        "postponed-storage",
         "backoff",
         "recovered:committed",
         "recovered:rolled_back",
