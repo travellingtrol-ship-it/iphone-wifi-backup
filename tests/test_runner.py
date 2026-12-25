@@ -58,6 +58,7 @@ class FakeVerifier:
             file_count=2,
             manifest_ok=True,
             details="test verifier",
+            payload_audit_ok=True,
         )
 
 
