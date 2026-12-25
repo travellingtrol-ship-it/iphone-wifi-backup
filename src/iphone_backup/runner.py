@@ -41,11 +41,10 @@ from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryE
 from .state_store import StateStore, StateStoreError
 from .storage import (
     StorageGuard, StorageIdentityError, StorageOperationError, available_bytes,
-    durable_rename, ensure_directory, resolve_device_backup_path,
+    durable_rename, ensure_directory, resolve_device_backup_path, safe_remove_tree,
 )
 from .transaction import NeedsOperatorError, TransactionError, TransactionManager, current_boot_id
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError, has_payload_audit_evidence
-from .working_copy import WorkingCopyBuilder, WorkingCopyError
 
 
 class BackupRunner:
@@ -73,12 +72,6 @@ class BackupRunner:
             config.backup_root,
             self.storage_guard,
             self.verifier.verify,
-        )
-        self.working_copy = WorkingCopyBuilder(
-            config.backup_root,
-            config.storage_mountpoint,
-            min_free_bytes=config.min_free_bytes,
-            free_space_probe=self._validated_free_space,
         )
         email = None
         if config.notifications.email_sender and config.notifications.email_recipient:
@@ -322,12 +315,26 @@ class BackupRunner:
 
     def _abort_preparing_if_safe(self, writer_stopped: bool) -> None:
         current = self.state_store.load().transaction
-        if current is None or current.phase is not TransactionPhase.PREPARING:
+        if current is None:
+            return
+        in_place = current.candidate_path == current.active_path
+        precommit_phases = {TransactionPhase.PREPARING}
+        if in_place:
+            precommit_phases.update({
+                TransactionPhase.CANDIDATE_READY,
+                TransactionPhase.SWAP_INTENT,
+                TransactionPhase.NEW_INSTALLED,
+                TransactionPhase.INSTALLED_VERIFIED,
+            })
+        if current.phase not in precommit_phases:
             return
         if not self._writer_exit_confirmed(current):
             self.logger.critical("preserving PREPARING staging because writer exit is not proven")
             return
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+            if in_place:
+                self.transaction_manager.abort_preparing(writer_stopped=True)
+                return
             marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
             if self._marker_entry_present(marker):
                 # Marker publication may have succeeded even if registration or
@@ -807,7 +814,7 @@ class BackupRunner:
                 bootstrap_slot = Slot.A if Slot.A not in accepted_slots else Slot.B
                 plan = replace(plan, slot=bootstrap_slot, full=True, due=True, reason=f"install bootstrap {bootstrap_slot.value}")
                 self._update_pending_slot(bootstrap_slot)
-            self.transaction_manager.bootstrap_in_progress = bootstrap
+            self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
 
             if plan.full and scheduled_start is not None and not bootstrap:
                 seconds_until_full = (scheduled_start - now.astimezone(zone)).total_seconds()
@@ -865,8 +872,8 @@ class BackupRunner:
             full = plan.full or previous_uuid is None or previous_full_backup is None
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
-            candidate_parent = self.config.backup_root / ".staging" / transaction_id
-            candidate_path = candidate_parent / device_directory_name
+            candidate_parent = active_path.parent
+            candidate_path = active_path
             rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
             rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
             quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
@@ -887,20 +894,23 @@ class BackupRunner:
             )
             self.transaction_manager.begin_preparing(tx)
             transaction_started = True
-            ensure_directory(self.config.backup_root, candidate_parent)
+            # The other slot must be a fully accepted backup before this target
+            # slot is modified. Bootstrap's first Full A is the sole empty-root
+            # exception; the immediately following Full B must see accepted A.
+            self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
+            self.transaction_manager.verify_other_slot_fallback_before_write(tx)
 
-            if not full:
-                self.working_copy.build(active_path, candidate_path)
+            if full and self._path_exists(active_path):
+                safe_remove_tree(self.config.backup_root, active_path)
+            ensure_directory(self.config.backup_root, active_path)
 
-            # Validate the candidate directory before inspecting or removing an inherited receipt.
             if candidate_path.is_symlink():
-                raise BackupToolError("candidate backup path is a symlink")
+                raise BackupToolError("target backup path is a symlink")
             if candidate_path.exists() and not candidate_path.is_dir():
-                raise BackupToolError("candidate backup path is not a real directory")
+                raise BackupToolError("target backup path is not a real directory")
 
-            # A full backup has no candidate directory yet; in that case there
-            # cannot be an inherited receipt to unlink. Incremental working copies
-            # already exist and are cleaned through a pinned directory descriptor.
+            # Remove acceptance metadata before the writer touches this slot.
+            # The target is WIP until the new receipt and PAYLOAD_AUDIT marker pass.
             if candidate_path.exists():
                 dir_fd = -1
                 try:
@@ -913,16 +923,17 @@ class BackupRunner:
                     candidate_info = candidate_path.lstat()
                     if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
                         raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
-                    try:
-                        inherited_info = os.stat(".backup-complete.json", dir_fd=dir_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        inherited_info = None
-                    if inherited_info is not None:
+                    for metadata_name in (".backup-complete.json", ".iphone-backup-generation.json"):
+                        try:
+                            inherited_info = os.stat(metadata_name, dir_fd=dir_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
                         if not stat.S_ISREG(inherited_info.st_mode):
-                            raise BackupToolError("inherited completion receipt is not a regular file")
+                            raise BackupToolError(f"inherited acceptance metadata is not a regular file: {metadata_name}")
                         if inherited_info.st_nlink != 1:
-                            raise BackupToolError("inherited completion receipt must be a single-link file")
-                        os.unlink(".backup-complete.json", dir_fd=dir_fd)
+                            raise BackupToolError(f"inherited acceptance metadata must be a single-link file: {metadata_name}")
+                        os.unlink(metadata_name, dir_fd=dir_fd)
+                    os.fsync(dir_fd)
                 except BackupToolError:
                     raise
                 except OSError as exc:
@@ -1103,7 +1114,7 @@ class BackupRunner:
         except AdoptionError as exc:
             self.logger.error("existing generation could not be adopted: %s", exc)
             return "legacy-adoption-failed"
-        except (BackupToolError, WorkingCopyError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
+        except (BackupToolError, VerificationError, TransactionError, StorageIdentityError, StorageOperationError) as exc:
             if self._committed_transaction_needs_recovery():
                 self.logger.exception("backup committed; transaction retirement/recovery remains pending")
                 return "backup-committed-retirement-pending"
