@@ -226,8 +226,9 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
     }
     assert after == before
     target = config.backup_root / "Backup-B" / config.device_udid
+    assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
-    assert not target.exists()
+    assert not (target / ".iphone-backup-generation.json").exists()
     assert runner.state_store.load().scheduler.pending_slot is Slot.B
 
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
@@ -266,7 +267,10 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
-    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+    target = config.backup_root / "Backup-A" / config.device_udid
+    assert target.is_dir()
+    assert not (target / ".backup-complete.json").exists()
+    assert not (target / ".iphone-backup-generation.json").exists()
 
 
 def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
@@ -523,9 +527,45 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     (active / "Manifest.db").write_bytes(b"database")
     (active / "Info.plist").write_bytes(b"info")
     (active / "Status.plist").write_bytes(b"status")
-    (active / "preserve.bin").write_bytes(b"verified previous payload")
+    (active / "preserve.bin").write_bytes(b"target slot payload before in-place update")
     previous_uuid = str(uuid4())
-    # Simulate an incremental working copy inheriting an old completion receipt.
+    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback.mkdir(parents=True)
+    for name, data in (
+        ("Manifest.plist", b"fallback-manifest"),
+        ("Manifest.db", b"fallback-database"),
+        ("Info.plist", b"fallback-info"),
+        ("Status.plist", b"fallback-status"),
+    ):
+        (fallback / name).write_bytes(data)
+    write_completion_receipt(fallback, config.device_udid)
+    write_marker(
+        fallback,
+        GenerationMarker(
+            generation_uuid=str(uuid4()),
+            transaction_id=str(uuid4()),
+            slot=Slot.B,
+            device_udid=config.device_udid,
+            backup_format="mobilebackup2",
+            tool_version="test-tool",
+            created_at=now - timedelta(days=15),
+            full_backup=True,
+            parent_uuid=None,
+            verification=VerificationEvidence(
+                level=VerificationLevel.PAYLOAD_AUDIT,
+                verified_at=now - timedelta(days=15),
+                file_count=2,
+                manifest_ok=True,
+            ),
+            durability=DurabilityEvidence(
+                method="fsync-files-and-directories+syncfs",
+                filesystem_type="ext4",
+                regular_files=5,
+                completed_at=now - timedelta(days=15),
+            ),
+        ),
+    )
+    # The in-place target's acceptance metadata is removed before the writer starts.
     (active / ".backup-complete.json").write_text(
         json.dumps({
             "schema": 1,
@@ -578,11 +618,12 @@ def test_transfer_failure_removes_only_partial_staging_and_preserves_active_gene
     result = runner.run_once(now)
 
     assert result == "failed"
-    assert read_marker(active).generation_uuid == previous_uuid
-    assert (active / "preserve.bin").read_bytes() == b"verified previous payload"
-    staging = config.backup_root / ".staging"
-    assert staging.is_dir()
-    assert list(staging.iterdir()) == []
+    assert not (active / ".iphone-backup-generation.json").exists()
+    assert not (active / ".backup-complete.json").exists()
+    assert (active / "preserve.bin").read_bytes() == b"target slot payload before in-place update"
+    assert (fallback / ".iphone-backup-generation.json").is_file()
+    assert (fallback / ".backup-complete.json").is_file()
+    assert not (config.backup_root / ".staging").exists()
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
@@ -620,7 +661,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     assert result == "initialized:next-slot-A-pending"
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.A
-    assert state.scheduler.last_success_at is None
+    assert state.scheduler.last_success_at == now
     for slot, (path, payload) in payloads.items():
         marker = read_marker(path)
         assert marker.slot is slot
@@ -1218,7 +1259,7 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(
         verifier, "_audit_payload",
-        lambda backup, backup_directory: (2, 20, "test payload audit"),
+        lambda backup, backup_directory: (2, 20, "test payload audit", {"1" * 40: "a" * 64}),
     )
     runner.verifier = verifier
     def valid_writer(self, destination_parent, *, full, storage_mount):
