@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import os
+import re
 import stat
 from typing import Callable
 from uuid import uuid4
@@ -65,7 +66,20 @@ class LegacyGenerationAdopter:
                     raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
                 raw.extend(piece)
             payload = json.loads(raw)
-            value = payload.get("finished_at") if isinstance(payload, dict) else None
+            if not isinstance(payload, dict):
+                raise AdoptionError("completion receipt has an invalid structure")
+            payload_hashes = payload.get("payload_hashes")
+            if not isinstance(payload_hashes, dict):
+                raise AdoptionError("completion receipt has no per-payload hash map")
+            for file_id, digest in payload_hashes.items():
+                if (
+                    not isinstance(file_id, str)
+                    or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None
+                    or not isinstance(digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                ):
+                    raise AdoptionError("completion receipt has an invalid per-payload hash map")
+            value = payload.get("finished_at")
             if not isinstance(value, str):
                 raise AdoptionError("completion receipt has no finished_at timestamp")
             finished_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
