@@ -1603,7 +1603,8 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    manager._verify_other_slot_fallback(current)
+    with pytest.raises(TransactionError):
+        manager._verify_other_slot_fallback(current)
     assert len(sent) == 1
     assert store.load().last_fallback_warning is not None
 
@@ -1618,6 +1619,7 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
 @pytest.mark.parametrize("failure",["unresolvable","missing"])
 def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_path: Path, failure: str) -> None:
     manager,store,root,tx=setup_transaction(tmp_path,with_previous=False)
+    manager.bootstrap_in_progress = False
     if failure=="unresolvable":
         (root/"Backup-B"/"test-device").mkdir(parents=True)
         (root/"Backup-B"/"other-device").mkdir()
@@ -1626,7 +1628,8 @@ def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_p
     current=store.load().transaction
     assert current is not None and current.previous_uuid is None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    manager._verify_other_slot_fallback(current)
+    with pytest.raises(TransactionError):
+        manager._verify_other_slot_fallback(current)
     warning=store.load().last_fallback_warning
     assert warning is not None and "non-target slot B needs attention" in warning
     assert ("cannot resolve" in warning) if failure=="unresolvable" else ("is missing" in warning)
