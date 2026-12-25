@@ -92,6 +92,22 @@ def test_quarterly_full_a_grid_does_not_drift_when_refresh_is_late() -> None:
     assert full_refresh_due(state, Slot.B, datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
 
 
+def test_pending_wip_slot_is_not_overtaken_by_full_refresh_in_other_slot() -> None:
+    now = dt(25)
+    state = SchedulerState(
+        last_success_at=now - timedelta(days=5),
+        last_full_a_at=now - timedelta(days=10),
+        last_full_b_at=now - timedelta(days=20),
+        last_slot=Slot.B,
+        pending_slot=Slot.A,
+        bootstrap_completed_at=now - timedelta(days=20),
+    )
+    plan = plan_next_backup(state, now)
+    assert plan.due
+    assert plan.slot is Slot.A
+    assert not plan.full  # runner upgrades an unaccepted/WIP target to a full replacement
+
+
 def test_pending_slot_is_retried_after_missed_device_window() -> None:
     state = SchedulerState(
         last_success_at=dt(1),
