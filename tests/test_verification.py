@@ -986,6 +986,50 @@ def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path
     with pytest.raises(VerificationError, match="payload plaintext size mismatch"): verifier.verify(backup)
 
 
+def test_verify_rejects_receipt_without_payload_hashes(tmp_path: Path) -> None:
+    backup = _make_fake_backup(tmp_path)
+    receipt_path = backup / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt.pop("payload_hashes")
+    receipt_path.write_text(json.dumps(receipt))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+    with pytest.raises(VerificationError, match="no per-payload hash map"):
+        verifier._require_completion_marker(backup, "00008110-001234567890001E")
+
+
+def test_verify_rejects_same_size_payload_mutation_after_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    backup = tmp_path / "same-size-mutation"
+    backup.mkdir()
+    (backup / "Manifest.db").write_bytes(b"manifest")
+    file_id = "aa" + "1" * 38
+    payload_dir = backup / "aa"
+    payload_dir.mkdir()
+    payload = payload_dir / file_id
+    payload.write_bytes(b"valid")
+    _write_completion_marker(backup)
+    receipt_path = backup / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["payload_hashes"] = {file_id: hashlib.sha256(b"valid").hexdigest()}
+    receipt_path.write_text(json.dumps(receipt))
+    verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
+
+    @contextmanager
+    def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
+        yield object()
+
+    def audit(_backup, _path):
+        data = payload.read_bytes()
+        return 1, len(data), "ok", {file_id: hashlib.sha256(data).hexdigest()}
+
+    monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
+    verifier.verify(backup)
+    payload.write_bytes(b"evil!")  # same length, different contents
+    with pytest.raises(VerificationError, match="payload content changed since the receipt was written"):
+        verifier.verify(backup)
+
+
 def test_verify_on_receiptless_directory_fails(tmp_path: Path) -> None:
     backup = _make_fake_backup(tmp_path); (backup / ".backup-complete.json").unlink()
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
