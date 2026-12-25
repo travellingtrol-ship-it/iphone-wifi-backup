@@ -1854,3 +1854,26 @@ def test_first_full_a_in_place_installed_verified_restart_commits_and_schedules_
     assert next_plan.due is True
     assert store.load().last_fallback_warning is None
 
+def test_in_place_prewrite_gate_runs_fresh_peer_payload_verification(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=True)
+    in_place = replace(tx, candidate_path=tx.active_path)
+    manager._persist(in_place)
+    manager._fallback_audit_memo.discard(tx.transaction_id)
+    calls = []
+
+    def fresh_verify(path: Path, device_udid: str) -> VerificationEvidence:
+        calls.append((Path(path), device_udid))
+        return read_marker(path).verification
+
+    manager.verification_runner = fresh_verify
+    active_before = snapshot_tree(Path(tx.active_path))
+    peer = root / "Backup-B" / "test-device"
+
+    manager.verify_other_slot_fallback_before_write(in_place)
+
+    assert calls == [(peer, "test-device")]
+    assert snapshot_tree(Path(tx.active_path)) == active_before
+    assert store.load().transaction is not None
+
