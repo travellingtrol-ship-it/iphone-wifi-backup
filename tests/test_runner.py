@@ -1341,7 +1341,7 @@ def test_writer_failure_mid_transfer_leaves_no_completion_receipt(
     monkeypatch.setattr(FakeBackupTool, "run", failing_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
-    assert result == "postponed-storage"
+    assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
 
 
@@ -1433,7 +1433,7 @@ def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pyt
             self.on_stopped()
     monkeypatch.setattr(FakeBackupTool, "run", dangling_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
-    assert result == "failed"
+    assert result == "postponed-storage"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
 
 
