@@ -14,7 +14,7 @@ from iphone_backup.config import BackupConfig, NotificationConfig
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState, WriterState
-from iphone_backup.runner import BackupRunner
+from iphone_backup.runner import BackupRunner, RunnerDependencies
 from iphone_backup.transaction import TransactionError
 
 
@@ -146,6 +146,41 @@ def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr("iphone_backup.runner.read_device_batteries", lambda host, udid: safe_battery)
     monkeypatch.setattr("iphone_backup.runner.importlib.metadata.version", lambda name: "test-version")
+
+
+def test_runner_dependencies_are_injected_without_default_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    original = make_runner(config)
+    dependencies = RunnerDependencies(
+        storage_guard=original.storage_guard,
+        state_store=original.state_store,
+        lock=original.lock,
+        verifier=original.verifier,
+        settings_inventory=original.settings_inventory,
+        settings_audit=original.settings_audit,
+        discovery=original.discovery,
+        adopter=original.adopter,
+        dispatcher=original.dispatcher,
+        alerts=original.alerts,
+        transaction_manager=original.transaction_manager,
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("default collaborator constructor must not run with injected dependencies")
+
+    for name in (
+        "StorageGuard", "StateStore", "ExclusiveRunLock", "EncryptedBackupVerifier",
+        "PyiosbackupSettingsInventory", "SettingsAudit", "BonjourDeviceDiscovery",
+        "LegacyGenerationAdopter", "NotificationDispatcher", "AlertService", "TransactionManager",
+    ):
+        monkeypatch.setattr("iphone_backup.runner." + name, forbidden)
+
+    injected = BackupRunner(config, dependencies=dependencies)
+    assert injected.transaction_manager is original.transaction_manager
+    assert injected.verifier is original.verifier
+    assert injected.lock is original.lock
 
 
 def test_runner_executes_full_a_then_full_b_then_incremental_a(
