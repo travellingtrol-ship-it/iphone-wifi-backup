@@ -254,7 +254,9 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     config = make_config(tmp_path)
     runner = make_runner(config)
     def failing_run(self, destination_parent, *, full, storage_mount):
-        # Simulate failure before a child process is created.
+        # Simulate a writer process that starts and is then reaped after failure.
+        if self.on_started:
+            self.on_started(987654)
         if self.on_stopped:
             self.on_stopped()
         raise __import__("iphone_backup.backup_tool", fromlist=["BackupToolError"]).BackupToolError(
