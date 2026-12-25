@@ -7,6 +7,7 @@ from iphone_backup.scheduler import (
     add_calendar_months,
     daily_alert_allowed,
     full_backup_overdue,
+    full_refresh_due,
     plan_next_backup,
     set_pending_slot,
 )
@@ -50,6 +51,44 @@ def test_full_a_repeats_after_three_calendar_months() -> None:
     due = plan_next_backup(state, datetime(2026, 4, 30, 12, 0, tzinfo=timezone.utc))
     assert due.slot is Slot.A
     assert due.full
+
+
+def test_bootstrap_full_b_is_immediate_and_does_not_repeat_five_days_later() -> None:
+    bootstrap_a = SchedulerState(
+        last_success_at=dt(16),
+        last_full_a_at=dt(16),
+        last_slot=Slot.A,
+    )
+    immediate_b = plan_next_backup(bootstrap_a, dt(16))
+    assert immediate_b.due and immediate_b.full and immediate_b.slot is Slot.B
+
+    completed_bootstrap = SchedulerState(
+        last_success_at=dt(16),
+        last_full_a_at=dt(16),
+        last_full_b_at=dt(16),
+        last_slot=Slot.B,
+        bootstrap_completed_at=dt(16),
+        full_a_anchor_at=dt(16),
+    )
+    day_six = plan_next_backup(completed_bootstrap, dt(21))
+    assert day_six.due and day_six.slot is Slot.A and not day_six.full
+
+
+def test_quarterly_full_a_grid_does_not_drift_when_refresh_is_late() -> None:
+    anchor = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
+    delayed_a = datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc)
+    state = SchedulerState(
+        last_success_at=delayed_a,
+        last_full_a_at=delayed_a,
+        last_full_b_at=datetime(2026, 2, 5, 12, 0, tzinfo=timezone.utc),
+        last_slot=Slot.A,
+        full_a_anchor_at=anchor,
+        bootstrap_completed_at=anchor,
+    )
+    assert not full_refresh_due(state, Slot.A, datetime(2026, 7, 30, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
+    assert full_refresh_due(state, Slot.A, datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
+    # B is staggered from the actual completion timestamp, not the missed grid date.
+    assert full_refresh_due(state, Slot.B, datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
 
 
 def test_pending_slot_is_retried_after_missed_device_window() -> None:
