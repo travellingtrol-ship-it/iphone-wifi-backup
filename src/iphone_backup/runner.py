@@ -1191,7 +1191,7 @@ class BackupRunner:
             if classification == "retryable":
                 return "postponed-storage"
             return "failed"
-        except Exception:
+        except Exception as exc:
             if self._committed_transaction_needs_recovery():
                 self.logger.exception("backup committed; transaction retirement/recovery remains pending")
                 return "backup-committed-retirement-pending"
@@ -1199,14 +1199,19 @@ class BackupRunner:
                 try:
                     self._abort_preparing_if_safe(writer_stopped)
                 except Exception as cleanup_error:
-                    self.logger.critical("staging cleanup failed; transaction preserved: %s", cleanup_error)
-            self.logger.exception("unexpected backup runner failure")
+                    self.logger.critical("WIP cleanup failed; transaction preserved: %s", cleanup_error)
+            classification = classify_error(exc)
+            self.logger.exception("unexpected backup runner failure (classification=%s)", classification)
             slot = self.state_store.load().scheduler.pending_slot or Slot.A
             try:
                 self._record_attempt_failure(Slot(slot), "unexpected runner failure")
                 self._notify_attempt_failed(Slot(slot), "unexpected runner failure")
             except Exception:
                 self.logger.exception("could not persist or deliver unexpected-failure bookkeeping")
+            if classification == "needs_operator":
+                return "needs-operator"
+            if classification == "retryable":
+                return "postponed-storage"
             return "error"
         finally:
             self.lock.release()
