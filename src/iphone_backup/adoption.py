@@ -50,10 +50,20 @@ class LegacyGenerationAdopter:
                 raise AdoptionError("completion receipt is not a regular single-link file")
             if info.st_size > 2 * 1024 * 1024 * 1024:
                 raise AdoptionError("completion receipt exceeds the 2 GiB safety limit")
-            raw = os.read(fd, 65537)
-            if len(raw) > 65536:
-                raise AdoptionError("completion receipt exceeds its size limit")
-            payload = json.loads(raw.decode("utf-8"))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                try:
+                    piece = os.read(fd, 65536)
+                except InterruptedError:
+                    continue
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+                if total > 2 * 1024 * 1024 * 1024:
+                    raise AdoptionError("completion receipt exceeds the 2 GiB safety limit")
+            payload = json.loads(b"".join(chunks).decode("utf-8"))
             value = payload.get("finished_at") if isinstance(payload, dict) else None
             if not isinstance(value, str):
                 raise AdoptionError("completion receipt has no finished_at timestamp")
