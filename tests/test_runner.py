@@ -285,7 +285,7 @@ def test_initial_full_a_bootstrap_remains_the_only_missing_peer_exception(
 
 
 def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from iphone_backup import runner as runner_module
     from iphone_backup.verification import VerificationError
@@ -318,7 +318,10 @@ def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
                 raise VerificationError("malformed receipt in A")
             return evidence
     runner.verifier = Verifier()
-    assert runner._accepted_slots() == {Slot.B}
+    with caplog.at_level("WARNING", logger="iphone_backup"):
+        assert runner._accepted_slots() == {Slot.B}
+    assert "malformed receipt in A" in caplog.text
+    assert "continuing to inspect its peer" in caplog.text
 
 
 def test_full_prewarning_quota_state_error_does_not_abort_backup(
