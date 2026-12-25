@@ -82,6 +82,22 @@ class _RunContext:
     device_udid: str | None = None
 
 
+@dataclass(frozen=True)
+class _PreparedInPlaceTransaction:
+    plan: Any
+    device: Any
+    device_udid: str
+    active_path: Path
+    device_directory_name: str
+    previous_uuid: str | None
+    full: bool
+    transaction_id: str
+    candidate_uuid: str
+    candidate_parent: Path
+    candidate_path: Path
+    tx: TransactionRecord
+
+
 class BackupRunner:
     def __init__(
         self,
@@ -1049,20 +1065,9 @@ class BackupRunner:
             bootstrap_slot = Slot.A if Slot.A not in accepted_slots else Slot.B
             plan = replace(plan, slot=bootstrap_slot, full=True, due=True, reason=f"install bootstrap {bootstrap_slot.value}")
             self._update_pending_slot(bootstrap_slot)
-        self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
-
-        self._update_pending_slot(plan.slot)
-        if self.state_store.load().scheduler.attempt_started_at is None:
-            self._update_scheduler(attempt_started_at=now)
-
-
-        ctx.plan = plan
-        ctx.bootstrap = bootstrap
-        ctx.device = device
-        ctx.device_udid = device_udid
-        return None
-
-    def _run_writer_and_verify(self, ctx: _RunContext) -> str:
+        self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot    def _prepare_in_place_transaction(
+        self, ctx: _RunContext
+    ) -> _PreparedInPlaceTransaction | str:
         now = ctx.now
         plan = ctx.plan
         bootstrap = ctx.bootstrap
@@ -1070,251 +1075,295 @@ class BackupRunner:
         device_udid = ctx.device_udid
         if plan is None or device is None or device_udid is None:
             raise RuntimeError("run context is missing the plan or discovered device")
-        slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
-        ensure_directory(self.config.backup_root, slot_root)
-        active_path = resolve_device_backup_path(
-            self.config.backup_root, slot_root, device.udid
-        )
-        device_directory_name = active_path.name
-        previous_uuid = None
-        previous_full_backup = None
-        if self._path_exists(active_path):
-            try:
-                previous_marker = self.adopter.adopt(
-                    active_path,
-                    slot=plan.slot,
-                    device_udid=device_udid,
-                )
-            except AdoptionError as exc:
-                self.logger.warning("target predecessor in slot %s is damaged; a full replacement will be staged: %s", plan.slot.value, exc)
-            else:
-                previous_uuid = previous_marker.generation_uuid
-                previous_full_backup = previous_marker.full_backup
-
-        # An adopted legacy generation with unknown full/incremental lineage
-        # is not a safe incremental base; force a full replacement.
-        full = plan.full or previous_uuid is None or previous_full_backup is None
-        estimate = self._storage_report("preflight", slot=plan.slot, full=full)
-        if estimate.get("fits") is not True:
-            reason = (
-                "estimated backup growth plus the configured reserve does not fit "
-                f"(estimate={estimate.get('estimated_next_operation_bytes')} bytes, "
-                f"free={estimate.get('free_bytes')} bytes, reserve={estimate.get('reserve_bytes')} bytes)"
-            )
-            self._record_failure_safely(plan.slot, reason)
-            return "postponed-low-space"
-        transaction_id = str(uuid4())
-        candidate_uuid = str(uuid4())
-        candidate_parent = active_path.parent
-        candidate_path = active_path
-        rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
-        rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
-        quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
-
-        tx = TransactionRecord(
-            transaction_id=transaction_id,
-            slot=plan.slot,
-            phase=TransactionPhase.PREPARING,
-            candidate_path=str(candidate_path),
-            active_path=str(active_path),
-            rollback_path=str(rollback_path),
-            rejected_path=str(rejected_path),
-            quarantine_path=str(quarantine_path),
-            candidate_uuid=candidate_uuid,
-            device_udid=device_udid,
-            full_backup=full,
-            previous_uuid=previous_uuid,
-        )
-        self.transaction_manager.begin_preparing(tx)
-        ctx.transaction_started = True
-        # The other slot must be a fully accepted backup before this target
-        # slot is modified. Bootstrap's first Full A is the sole empty-root
-        # exception; the immediately following Full B must see accepted A.
-        self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
-        self.transaction_manager.verify_other_slot_fallback_before_write(tx)
-
-        if full and self._path_exists(active_path):
-            safe_remove_tree(self.config.backup_root, active_path)
-        ensure_directory(self.config.backup_root, active_path)
-
-        if candidate_path.is_symlink():
-            raise BackupToolError("target backup path is a symlink")
-        if candidate_path.exists() and not candidate_path.is_dir():
-            raise BackupToolError("target backup path is not a real directory")
-
-        # Remove acceptance metadata before the writer touches this slot.
-        # The target is WIP until the new receipt and PAYLOAD_AUDIT marker pass.
-        if candidate_path.exists():
-            dir_fd = -1
-            try:
-                dir_fd = os.open(
-                    candidate_path,
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                )
-                opened = os.fstat(dir_fd)
-                candidate_info = candidate_path.lstat()
-                if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
-                    raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
-                for metadata_name in (".backup-complete.json", ".iphone-backup-generation.json"):
-                    try:
-                        inherited_info = os.stat(metadata_name, dir_fd=dir_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    if not stat.S_ISREG(inherited_info.st_mode):
-                        raise BackupToolError(f"inherited acceptance metadata is not a regular file: {metadata_name}")
-                    if inherited_info.st_nlink != 1:
-                        raise BackupToolError(f"inherited acceptance metadata must be a single-link file: {metadata_name}")
-                    os.unlink(metadata_name, dir_fd=dir_fd)
-                os.fsync(dir_fd)
-            except BackupToolError:
-                raise
-            except OSError as exc:
-                raise BackupToolError(f"could not remove inherited completion receipt: {exc}") from exc
-            finally:
-                if dir_fd >= 0:
-                    os.close(dir_fd)
-
-        tool_config = BackupToolConfig(
-            executable=self.config.pymobiledevice3,
-            device_udid=device_directory_name,
-            mobdev2_host=device.host,
-            timeout_seconds=self.config.backup_timeout_seconds,
-            space_check_interval_seconds=self.config.space_check_interval_seconds,
-            graceful_stop_seconds=self.config.graceful_stop_seconds,
-            terminate_seconds=self.config.terminate_seconds,
-            kill_reap_seconds=self.config.kill_reap_seconds,
-            min_free_bytes=self.config.min_free_bytes,
-            battery_check_interval_seconds=float(self.config.battery_check_interval_seconds),
-            laptop_battery_during_floor_percent=self.config.laptop_battery_floor_during_percent,
-            phone_battery_during_floor_percent=self.config.phone_battery_floor_during_percent,
-            log_file=self.config.state_directory / "pymobiledevice3.log",
-        )
-        backup_tool = PymobiledeviceBackupTool(
-            tool_config,
-            free_space_probe=lambda path: self._validated_free_space(path, now),
-            device_battery_probe=lambda: read_device_batteries(device.host, device.udid),
-            on_started=lambda pgid: self.transaction_manager.mark_writer_running(
-                transaction_id, pgid
-            ),
-            on_stopped=lambda: self.transaction_manager.mark_writer_stopped(transaction_id),
-        )
-        info_signature_before = self._info_plist_signature(candidate_path)
-        self.transaction_manager.mark_writer_starting(transaction_id)
-        ctx.writer_stopped = False
+    slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
+    ensure_directory(self.config.backup_root, slot_root)
+    active_path = resolve_device_backup_path(
+        self.config.backup_root, slot_root, device.udid
+    )
+    device_directory_name = active_path.name
+    previous_uuid = None
+    previous_full_backup = None
+    if self._path_exists(active_path):
         try:
-            try:
-                self._writer_active = True
-                backup_tool.run(candidate_parent, full=full, storage_mount=self.config.storage_mountpoint)
-            finally:
-                self._writer_active = False
-                if self._pending_storage_alert:
-                    self._pending_storage_alert = False
-                    free_at_warning = self._pending_storage_free
-                    self._pending_storage_free = None
-                    try:
-                        if free_at_warning is not None:
-                            self.alerts.storage_alert(free_at_warning, now)
-                    except Exception:
-                        self.logger.exception("could not send deferred low-space warning")
-            ctx.writer_stopped = True
-            self.storage_guard.validate()
-            info_signature_after = self._info_plist_signature(candidate_path)
-            if info_signature_after is None or info_signature_after == info_signature_before:
-                raise BackupToolError(
-                    "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
-                )
-        except ShutdownIncompleteError:
-            ctx.writer_stopped = False
-            raise
-        except BackupToolError:
-            # Assumption: BackupToolError is raised by PymobiledeviceBackupTool.run only
-            # after the writer process has exited (see backup_tool.py).
-            ctx.writer_stopped = True
-            raise
-
-        if candidate_path.is_symlink() or not candidate_path.is_dir():
-            raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
-
-        pre_receipt_evidence, payload_hashes = self.verifier.verify_candidate_with_hashes(candidate_path, device_udid)
-        if (
-            not isinstance(pre_receipt_evidence, VerificationEvidence)
-            or not has_payload_audit_evidence(pre_receipt_evidence)
-        ):
-            raise VerificationError("candidate did not pass the required PAYLOAD_AUDIT before receipt publication")
-
-        manifest_db = candidate_path / "Manifest.db"
-        import hashlib
-        manifest_fd = -1
-        manifest_hasher = hashlib.sha256()
-        try:
-            manifest_fd = os.open(
-                manifest_db,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+            previous_marker = self.adopter.adopt(
+                active_path,
+                slot=plan.slot,
+                device_udid=device_udid,
             )
-            manifest_info = os.fstat(manifest_fd)
-            if not stat.S_ISREG(manifest_info.st_mode):
-                raise BackupToolError("Manifest.db is not a regular file")
-            if manifest_info.st_nlink != 1:
-                raise BackupToolError("Manifest.db must be a single-link file")
-            while True:
+        except AdoptionError as exc:
+            self.logger.warning("target predecessor in slot %s is damaged; a full replacement will be staged: %s", plan.slot.value, exc)
+        else:
+            previous_uuid = previous_marker.generation_uuid
+            previous_full_backup = previous_marker.full_backup
+
+    # An adopted legacy generation with unknown full/incremental lineage
+    # is not a safe incremental base; force a full replacement.
+    full = plan.full or previous_uuid is None or previous_full_backup is None
+    estimate = self._storage_report("preflight", slot=plan.slot, full=full)
+    if estimate.get("fits") is not True:
+        reason = (
+            "estimated backup growth plus the configured reserve does not fit "
+            f"(estimate={estimate.get('estimated_next_operation_bytes')} bytes, "
+            f"free={estimate.get('free_bytes')} bytes, reserve={estimate.get('reserve_bytes')} bytes)"
+        )
+        self._record_failure_safely(plan.slot, reason)
+        return "postponed-low-space"
+    transaction_id = str(uuid4())
+    candidate_uuid = str(uuid4())
+    candidate_parent = active_path.parent
+    candidate_path = active_path
+    rollback_path = self.config.backup_root / ".rollback" / transaction_id / device_directory_name
+    rejected_path = self.config.backup_root / ".rejected" / transaction_id / device_directory_name
+    quarantine_path = self.config.backup_root / ".quarantine" / transaction_id / device_directory_name
+
+    tx = TransactionRecord(
+        transaction_id=transaction_id,
+        slot=plan.slot,
+        phase=TransactionPhase.PREPARING,
+        candidate_path=str(candidate_path),
+        active_path=str(active_path),
+        rollback_path=str(rollback_path),
+        rejected_path=str(rejected_path),
+        quarantine_path=str(quarantine_path),
+        candidate_uuid=candidate_uuid,
+        device_udid=device_udid,
+        full_backup=full,
+        previous_uuid=previous_uuid,
+    )
+    self.transaction_manager.begin_preparing(tx)
+    ctx.transaction_started = True
+    # The other slot must be a fully accepted backup before this target
+    # slot is modified. Bootstrap's first Full A is the sole empty-root
+    # exception; the immediately following Full B must see accepted A.
+    self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
+    self.transaction_manager.verify_other_slot_fallback_before_write(tx)
+
+    if full and self._path_exists(active_path):
+        safe_remove_tree(self.config.backup_root, active_path)
+    ensure_directory(self.config.backup_root, active_path)
+
+    if candidate_path.is_symlink():
+        raise BackupToolError("target backup path is a symlink")
+    if candidate_path.exists() and not candidate_path.is_dir():
+        raise BackupToolError("target backup path is not a real directory")
+
+    # Remove acceptance metadata before the writer touches this slot.
+    # The target is WIP until the new receipt and PAYLOAD_AUDIT marker pass.
+    if candidate_path.exists():
+        dir_fd = -1
+        try:
+            dir_fd = os.open(
+                candidate_path,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            opened = os.fstat(dir_fd)
+            candidate_info = candidate_path.lstat()
+            if (opened.st_dev, opened.st_ino) != (candidate_info.st_dev, candidate_info.st_ino):
+                raise BackupToolError("candidate directory identity changed before inherited receipt cleanup")
+            for metadata_name in (".backup-complete.json", ".iphone-backup-generation.json"):
                 try:
-                    piece = os.read(manifest_fd, 1024 * 1024)
-                except BlockingIOError as exc:
-                    raise BackupToolError("unexpected EAGAIN reading Manifest.db") from exc
-                except InterruptedError:
+                    inherited_info = os.stat(metadata_name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
                     continue
-                if not piece:
-                    break
-                manifest_hasher.update(piece)
-            manifest_digest = manifest_hasher.hexdigest()
+                if not stat.S_ISREG(inherited_info.st_mode):
+                    raise BackupToolError(f"inherited acceptance metadata is not a regular file: {metadata_name}")
+                if inherited_info.st_nlink != 1:
+                    raise BackupToolError(f"inherited acceptance metadata must be a single-link file: {metadata_name}")
+                os.unlink(metadata_name, dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except BackupToolError:
+            raise
         except OSError as exc:
-            raise BackupToolError(f"cannot read Manifest.db for receipt: {exc}") from exc
+            raise BackupToolError(f"could not remove inherited completion receipt: {exc}") from exc
         finally:
-            if manifest_fd >= 0:
-                os.close(manifest_fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
-        self._write_completion_marker(
-            candidate_path, device_udid, datetime.now(timezone.utc), manifest_digest,
-            payload_hashes,
-        )
 
-        # The strict verifier is authoritative after the receipt is published.
-        evidence = self.verifier.verify(candidate_path, device_udid)
-        if pre_receipt_evidence.file_count is None or evidence.file_count is None:
-            raise BackupToolError("verification evidence is missing file_count")
-        if (
-            not isinstance(evidence, VerificationEvidence)
-            or not has_payload_audit_evidence(evidence)
-            or evidence.file_count != pre_receipt_evidence.file_count
-        ):
-            raise VerificationError("candidate did not retain PAYLOAD_AUDIT evidence after receipt publication")
-        marker = GenerationMarker(
-            generation_uuid=candidate_uuid,
-            transaction_id=transaction_id,
-            slot=plan.slot,
+        return _PreparedInPlaceTransaction(
+            plan=plan,
+            device=device,
             device_udid=device_udid,
-            backup_format="mobilebackup2",
-            tool_version=self._tool_version(),
-            created_at=now.astimezone(timezone.utc),
-            full_backup=full,
-            parent_uuid=previous_uuid if not full else None,
-            verification=evidence,
+            active_path=active_path,
+            device_directory_name=device_directory_name,
+            previous_uuid=previous_uuid,
+            full=full,
+            transaction_id=transaction_id,
+            candidate_uuid=candidate_uuid,
+            candidate_parent=candidate_parent,
+            candidate_path=candidate_path,
+            tx=tx,
         )
-        write_marker(candidate_path, marker)
-        self.transaction_manager.register_candidate(tx)
-        result = self.transaction_manager.promote()
-        if result == "rolled_back":
-            self.logger.error(
-                "backup attempt failed; the previous generation was restored: slot=%s device=%s",
-                plan.slot.value,
-                device_udid,
+
+    def _execute_writer_and_audit(
+        self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
+    ) -> None:
+        now = ctx.now
+    tool_config = BackupToolConfig(
+        executable=self.config.pymobiledevice3,
+        prepared.device_udid=prepared.device_directory_name,
+        mobdev2_host=prepared.device.host,
+        timeout_seconds=self.config.backup_timeout_seconds,
+        space_check_interval_seconds=self.config.space_check_interval_seconds,
+        graceful_stop_seconds=self.config.graceful_stop_seconds,
+        terminate_seconds=self.config.terminate_seconds,
+        kill_reap_seconds=self.config.kill_reap_seconds,
+        min_free_bytes=self.config.min_free_bytes,
+        battery_check_interval_seconds=float(self.config.battery_check_interval_seconds),
+        laptop_battery_during_floor_percent=self.config.laptop_battery_floor_during_percent,
+        phone_battery_during_floor_percent=self.config.phone_battery_floor_during_percent,
+        log_file=self.config.state_directory / "pymobiledevice3.log",
+    )
+    backup_tool = PymobiledeviceBackupTool(
+        tool_config,
+        free_space_probe=lambda path: self._validated_free_space(path, now),
+        device_battery_probe=lambda: read_device_batteries(prepared.device.host, prepared.device.udid),
+        on_started=lambda pgid: self.transaction_manager.mark_writer_running(
+            prepared.transaction_id, pgid
+        ),
+        on_stopped=lambda: self.transaction_manager.mark_writer_stopped(prepared.transaction_id),
+    )
+    info_signature_before = self._info_plist_signature(prepared.candidate_path)
+    self.transaction_manager.mark_writer_starting(prepared.transaction_id)
+    ctx.writer_stopped = False
+    try:
+        try:
+            self._writer_active = True
+            backup_tool.run(prepared.candidate_parent, prepared.full=prepared.full, storage_mount=self.config.storage_mountpoint)
+        finally:
+            self._writer_active = False
+            if self._pending_storage_alert:
+                self._pending_storage_alert = False
+                free_at_warning = self._pending_storage_free
+                self._pending_storage_free = None
+                try:
+                    if free_at_warning is not None:
+                        self.alerts.storage_alert(free_at_warning, now)
+                except Exception:
+                    self.logger.exception("could not send deferred low-space warning")
+        ctx.writer_stopped = True
+        self.storage_guard.validate()
+        info_signature_after = self._info_plist_signature(prepared.candidate_path)
+        if info_signature_after is None or info_signature_after == info_signature_before:
+            raise BackupToolError(
+                "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
             )
-            return "backup-failed:rolled-back"
-        self.logger.info(
-            "backup committed: slot=%s mode=%s device=%s host=%s",
-            plan.slot.value,
+    except ShutdownIncompleteError:
+        ctx.writer_stopped = False
+        raise
+    except BackupToolError:
+        # Assumption: BackupToolError is raised by PymobiledeviceBackupTool.run only
+        # after the writer process has exited (see backup_tool.py).
+        ctx.writer_stopped = True
+        raise
+
+    if prepared.candidate_path.is_symlink() or not prepared.candidate_path.is_dir():
+        raise BackupToolError("pymobiledevice3 completed without producing the expected device backup directory")
+
+    pre_receipt_evidence, payload_hashes = self.verifier.verify_candidate_with_hashes(prepared.candidate_path, prepared.device_udid)
+    if (
+        not isinstance(pre_receipt_evidence, VerificationEvidence)
+        or not has_payload_audit_evidence(pre_receipt_evidence)
+    ):
+        raise VerificationError("candidate did not pass the required PAYLOAD_AUDIT before receipt publication")
+
+    manifest_db = prepared.candidate_path / "Manifest.db"
+    import hashlib
+    manifest_fd = -1
+    manifest_hasher = hashlib.sha256()
+    try:
+        manifest_fd = os.open(
+            manifest_db,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+        manifest_info = os.fstat(manifest_fd)
+        if not stat.S_ISREG(manifest_info.st_mode):
+            raise BackupToolError("Manifest.db is not a regular file")
+        if manifest_info.st_nlink != 1:
+            raise BackupToolError("Manifest.db must be a single-link file")
+        while True:
+            try:
+                piece = os.read(manifest_fd, 1024 * 1024)
+            except BlockingIOError as exc:
+                raise BackupToolError("unexpected EAGAIN reading Manifest.db") from exc
+            except InterruptedError:
+                continue
+            if not piece:
+                break
+            manifest_hasher.update(piece)
+        manifest_digest = manifest_hasher.hexdigest()
+    except OSError as exc:
+        raise BackupToolError(f"cannot read Manifest.db for receipt: {exc}") from exc
+    finally:
+        if manifest_fd >= 0:
+            os.close(manifest_fd)
+
+    self._write_completion_marker(
+        prepared.candidate_path, prepared.device_udid, datetime.now(timezone.utc), manifest_digest,
+        payload_hashes,
+    )
+
+    # The strict verifier is authoritative after the receipt is published.
+    evidence = self.verifier.verify(prepared.candidate_path, prepared.device_udid)
+    if pre_receipt_evidence.file_count is None or evidence.file_count is None:
+        raise BackupToolError("verification evidence is missing file_count")
+    if (
+        not isinstance(evidence, VerificationEvidence)
+        or not has_payload_audit_evidence(evidence)
+        or evidence.file_count != pre_receipt_evidence.file_count
+    ):
+        raise VerificationError("candidate did not retain PAYLOAD_AUDIT evidence after receipt publication")
+    marker = GenerationMarker(
+        generation_uuid=prepared.candidate_uuid,
+        prepared.transaction_id=prepared.transaction_id,
+        slot=prepared.plan.slot,
+        prepared.device_udid=prepared.device_udid,
+        backup_format="mobilebackup2",
+        tool_version=self._tool_version(),
+        created_at=now.astimezone(timezone.utc),
+        full_backup=prepared.full,
+        parent_uuid=prepared.previous_uuid if not prepared.full else None,
+        verification=evidence,
+    )
+    write_marker(prepared.candidate_path, marker)
+
+        return None
+
+    def _register_and_promote(
+        self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
+    ) -> str:
+    self.transaction_manager.register_candidate(prepared.tx)
+    result = self.transaction_manager.promote()
+    if result == "rolled_back":
+        self.logger.error(
+            "backup attempt failed; the previous generation was restored: slot=%s device=%s",
+            prepared.plan.slot.value,
+            prepared.device_udid,
+        )
+        return "backup-failed:rolled-back"
+    self.logger.info(
+        "backup committed: slot=%s mode=%s device=%s host=%s",
+        prepared.plan.slot.value,
+        "full" if full else "incremental",
+        prepared.device_udid,
+        prepared.device.host,
+    )
+    if not self._complete_pending_settings_audit():
+        return "backup-complete:settings-audit-pending"
+    return f"backup-complete:{prepared.plan.slot.value}:{'full' if full else 'incremental'}:{result}"
+
+
+    
+    def _run_writer_and_verify(self, ctx: _RunContext) -> str:
+        prepared = self._prepare_in_place_transaction(ctx)
+        if isinstance(prepared, str):
+            return prepared
+        self._execute_writer_and_audit(ctx, prepared)
+        return self._register_and_promote(ctx, prepared)
+
+an.slot.value,
             "full" if full else "incremental",
             device_udid,
             device.host,
