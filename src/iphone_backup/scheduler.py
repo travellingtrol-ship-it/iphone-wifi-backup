@@ -69,6 +69,21 @@ def _next_anchor_date(anchor: datetime, completed_at: datetime, months: int) -> 
     return due
 
 
+def next_full_a_due_at(state: SchedulerState, policy: SchedulerPolicy) -> datetime | None:
+    if state.last_full_a_at is None:
+        return None
+    anchor = state.full_a_anchor_at or state.last_full_a_at
+    return _next_anchor_date(anchor, state.last_full_a_at, policy.full_interval_months)
+
+
+def full_b_due_at(state: SchedulerState, policy: SchedulerPolicy) -> datetime | None:
+    if state.last_full_a_at is None:
+        return None
+    if state.last_full_b_at is not None and state.last_full_b_at >= state.last_full_a_at:
+        return None
+    return state.last_full_a_at + policy.full_stagger
+
+
 def full_refresh_due(state: SchedulerState, slot: Slot, now: datetime, policy: SchedulerPolicy) -> bool:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("current time must be timezone-aware")
@@ -76,17 +91,10 @@ def full_refresh_due(state: SchedulerState, slot: Slot, now: datetime, policy: S
     if slot is Slot.A:
         if state.last_full_a_at is None:
             return True
-        anchor = state.full_a_anchor_at or state.last_full_a_at
-        return now >= _next_anchor_date(anchor, state.last_full_a_at, policy.full_interval_months)
-    if state.last_full_a_at is None:
-        return False
-    # A B refresh belongs to the most recently completed A refresh. The
-    # bootstrap B on Day 1 therefore satisfies that cycle and is not repeated
-    # five days later.
-    b_due_at = state.last_full_a_at + policy.full_stagger
-    return now >= b_due_at and (
-        state.last_full_b_at is None or state.last_full_b_at < state.last_full_a_at
-    )
+        due_at = next_full_a_due_at(state, policy)
+        return due_at is not None and now >= due_at
+    due_at = full_b_due_at(state, policy)
+    return due_at is not None and now >= due_at
 
 
 def plan_next_backup(
@@ -105,17 +113,20 @@ def plan_next_backup(
     )
     # A quarterly Full A is anchored to its original calendar grid and is not
     # delayed by the ordinary five-day incremental interval.
-    if full_refresh_due(state, Slot.A, now, policy):
-        return BackupPlan(Slot.A, True, True, due_at, "fixed-grid quarterly Full A due")
+    if state.last_full_a_at is None:
+        return BackupPlan(Slot.A, True, True, due_at, "initial Full A due")
+    a_due_at = next_full_a_due_at(state, policy)
+    if a_due_at is not None and now >= a_due_at:
+        return BackupPlan(Slot.A, True, True, a_due_at, "fixed-grid quarterly Full A due")
     if bootstrap_second_due:
-        return BackupPlan(Slot.B, True, True, due_at, "immediate bootstrap Full B")
+        return BackupPlan(Slot.B, True, True, None, "immediate bootstrap Full B")
+    b_due_at = full_b_due_at(state, policy)
+    if b_due_at is not None and now >= b_due_at:
+        return BackupPlan(Slot.B, True, True, b_due_at, "Full B due five days after Full A")
     if due_at is not None and now < due_at:
         return BackupPlan(next_slot(state), False, False, due_at, "backup interval has not elapsed")
-    slot = next_slot(state)
-    if full_refresh_due(state, Slot.B, now, policy):
-        return BackupPlan(Slot.B, True, True, due_at, "Full B due five days after Full A")
     return BackupPlan(
-        slot=slot,
+        slot=next_slot(state),
         due=True,
         full=False,
         due_at=due_at,
@@ -138,12 +149,12 @@ def full_backup_overdue(
     now = now.astimezone(timezone.utc)
     if state.last_full_a_at is None:
         return True
-    anchor = state.full_a_anchor_at or state.last_full_a_at
-    next_a = _next_anchor_date(anchor, state.last_full_a_at, policy.full_interval_months)
-    due_times = [next_a]
-    if state.last_full_b_at is None or state.last_full_b_at < state.last_full_a_at:
-        due_times.append(state.last_full_a_at + policy.full_stagger)
-    return now >= min(due_times) + policy.full_backup_alert_after
+    due_times = [next_full_a_due_at(state, policy)]
+    b_due = full_b_due_at(state, policy)
+    if b_due is not None:
+        due_times.append(b_due)
+    due_times = [value for value in due_times if value is not None]
+    return bool(due_times) and now >= min(due_times) + policy.full_backup_alert_after
 
 
 def daily_alert_allowed(last_alert_at: datetime | None, now: datetime, timezone_name: str) -> bool:
