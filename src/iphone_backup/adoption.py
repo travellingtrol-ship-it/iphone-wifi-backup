@@ -51,7 +51,7 @@ class LegacyGenerationAdopter:
             max_bytes = receipt_size_limit(file_count)
             if info.st_size > max_bytes:
                 raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
-            chunks: list[bytes] = []
+            raw = bytearray()
             total = 0
             while True:
                 try:
@@ -60,11 +60,11 @@ class LegacyGenerationAdopter:
                     continue
                 if not piece:
                     break
-                chunks.append(piece)
                 total += len(piece)
                 if total > max_bytes:
                     raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
-            payload = json.loads(b"".join(chunks).decode("utf-8"))
+                raw.extend(piece)
+            payload = json.loads(raw)
             value = payload.get("finished_at") if isinstance(payload, dict) else None
             if not isinstance(value, str):
                 raise AdoptionError("completion receipt has no finished_at timestamp")
