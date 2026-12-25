@@ -1,169 +1,228 @@
-# Encrypted iPhone Wi-Fi Backup Runner
+# Encrypted iPhone Wi-Fi Backup for Linux — Clean Rebuild
 
-**Version:** 0.2.0-rc3 — peer-review candidate  
-**Platform:** Linux (tested in an isolated Python simulation; real-device automation still requires validation)
+**Status:** implementation and automated-test phase; draft pull request, not approved for installation.  
+**Platform target:** Ubuntu 26.04, Python 3.12, systemd user services.  
+**Backup engine:** `pymobiledevice3` MobileBackup2 with `pyiosbackup` encrypted-manifest verification.
 
-A small Python runner for maintaining two independent encrypted iPhone backup generations (`Backup-A` and `Backup-B`) over Wi-Fi using `pymobiledevice3`.
+## About this project
 
-## What it does
+I am not a programmer. I wanted a working solution for my own iPhone backups and am sharing the code publicly so it cannot be patented or otherwise abused. Independent reviews are welcome. All usage is at your own risk: I do not guarantee this is a safe way to back up personal data. See `LICENSE`, `LICENSING.md` and `LEGAL-NOTICE.md`.
 
-- Alternates between A and B on a five-day interval measured from the last successful, verified backup.
-- Uses incremental backups for ordinary runs.
-- Performs a quarterly full refresh of A, then B five days later.
-- Writes full backups into a staging directory and only replaces the previous generation after offline verification succeeds.
-- Recovers an interrupted full-generation directory swap.
-- Stops a backup if free disk space drops below 50 GiB; logs a warning below 100 GiB.
-- Uses GNOME Keyring / Secret Service to retrieve the backup password for manifest verification. The password is not placed in command-line arguments.
-- Uses an exclusive lock, atomic state-file replacement, restricted state-directory permissions, a rotating log and an eight-hour timeout.
-- Uses Bonjour mobdev2 discovery by default; an explicit host can be configured.
+This branch is a clean implementation in `src/iphone_backup/`. It does not use the previous runner as its implementation foundation.
 
-## Licence and authorship
+## Intended backup policy
 
-The project files are offered under the GNU General Public License, version 3 or (at your option) any later version. The complete licence text is in [`LICENSE`](LICENSE). SPDX identifier: `GPL-3.0-or-later`.
+- Two independently identifiable generations: `Backup-A/<UDID>` and `Backup-B/<UDID>`.
+- One successful backup every `backup_interval_days` (default five); the next interval starts only after a committed, verified backup.
+- Alternate A/B target slots. During an update, the selected slot is work in progress and is not a backup; the other slot remains the fully verified, independently restorable backup.
+- At least one fully operational backup is preserved throughout every ordinary update. The non-target slot is never written, retired or deleted as part of the run.
+- Full A refreshes follow the fixed quarterly calendar grid anchored to the first Full A. A delayed Full A does not move later quarterly dates.
+- Full B follows five days after the actual completion of Full A, including when Full A is late. At initial bootstrap only, Full A and Full B run immediately one after the other; bootstrap Full B does not trigger another Full B five days later.
+- Ordinary backups are incremental; the writer updates the target slot's accepted directory in place using `pymobiledevice3`. The previous target generation is work in progress while it is being replaced. Reflinks and hardlinks are not used.
+- An empty, sparse or incomplete target is not trusted as an incremental base: the runner forces a full backup when accepted lineage is unavailable, and `pymobiledevice3` promotes incomplete local backup metadata to a full backup.
+- A missed device window leaves the selected slot pending; the five-minute systemd timer retries Bonjour discovery.
+- Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
+- Send a separate daily alert when no successful verified backup has been recorded for more than ten days. Full-refresh overdue alerts use a fourteen-day grace period after the applicable staggered due date.
+- Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
+- No iCloud dependency.
 
-Copyright remains with the respective rights holders. The repository does not claim that one person or an undefined group owns every file or contribution. Some development used AI assistance; no copyright is claimed in material that is not copyrightable under applicable law. See [`LICENSING.md`](LICENSING.md) for the authorship and contribution terms.
+## Implementation components
 
-## Legal and regulatory information
+The package is split by responsibility:
 
-This is a free, non-commercial peer-review project at present. The EU Cyber Resilience Act and Product Liability Directive contain specific provisions for free and open-source software supplied outside commercial activity; their application depends on the actual facts and does not create blanket immunity. The GDPR and other applicable laws remain relevant where their conditions are met.
+- `config.py` — strict TOML configuration and path validation.
+- `device_discovery.py` — paired-UDID Bonjour discovery.
+- `backup_tool.py` — monitored `pymobiledevice3` subprocess, bounded shutdown escalation and free-space checks.
+- `runner.py` and `transaction.py` — in-place A/B writes, WIP recovery, verified fallback protection and durable commit.
+- `verification.py` — encrypted-manifest decryption into an in-memory SQLite database, with deterministic connection cleanup and device-identity checks.
+- `generation.py`, `durability.py`, `storage.py` — generation markers, filesystem identity and durability barriers.
+- `transaction.py` — journalled PREPARING, candidate registration, promotion, rollback, retirement, recovery and phase-aware operator resolution.
+- `scheduler.py`, `monitor.py`, `alerts.py`, `notifications.py` — cadence, thresholds, daily alert throttles, email and authenticated ntfy push.
+- `settings_inventory.py`, `settings_audit.py` — hashes of selected settings artifacts; preference values are not stored.
+- `restore.py` — explicit-confirmation restore through the pymobiledevice3 Python API, retrieving the encryption password from Secret Service rather than process arguments.
+- `runner.py`, `cli.py` — orchestration and command-line interface.
 
-The runner does not implement its own encryption algorithm. It invokes separately installed backup and verification tools. No US export-control classification or legal opinion has been obtained. See [`LEGAL-NOTICE.md`](LEGAL-NOTICE.md) for the project's legal scope, relevant primary sources and limitations. This notice is informational, not legal advice.
+## Verification levels and limitations
 
-## Current review status
+Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a writer-exit receipt. Before the receipt is written, the candidate verifier decrypts and enumerates the manifest, resolves every regular-file entry by its 40-character file identifier to the MobileBackup2 payload path `<first-two-id-characters>/<file-id>`, opens each payload without following symlinks, requires a single-link regular file on the backup filesystem, decrypts it, and compares the plaintext length with the manifest's recorded size. It also inventories the two-character payload directories and rejects missing, extra/orphan, symlinked, hard-linked or special payload entries. An unresolved identifier or unsafe path fails the whole audit; no entries are silently skipped.
 
-- 44 automated tests passed in the isolated test environment for the 0.2.0-rc2 technical candidate; the legal-documentation revision does not itself constitute a new test run.
-- Python syntax compilation passed for the previous technical candidate.
-- The tests simulate the CLI and filesystem; they do not prove unattended operation on a physical iPhone.
-- A real restore has not been tested.
-- The manifest verifier decrypts and enumerates the backup manifest. It does not decrypt every payload file.
+The completion receipt now also carries a per-payload SHA-256 map computed during the same plaintext-decryption pass as PAYLOAD_AUDIT. Receipts without this map are rejected. On later verification, the freshly computed map is compared with the receipt; this detects a payload that changed after the receipt was written. It is a consistency check, not cryptographic authentication, and it does not prove that the writer originally wrote the correct bytes. A local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed; that hardware restore remains the correctness proof.
 
-This release is a peer-review candidate, not a claim of production readiness or legal certification.
+A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before an ordinary in-place update begins, the non-target A/B slot is freshly verified to PAYLOAD_AUDIT standard. If it is missing, damaged, or fails verification, the runner refuses to modify the target slot. The first Full A during initial bootstrap is the only exception because no accepted backup exists yet; the immediately following bootstrap Full B requires accepted A.
 
-## Requirements
+The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
-- Linux with Python 3.10 or later.
-- `pymobiledevice3` installed in a dedicated virtual environment.
-- `pyiosbackup` installed in the same environment (used for encrypted manifest verification).
-- `libsecret-tools` / `secret-tool` and an unlocked Secret Service keyring.
-- `systemd` user services for periodic execution.
-- An iPhone already paired with the computer, Wi-Fi backup connectivity enabled, and encrypted backups enabled on the device.
+Restore is manual and never starts automatically after a backup. Running `iphone-backup restore` without `--slot` displays the accepted A/B slots, their dates and verification levels, then stops without restoring. The operator must explicitly re-run with `--slot A` or `--slot B`; the latest accepted slot is never auto-selected, and the previous accepted slot remains selectable. If only one accepted backup is available, add `--confirm-only-backup` to confirm that sole choice. Each slot's eligibility depends only on that slot's own generation marker and a fresh PAYLOAD_AUDIT verification; a pending or failed attempt in the other slot does not veto an otherwise accepted generation.
 
-The script does not use iCloud.
+Before restore, the chosen generation is freshly verified to PAYLOAD_AUDIT level, copied to a private temporary directory on the internal disk, and verified again from that read-only snapshot. Later changes to the external generation cannot alter the restore source. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. A failed/incomplete backup transaction does not itself block restoring the other accepted slot; the shared operation lock and full audit still apply. **No physical restore has yet been performed.**
 
 ## Configuration
 
-Copy `backup.env.example` to `~/.config/iphone-backup/backup.env`, edit the values for your machine, and set permissions to `0600`. The file contains device identifiers and local paths and must remain private.
+Copy `backup.toml.example` to:
 
-The launcher uses `IPHONE_BACKUP_PYTHON` to run the script inside the same virtual environment that contains `pyiosbackup`. The environment variables configure:
-
-| Variable | Purpose |
-|---|---|
-| `IPHONE_BACKUP_MOUNT` | Mount point of the dedicated backup SSD |
-| `IPHONE_BACKUP_ROOT` | Parent directory containing `Backup-A` and `Backup-B` |
-| `IPHONE_BACKUP_UDID` | iPhone UDID |
-| `IPHONE_BACKUP_TIMEZONE` | IANA time zone used for scheduling |
-| `IPHONE_BACKUP_VENV` | Virtual-environment path |
-| `IPHONE_BACKUP_PMD` | Optional explicit `pymobiledevice3` executable path |
-| `IPHONE_BACKUP_MOBDEV2_HOST` | Optional fixed IP/hostname; blank uses Bonjour discovery |
-| `IPHONE_BACKUP_KEYRING_SERVICE` | Secret Service lookup attribute (default `iphone-backup`) |
-| `IPHONE_BACKUP_STATE_DIR` | Optional state/log directory override |
-| `IPHONE_BACKUP_BASELINE_*` | Initial successful-backup history used by the one-time `--initialize` operation |
-
-`backup.env.example` contains placeholders only. Do not commit the real `backup.env` file.
-
-The first initialization requires both generation directories to exist and Backup-B to contain a valid encrypted backup. `--initialize` checks the mounted storage and verifies Backup-B before creating the state file. It refuses to overwrite an existing state file.
-
-## Installing the files (after review)
-
-Create the user directories and install the runner, launcher and unit templates:
-
-```bash
-mkdir -p ~/bin ~/.config/iphone-backup ~/.config/systemd/user
-install -m 700 iphone-backup.py ~/bin/iphone-backup.py
-install -m 700 iphone-backup-launcher.sh ~/bin/iphone-backup-launcher.sh
-install -m 600 backup.env.example ~/.config/iphone-backup/backup.env
-install -m 600 iphone-backup.service ~/.config/systemd/user/
-install -m 600 iphone-backup.timer ~/.config/systemd/user/
+```text
+~/.config/iphone-backup/config.toml
 ```
 
-Edit `~/.config/iphone-backup/backup.env` with the correct mount point, UDID, virtual-environment Python path and bootstrap dates. Create the A/B folders and confirm the existing Backup-B generation verifies. Store the encrypted backup password in GNOME Keyring under the configured service and `device` attribute.
+Replace the placeholders with the actual iPhone UDID, external SSD filesystem UUID, mountpoint, backup root and virtual-environment executable. The state directory and lock file belong on the internal disk. Keep the private configuration out of version control.
 
-After the private environment file and existing generations are ready, source the file in a terminal and initialize once. Then run a dry-run and inspect the log before enabling the timer:
+The encryption password is retrieved from GNOME Secret Service using the configured service name and device UDID. Email and iPhone push settings are configured together. For push, the iPhone must have the ntfy app subscribed to the configured private topic, and its token is stored separately in Secret Service.
 
-```bash
-set -a
-. "$HOME/.config/iphone-backup/backup.env"
-set +a
-"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --initialize
-"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --dry-run
-systemd-analyze --user verify ~/.config/systemd/user/iphone-backup.service ~/.config/systemd/user/iphone-backup.timer
-systemctl --user daemon-reload
-systemctl --user enable --now iphone-backup.timer
-```
+The service has no arbitrary whole-run start deadline; the backup writer itself has a configured timeout and bounded shutdown. The systemd user service calls a stable shim at `~/.local/bin/iphone-backup`, independent of the chosen virtual-environment location. During the eventual installation, the setup step must create that shim pointing to the selected environment's `bin/iphone-backup` executable. Changing the environment later requires updating the shim.
 
-Inspect scheduling and logs with:
+## First-run cutover and operator recovery
+
+When an existing A/B backup root is present but the new host journal is absent, the unattended runner refuses to initialize an empty journal over that data. This prevents a lost journal from being mistaken for a fresh installation.
+
+After independent review and explicit installation approval, initialize the replacement by confirming both the configured device and the canonical backup-root path:
 
 ```bash
-systemctl --user list-timers iphone-backup.timer
-journalctl --user -u iphone-backup.service
+iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
+  --confirm-device-udid "<configured-iphone-udid>" \
+  --confirm-backup-root "<canonical-backup-root>" \
+  --confirm-writer-stopped
 ```
 
-The timer is not intended to wake a powered-off computer. It catches up a missed calendar activation when the user service manager is running again. The Secret Service keyring must be unlocked when the backup runs.
+If the old runner's schema-1 `state.json` still exists at the configured state location, add
+`--archive-legacy-state` to that command. The new runner validates the old scheduler timestamps,
+preserves the original file as `state.json.legacy.<id>`, and imports the last-success/full-backup
+history. It refuses to archive an unrecognized or corrupt journal. Before initialization, stop and disable the legacy systemd timer and service, then independently
+confirm that no legacy backup writer process remains. The replacement does not stop or disable the
+old scheduler for you; `--confirm-writer-stopped` is an operator attestation, not an automatic
+process check of the legacy service.
 
-## Running the tests
+This option is only for a confirmed-stopped legacy runner.
 
-Place `iphone-backup.py` beside `test_iphone_backup.py`, then run:
+Initialization validates the SSD identity and the A/B directory layout, and verifies any existing A/B generations. Backups created before the completion-receipt requirement cannot be adopted because they have no `.backup-complete.json`. Receipts created before the per-payload-hash requirement are also rejected because they have no `payload_hashes` map. To migrate from either older format: choose a new backup root (for example a new folder on the SSD). You must also point the configuration at a NEW internal state directory (a fresh state_directory path, and its own lock file), not the one used by the previous implementation. If the old state directory is reused, initialization refuses because the existing transaction journal from the old implementation still governs that directory. Keep the previous configuration and state files together for reference, and use a fresh state_directory + lock_path for the new instance. Initialize the journal pointing at the new root, run one full backup, confirm it succeeds, and only then retire the old backup root. Initialization never deletes backup payload data.
+
+For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:
+
+- `--action rollback` is available only before commit and independently verifies the previous generation before restoring it.
+- `--action resume` is available only after commit; committed data is never rolled back.
+- `--action confirm-writer-stopped` is for the narrow crash window where startup began but the process-group ID was not persisted. It requires the operator to independently establish that the writer has stopped; the next run then revalidates the candidate or removes only unmarked staging.
 
 ```bash
-python3 -m py_compile iphone-backup.py test_iphone_backup.py
-python3 -m unittest -v
+iphone-backup --config ~/.config/iphone-backup/config.toml resolve \
+  --transaction-id "<transaction-id>" \
+  --confirm-transaction-id "<transaction-id>" \
+  --action rollback
 ```
 
-The tests do not need an iPhone, keyring password, or mounted backup disk.
+A committed transaction must use `--action resume` after the underlying verification problem is corrected.
 
-## Manual operation
+A merge-base (pre-receipt) journal can leave an unapplied swap with a staged candidate that has no completion receipt. Under strict PAYLOAD_AUDIT acceptance, that legacy journal cannot be cleared with `abandon-unapplied-swap`; migrate it using the documented fresh-root procedure with a new backup root and a new internal `state_directory`. For supported receipt-era journals, abandonment intent is persisted before candidate deletion so an interrupted deletion can be retried. The active predecessor is verified and left untouched.
 
-After creating the private environment file and preparing both backup generations:
+## Commands
+
+After the package is installed in the dedicated Python environment and the private configuration is prepared:
 
 ```bash
-set -a
-. "$HOME/.config/iphone-backup/backup.env"
-set +a
-"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --initialize
-"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py" --dry-run
+iphone-backup --config ~/.config/iphone-backup/config.toml status
+iphone-backup --config ~/.config/iphone-backup/config.toml run
+iphone-backup --config ~/.config/iphone-backup/config.toml verify --slot A
 ```
 
-A normal invocation performs at most one due backup:
+A restore is destructive to the destination device and requires the exact target UDID twice:
 
 ```bash
-"$IPHONE_BACKUP_PYTHON" "$HOME/bin/iphone-backup.py"
+iphone-backup --config ~/.config/iphone-backup/config.toml restore \
+  --slot A \
+  --expected-generation-uuid "<generation-uuid-from-the-listing>" \
+  --target-udid "<destination-iphone-udid>" \
+  --confirm-target-udid "<destination-iphone-udid>"
 ```
 
-## systemd user scheduling
+The target must already be paired and discoverable over Wi-Fi. Cross-device restore compatibility depends on the target iPhone and iOS version.
 
-Review `iphone-backup.service` and `iphone-backup.timer` in the repository root. The timer runs a check every 15 minutes; the script itself decides whether a five-day backup is due. A failed or unavailable-device run does not advance the state, so a later timer tick retries the same slot. The keyring must be available to the user service session.
+## Automated tests
 
-## Agreed storage policy
+GitHub Actions compiles the package and runs the pytest suite on Python 3.12. The suite uses temporary directories, fake devices, fake keyring responses and mocked process/service APIs. It does not emulate real SSD power loss, real device transfer semantics, keychain prompts or a physical restore.
 
-- At least 100 GiB free: normal operation.
-- 50–100 GiB free: backup proceeds and a warning is logged.
-- Below 50 GiB free: backup is postponed or stopped.
-- Full staging also requires free space at least equal to the existing generation's size plus the 50 GiB reserve.
+The current test result is recorded in the PR and CI history. Test success is not a substitute for the physical-device acceptance gates in `CLEAN-REBUILD-PLAN.md`.
 
-## Known limitations / roadmap
+## Installation and approval boundary
 
-The following features are not in this runner yet:
+The systemd user units in `systemd/` check for a due backup every five minutes. The scheduler itself enforces the five-day successful-backup interval. The service uses cgroup process cleanup so a stopped service does not leave its backup writer running.
 
-1. Once-daily email and iPhone alerts for low storage.
-2. Once-daily warning when no successful full backup has occurred for more than ten days.
-3. A dated settings/configuration-change log derived from selected backup artifacts.
-4. A tested restore workflow to this or another iPhone.
-5. A physical-device test of unattended Wi-Fi discovery and interrupted-transfer retry/resume.
+**This branch is not installed or merged.** Existing Backup-A and Backup-B directories have not been changed by this implementation. Installation, real-device backup runs, restore tests and merging remain blocked until the implementation receives fresh independent reviews and the user explicitly approves the next stage.
 
-These are tracked separately so the project does not claim functionality that has not been implemented or verified.
 
-## Privacy and support requests
 
-Do not attach backup directories, `backup.env`, keyring exports, device UDIDs, serial numbers, IP addresses, or logs containing personal device information to public issues. Report the software version, sanitised error message, Linux/Python versions, and a minimal reproduction instead.
+## Storage estimates, logs and retained audit history
 
-See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening an issue.
+Before and after each run, the runner logs the SSD capacity and free space, the
+sizes of Backup-A and Backup-B, the configured reserve, and an estimated space
+requirement for the next operation. Before modifying the target slot, it makes
+a pre-flight estimate: a full backup uses at least 20 GiB or 1.5 times the
+largest existing slot plus 1 GiB; an incremental backup uses at least 1 GiB or
+25% of the largest existing slot plus 512 MiB. These are conservative planning
+estimates, not guarantees of the iPhone's final backup size. The transfer-time
+free-space monitor remains authoritative and stops the writer below the
+configured 50 GiB reserve.
+
+The `pymobiledevice3.log` writer log is rotated at 5 MiB, retaining the current
+file and one `.1` archive. Settings-audit history is split into durable
+32 MiB segments. At most 12 archived segments are retained, and a lookup scans
+the latest three archives plus the current log.
+
+Quarantined generations are not automatically deleted by an operator cleanup
+job. Before considering cleanup, run `iphone-backup status` and confirm there
+is no active transaction, then run `iphone-backup restore` without a slot to
+list the independently accepted restore points. Do not remove a quarantine
+directory referenced by an active transaction. Review each remaining
+`.quarantine/<transaction-id>/` directory individually; preserve a separate
+copy if its contents may be needed for investigation. Only after confirming
+that at least one accepted backup remains independently restorable should an
+operator remove a specific, unreferenced quarantine directory. Never use a
+wildcard deletion of the entire `.quarantine` tree.
+
+## Licence
+
+GPL-3.0-or-later. See `LICENSE`, `LICENSING.md` and `LEGAL-NOTICE.md`. The legal notice is informational and is not legal advice.
+
+
+## Binary rollback boundary
+
+Generation markers written by this version include `payload_audit_ok` in the verification evidence. The previous (merge-base) version's marker reader rejects that key, so it cannot read markers written after the upgrade. If you roll the binary back, restore only from backups in the old backup root — do not point the old binary at the new backup root. Data safety rests on the A/B slot alternation (the other slot's previous backup is always intact) and on any independent pre-upgrade backup, not on binary rollback of the new root.
+
+
+### Restore safety and locking
+
+The restore listing holds the runner lock while it audits both slots. A scheduled
+backup run therefore reports busy while that listing is in progress. Per-slot
+restore degradation is limited to expected slot inspection, marker, verification,
+storage and filesystem errors; unexpected exceptions abort the listing rather
+than being misreported as an unavailable slot. When only one accepted backup
+exists, use `--confirm-only-backup` explicitly before restoring it.
+
+
+### Battery, scheduling and retry safeguards
+
+The systemd timer checks for work every five minutes. A full backup is scheduled at
+02:00 local time on its due date (the gate applies to every scheduled backup
+attempt, not just full backups). Full A refreshes follow a fixed three-calendar-month
+grid anchored to the first Full A; missed dates do not shift the grid. Full B is
+due five days after Full A actually completes. Initial bootstrap runs Full A and
+Full B immediately on the same day. The full-backup overdue alert has a
+fourteen-day grace period after the applicable staggered due date. Before a scheduled full
+backup, the runner can issue 6-hour, 3-hour and 15-minute power reminders.
+
+Laptop and iPhone start floors default to 30%; transfer floors default to 20%.
+A device connected to power is exempt from its percentage floor. Battery
+telemetry is checked before starting and periodically during the transfer. If
+either device drops below its transfer floor, the writer is stopped and the
+candidate remains work in progress.
+
+An unfinished attempt is tracked separately from accepted-backup history. The
+default attempt deadline is 48 hours, with repeat warnings no more than once
+every 24 hours. Retry delays start at 60 seconds, double after each unsuccessful
+or postponed attempt, and cap at one hour. Ten consecutive unsuccessful or
+postponed attempts trigger a repeated-failure alert. A successful transaction
+commit clears the attempt counters and retry deadline.
+
+Alert delivery quotas are stored per alert type and per channel in
+`alert-quota.json`; a failed channel can be retried without resending to a
+channel that succeeded. Fallback-warning alerts intentionally bypass the shared
+daily quota. The runner appends the `pymobiledevice3` stdout/stderr stream to
+`pymobiledevice3.log` in the state directory. A separate alert is raised when
+no successful verified backup has been recorded for more than ten days.
