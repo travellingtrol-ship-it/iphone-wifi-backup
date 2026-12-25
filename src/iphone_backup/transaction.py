@@ -514,7 +514,11 @@ class TransactionManager:
             raise TransactionError("WIP cleanup requires a persisted STOPPED writer state")
         candidate = self._path(tx.candidate_path)
         if in_place:
-            if self._exists(tx.active_path):
+            # PREPARING is persisted before fallback verification. If the writer
+            # never started, preserve any old acceptance metadata byte-for-byte.
+            # Once the writer has been started/stopped, the target is WIP and its
+            # receipt/marker must be absent regardless of how far it progressed.
+            if tx.writer_state is not WriterState.NOT_STARTED and self._exists(tx.active_path):
                 directory_fd = os.open(
                     candidate,
                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
