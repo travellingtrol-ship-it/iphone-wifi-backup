@@ -1360,7 +1360,11 @@ class BackupRunner:
         backup_tool = PymobiledeviceBackupTool(
             tool_config,
             free_space_probe=lambda path: self._validated_free_space(path, now),
-            device_battery_probe=lambda: read_device_batteries(prepared.device.host, prepared.device.udid),
+            device_battery_probe=lambda timeout_seconds: read_device_batteries(
+                prepared.device.host,
+                prepared.device.udid,
+                timeout_seconds=timeout_seconds,
+            ),
             on_started=lambda pgid: self.transaction_manager.mark_writer_running(
                 prepared.transaction_id, pgid
             ),
