@@ -151,6 +151,7 @@ class SettingsAudit:
         return filter_settings_inventory(data["entries"])
 
     MAX_LOG_SEGMENT_BYTES = 32 * 1024 * 1024
+    MAX_ARCHIVE_SEGMENTS = 12
 
     def _append_log(self, record: dict) -> None:
         parent_fd = -1
@@ -192,6 +193,17 @@ class SettingsAudit:
                         src_dir_fd=parent_fd,
                         dst_dir_fd=parent_fd,
                     )
+                    os.fsync(parent_fd)
+                    archives = []
+                    for name in os.listdir(parent_fd):
+                        match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
+                        if match:
+                            archives.append((int(match.group(1)), name))
+                    for _number, old_name in sorted(archives)[:-self.MAX_ARCHIVE_SEGMENTS]:
+                        old_info = os.stat(old_name, dir_fd=parent_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(old_info.st_mode) or old_info.st_nlink != 1:
+                            raise SettingsAuditError("old settings audit segment is unsafe; refusing retention cleanup")
+                        os.unlink(old_name, dir_fd=parent_fd)
                     os.fsync(parent_fd)
                 current_info = None
                 current_size = 0
