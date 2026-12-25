@@ -157,12 +157,17 @@ def test_phone_probe_timeout_closes_diagnostics_service(
     assert lockdown_closed == [True]
 
 
-def test_phone_probe_failure_is_unknown_and_preserves_laptop_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_phone_probe_failure_is_unknown_and_preserves_laptop_state(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     monkeypatch.setattr("iphone_backup.battery.read_laptop_battery", lambda: BatteryState(80, False))
     def fail(_host, _udid):
         raise BatteryReadError("temporary diagnostic failure")
     monkeypatch.setattr("iphone_backup.battery.read_phone_battery", fail)
 
-    states = read_device_batteries("192.0.2.1", "device-1")
+    with caplog.at_level("WARNING", logger="iphone_backup"):
+        states = read_device_batteries("192.0.2.1", "device-1")
     assert states.laptop == BatteryState(80, False)
     assert states.phone == BatteryState(None, None)
+    assert "temporary diagnostic failure" in caplog.text
+    assert "unknown and non-blocking" in caplog.text
