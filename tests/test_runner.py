@@ -57,6 +57,7 @@ class FakeVerifier:
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
+            payload_audit_ok=True,
             details="test verifier",
         )
 
@@ -1575,7 +1576,6 @@ def test_runner_rejects_encrypted_manifest_only_evidence_before_receipt(tmp_path
         verified_at=datetime.now(timezone.utc),
         file_count=2,
         manifest_ok=True,
-            payload_audit_ok=True,
     )
     monkeypatch.setattr(runner.verifier, "verify_candidate_with_hashes", lambda path, device_udid=None: (encrypted_only, {}))
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
