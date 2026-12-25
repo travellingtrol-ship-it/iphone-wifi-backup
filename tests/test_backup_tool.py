@@ -63,13 +63,13 @@ def test_battery_probe_time_counts_toward_writer_deadline(
     probe_timeouts = []
     def slow_probe(timeout_seconds):
         probe_timeouts.append(timeout_seconds)
-        clock[0] = 11.0
+        clock[0] = 61.0
         return DeviceBatteryStates(BatteryState(90, True), BatteryState(90, True))
 
     config = BackupToolConfig(
         executable=executable(tmp_path),
         device_udid="device-1",
-        timeout_seconds=10,
+        timeout_seconds=60,
         poll_interval_seconds=1,
         battery_check_interval_seconds=1,
     )
@@ -84,7 +84,7 @@ def test_battery_probe_time_counts_toward_writer_deadline(
     with pytest.raises(BackupTimeoutError, match="during battery monitoring"):
         tool.run(tmp_path, full=False, storage_mount=tmp_path)
     assert stopped == [True]
-    assert probe_timeouts == [10.0]
+    assert probe_timeouts == [15.0]
 
 
 def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:
