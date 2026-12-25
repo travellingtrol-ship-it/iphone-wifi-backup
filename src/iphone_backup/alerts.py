@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 from datetime import datetime
@@ -215,13 +216,27 @@ class AlertService:
         full_due: bool,
         alert_type: str,
     ):
-        channels = self._type_channels_due_today(alert_type, now)
+        try:
+            channels = self._type_channels_due_today(alert_type, now)
+        except (OSError, RuntimeError):
+            logging.getLogger("iphone_backup").exception(
+                "could not read alert quota state for %s; skipping notification without affecting backup work",
+                alert_type,
+            )
+            return []
         if not channels:
             return []
         results = self.dispatcher.send(notification, channels=channels)
         successful = {result.channel for result in results if result.delivered}
         if successful:
-            self._record_type_delivery(alert_type, now, successful)
+            try:
+                self._record_type_delivery(alert_type, now, successful)
+            except (OSError, RuntimeError):
+                # Delivery already happened. Report the bookkeeping failure but
+                # never let a broken quota file prevent the backup retry path.
+                logging.getLogger("iphone_backup").exception(
+                    "could not persist alert quota state for %s", alert_type
+                )
             if alert_type in {"storage", "full_age"}:
                 self._record_event(now, storage_due=storage_due, full_due=full_due)
         return results
