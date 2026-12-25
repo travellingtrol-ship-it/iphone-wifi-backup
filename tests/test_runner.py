@@ -50,6 +50,10 @@ class FakeVerifier:
     def verify_candidate_with_hashes(self, path, device_udid=None):
         return self.verify(path, device_udid), {"0" * 40: "a" * 64}
 
+    def verify_persisted_acceptance(self, path, device_udid=None, *, expected_file_count):
+        assert device_udid == self.config.device_udid
+        assert expected_file_count == 2
+
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return VerificationEvidence(
@@ -313,10 +317,13 @@ def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
         ),
     )
     class Verifier:
-        def verify(self, path, _udid):
+        def verify_persisted_acceptance(self, path, _udid, *, expected_file_count):
+            assert expected_file_count == 1
             if Path(path).parent.name == "Backup-A":
                 raise VerificationError("malformed receipt in A")
-            return evidence
+
+        def verify(self, *_args, **_kwargs):
+            raise AssertionError("scheduler planning must not run a fresh payload audit")
     runner.verifier = Verifier()
     with caplog.at_level("WARNING", logger="iphone_backup"):
         assert runner._accepted_slots() == {Slot.B}
@@ -1989,3 +1996,93 @@ def test_runner_pending_slot_update_preserves_fallback_warning(tmp_path: Path) -
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.B
     assert state.last_fallback_warning == warning
+
+@pytest.mark.parametrize(
+    ("due", "retry", "due_at_offset", "expected"),
+    [
+        (False, None, timedelta(days=1), "not-due"),
+        (True, timedelta(hours=1), timedelta(days=-1), "backoff"),
+        (True, None, timedelta(days=1), "not-due"),
+    ],
+)
+def test_scheduler_cheap_gates_return_before_persisted_or_full_slot_audits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    due: bool,
+    retry: timedelta | None,
+    due_at_offset: timedelta,
+    expected: str,
+) -> None:
+    from iphone_backup import runner as runner_module
+    from iphone_backup.runner import _RunContext
+    from iphone_backup.scheduler import BackupPlan
+
+    runner = make_runner(make_config(tmp_path))
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+    state = PersistentState(scheduler=SchedulerState(
+        last_success_at=now - timedelta(days=5),
+        bootstrap_completed_at=now - timedelta(days=30),
+        attempt_next_retry_at=now + retry if retry is not None else None,
+    ))
+    monkeypatch.setattr(
+        runner_module,
+        "plan_next_backup",
+        lambda *_args, **_kwargs: BackupPlan(
+            Slot.A, due, False, now + due_at_offset, "test schedule"
+        ),
+    )
+    monkeypatch.setattr(runner, "_accepted_slots", lambda: (_ for _ in ()).throw(
+        AssertionError("early schedule gate must not inspect slot acceptance")
+    ))
+    ctx = _RunContext(
+        now=now,
+        state=state,
+        storage=SimpleNamespace(proceed=True, reason=""),
+    )
+    assert runner._plan_due_and_gate(ctx) == expected
+
+
+def test_scheduler_accepted_slots_use_persisted_evidence_without_full_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iphone_backup import runner as runner_module
+
+    runner = make_runner(make_config(tmp_path))
+    now = datetime.now(timezone.utc)
+    evidence = VerificationEvidence(
+        level=VerificationLevel.PAYLOAD_AUDIT,
+        verified_at=now,
+        file_count=2,
+        manifest_ok=True,
+        payload_audit_ok=True,
+    )
+    markers = {
+        Slot.A: SimpleNamespace(
+            slot=Slot.A, device_udid=runner.config.device_udid,
+            verification=evidence, durability=object(),
+        ),
+        Slot.B: SimpleNamespace(
+            slot=Slot.B, device_udid=runner.config.device_udid,
+            verification=replace(evidence, level=VerificationLevel.ENCRYPTED_MANIFEST),
+            durability=object(),
+        ),
+    }
+    monkeypatch.setattr(
+        runner_module, "resolve_device_backup_path",
+        lambda root, slot_root, udid: Path(root) / slot_root.name / udid,
+    )
+    monkeypatch.setattr(
+        runner_module, "read_marker",
+        lambda path: markers[Slot(Path(path).parent.name[-1])],
+    )
+    persisted_checks = []
+    class PersistedVerifier:
+        def verify_persisted_acceptance(self, path, _udid, *, expected_file_count):
+            persisted_checks.append((Path(path).parent.name, expected_file_count))
+        def verify(self, *_args, **_kwargs):
+            raise AssertionError("full verify must be reserved for the write boundary")
+    runner.verifier = PersistedVerifier()
+
+    assert runner._accepted_slots() == {Slot.A}
+    assert persisted_checks == [("Backup-A", 2)]
+
