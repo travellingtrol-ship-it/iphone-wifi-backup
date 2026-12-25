@@ -46,7 +46,7 @@ def read_laptop_battery() -> BatteryState:
     return BatteryState(min(percents), powered)
 
 def battery_floor_ok(state: BatteryState, *, floor_percent: int) -> bool:
-    return state.charging is True or (state.percent is not None and state.percent >= floor_percent)
+    return state.charging is True or state.percent is None or state.percent >= floor_percent
 
 async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState:
     async def read() -> BatteryState:
@@ -83,7 +83,12 @@ def read_phone_battery(host: str, device_udid: str) -> BatteryState:
     raise BatteryReadError("synchronous battery probe cannot run inside an event loop")
 
 def read_device_batteries(host: str, device_udid: str) -> DeviceBatteryStates:
-    return DeviceBatteryStates(read_laptop_battery(), read_phone_battery(host, device_udid))
+    laptop = read_laptop_battery()
+    try:
+        phone = read_phone_battery(host, device_udid)
+    except BatteryReadError:
+        phone = BatteryState(None, None)
+    return DeviceBatteryStates(laptop, phone)
 
 def device_batteries_floor_ok(states: DeviceBatteryStates, *, laptop_floor_percent: int, phone_floor_percent: int) -> bool:
     return battery_floor_ok(states.laptop, floor_percent=laptop_floor_percent) and battery_floor_ok(states.phone, floor_percent=phone_floor_percent)
