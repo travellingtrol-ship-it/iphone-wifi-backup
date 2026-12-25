@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
 import stat
@@ -18,6 +19,11 @@ from .models import DurabilityEvidence, Slot, VerificationEvidence
 MARKER_NAME = ".iphone-backup-generation.json"
 MARKER_SCHEMA_VERSION = 1
 MAX_MARKER_BYTES = 64 * 1024
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_RENAMEAT2 = getattr(_LIBC, "renameat2", None)
+if _RENAMEAT2 is not None:
+    _RENAMEAT2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    _RENAMEAT2.restype = ctypes.c_int
 
 
 class GenerationError(RuntimeError):
@@ -118,13 +124,9 @@ class GenerationMarker:
 
 def _rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
     """Atomically publish a file without overwrite and without a crash-visible hardlink."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
+    if _RENAMEAT2 is None:
         raise GenerationError("libc renameat2 is unavailable; refusing non-atomic marker publication")
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    result = renameat2(
+    result = _RENAMEAT2(
         directory_fd,
         os.fsencode(source),
         directory_fd,
@@ -133,6 +135,10 @@ def _rename_noreplace(directory_fd: int, source: str, destination: str) -> None:
     )
     if result != 0:
         error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL):
+            raise GenerationError(
+                f"safe renameat2(RENAME_NOREPLACE) is unsupported: {os.strerror(error)}"
+            )
         raise OSError(error, os.strerror(error), destination)
 
 
