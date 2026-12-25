@@ -118,6 +118,7 @@ class BackupToolConfig:
     kill_reap_seconds: float = 10.0
     min_free_bytes: int = 50 * 1024**3
     battery_check_interval_seconds: float = 60.0
+    battery_probe_timeout_seconds: float = 15.0
     laptop_battery_during_floor_percent: int = 20
     phone_battery_during_floor_percent: int = 20
     log_file: Path | None = None
@@ -135,6 +136,8 @@ class BackupToolConfig:
             raise ValueError("minimum free-space reserve must be positive")
         if self.battery_check_interval_seconds <= 0:
             raise ValueError("battery check interval must be positive")
+        if self.battery_probe_timeout_seconds <= 0:
+            raise ValueError("battery probe timeout must be positive")
         if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 100 for v in (self.laptop_battery_during_floor_percent, self.phone_battery_during_floor_percent)):
             raise ValueError("battery floors must be integers from 0 to 99")
 
@@ -360,7 +363,15 @@ class PymobiledeviceBackupTool:
                             raise BackupTimeoutError(
                                 f"backup exceeded {self.config.timeout_seconds} seconds before battery monitoring"
                             )
-                        states = self.device_battery_probe(remaining)
+                        # Bound one synchronous poll-loop probe independently of
+                        # the overall writer deadline, so reserve/signal/exit checks
+                        # cannot be starved by a stalled phone diagnostics connection.
+                        probe_timeout = min(
+                            remaining,
+                            self.config.battery_probe_timeout_seconds,
+                            self.config.space_check_interval_seconds,
+                        )
+                        states = self.device_battery_probe(probe_timeout)
                     except BatteryReadError as exc:
                         logging.getLogger("iphone_backup").warning(
                             "phone battery probe failed during transfer; phone battery is unknown and non-blocking: %s",
