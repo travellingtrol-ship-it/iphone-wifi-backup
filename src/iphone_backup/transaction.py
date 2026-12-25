@@ -779,6 +779,20 @@ class TransactionManager:
         if action == "rollback":
             if resume_phase in post_commit_phases:
                 raise TransactionError("a committed generation cannot be rolled back")
+            if tx.candidate_path == tx.active_path:
+                # The target predecessor was intentionally overwritten in place.
+                # The other slot is the recovery point; discard only acceptance
+                # metadata and leave the target as WIP for a later full retry.
+                self._verify_other_slot_fallback(tx)
+                preparing = replace(
+                    tx,
+                    phase=TransactionPhase.PREPARING,
+                    recovery_note=None,
+                    recovery_reason=RecoveryReason.NONE,
+                    operator_resume_phase=None,
+                )
+                self._persist(preparing)
+                return self.abort_preparing(writer_stopped=True)
             if tx.recovery_reason is RecoveryReason.ABANDONMENT_IN_PROGRESS and not self._exists(tx.candidate_path):
                 raise NeedsOperatorError(
                     "Abandonment is already in progress; re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
