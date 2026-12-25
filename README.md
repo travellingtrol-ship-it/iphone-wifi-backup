@@ -9,13 +9,13 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 ## Intended backup policy
 
 - Two independently identifiable generations: `Backup-A/<UDID>` and `Backup-B/<UDID>`.
-- One successful backup every five days; the next interval starts only after a committed, verified backup.
-- Alternate A/B generations: each run writes only its selected target slot; the other slot remains untouched as the previous accepted backup.
-- A successful run replaces only the target slot. The non-target slot is never retired or deleted as part of commit or cleanup.
-- Quarterly full refresh of A, followed five days later by a full refresh of B.
-- Ordinary backups are incremental, but the writer operates on an independent working copy. The active generation is not passed to the incremental writer.
-- Incremental working copies use ordinary byte copies. Reflinks and hardlinks are not used.
-- A missed device window leaves the selected slot pending; the 15-minute systemd timer retries Bonjour discovery.
+- One successful backup every `backup_interval_days` (default five); the next interval starts only after a committed, verified backup.
+- Alternate A/B target slots. During an update, the selected slot is work in progress and is not a backup; the other slot remains the fully verified, independently restorable backup.
+- At least one fully operational backup is preserved throughout every ordinary update. The non-target slot is never written, retired or deleted as part of the run.
+- Full A refreshes follow the fixed quarterly calendar grid anchored to the first Full A. A delayed Full A does not move later quarterly dates.
+- Full B follows five days after the actual completion of Full A, including when Full A is late. At initial bootstrap only, Full A and Full B run immediately one after the other; bootstrap Full B does not trigger another Full B five days later.
+- Ordinary backups are incremental; the writer updates the target slot's accepted directory in place using `pymobiledevice3`. The previous target generation is work in progress while it is being replaced. Reflinks and hardlinks are not used.
+- A missed device window leaves the selected slot pending; the five-minute systemd timer retries Bonjour discovery.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
 - Warn once daily when more than ten days have elapsed since the last successful full backup.
 - Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
@@ -43,7 +43,7 @@ Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a w
 
 The current `pyiosbackup` manifest adapter exposes the per-file identifier and plaintext size but no per-file content digest. Payload integrity is therefore verified by reading/decrypting each payload and checking its recorded plaintext size; no per-file content hash is available. The completion receipt is an integrity consistency check (writer-exit status plus the Manifest.db digest), not cryptographic authentication: a local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed. Full end-to-end restore success is proven only by the hardware restore test.
 
-A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. The non-target A/B slot is independently verified to PAYLOAD_AUDIT standard before promotion. If the fallback is missing, damaged, or fails verification, the run records a persistent fallback warning (see `status`) and promotion may still proceed for the target slot. Operators must inspect the persisted fallback warning; a successful run does not imply another accepted backup exists.
+A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before an ordinary in-place update begins, the non-target A/B slot is freshly verified to PAYLOAD_AUDIT standard. If it is missing, damaged, or fails verification, the runner refuses to modify the target slot. The first Full A during initial bootstrap is the only exception because no accepted backup exists yet; the immediately following bootstrap Full B requires accepted A.
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
@@ -137,7 +137,7 @@ The current test result is recorded in the PR and CI history. Test success is no
 
 ## Installation and approval boundary
 
-The systemd user units in `systemd/` check for a due backup every 15 minutes. The scheduler itself enforces the five-day successful-backup interval. The service uses cgroup process cleanup so a stopped service does not leave its backup writer running.
+The systemd user units in `systemd/` check for a due backup every five minutes. The scheduler itself enforces the five-day successful-backup interval. The service uses cgroup process cleanup so a stopped service does not leave its backup writer running.
 
 **This branch is not installed or merged.** Existing Backup-A and Backup-B directories have not been changed by this implementation. Installation, real-device backup runs, restore tests and merging remain blocked until the implementation receives fresh independent reviews and the user explicitly approves the next stage.
 
@@ -164,9 +164,11 @@ exists, use `--confirm-only-backup` explicitly before restoring it.
 ### Battery, scheduling and retry safeguards
 
 The systemd timer checks for work every five minutes. A full backup is scheduled at
-02:00 local time on its due date. Full A refreshes follow a three-calendar-month
-interval; full B follows A by five days. A full-backup overdue alert has a
-fourteen-day grace period after the staggered due date. Before a scheduled full
+02:00 local time on its due date. Full A refreshes follow a fixed three-calendar-month
+grid anchored to the first Full A; missed dates do not shift the grid. Full B is
+due five days after Full A actually completes. Initial bootstrap runs Full A and
+Full B immediately on the same day. The full-backup overdue alert has a
+fourteen-day grace period after the applicable staggered due date. Before a scheduled full
 backup, the runner can issue 6-hour, 3-hour and 15-minute power reminders.
 
 Laptop and iPhone start floors default to 30%; transfer floors default to 20%.
