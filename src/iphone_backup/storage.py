@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import stat
@@ -10,6 +11,12 @@ from typing import Iterable
 
 from .durability import DurabilityError, fsync_directory, mount_id_for_fd, preflight_tree_mounts
 
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_RENAMEAT2 = getattr(_LIBC, "renameat2", None)
+if _RENAMEAT2 is not None:
+    _RENAMEAT2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    _RENAMEAT2.restype = ctypes.c_int
 
 
 def _decode_mountinfo_path(value: str) -> str:
@@ -292,13 +299,9 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
 
 def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, destination_name: str) -> None:
     """Linux renameat2(RENAME_NOREPLACE): never replace a concurrently-created destination."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
+    if _RENAMEAT2 is None:
         raise StorageOperationError("renameat2 is unavailable; refusing a race-prone rename")
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    result = renameat2(
+    result = _RENAMEAT2(
         source_fd,
         os.fsencode(source_name),
         destination_fd,
@@ -307,6 +310,10 @@ def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, des
     )
     if result != 0:
         error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL):
+            raise StorageOperationError(
+                f"safe renameat2(RENAME_NOREPLACE) is unsupported: {os.strerror(error)}"
+            )
         raise OSError(error, os.strerror(error), source_name, destination_name)
 
 
