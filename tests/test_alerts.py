@@ -164,6 +164,23 @@ def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> Non
     assert alerts._type_channels_due_today("maintenance", now) == {"iphone"}
 
 
+def test_malformed_alert_quota_state_does_not_raise_or_block_backup_retry(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    store.save(PersistentState(), expected_revision=None)
+    (tmp_path / "alert-quota.json").write_text("{}", encoding="utf-8")
+    dispatcher = FakeDispatcher()
+    alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
+
+    assert alerts.send_typed_alert(
+        "repeated_failure",
+        __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+            "Backup retry", "Retry remains eligible", 4
+        ),
+        datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc),
+    ) == []
+    assert dispatcher.sent == []
+
+
 def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
     store = StateStore(tmp_path / "state.json")
     store.save(PersistentState(), expected_revision=None)
