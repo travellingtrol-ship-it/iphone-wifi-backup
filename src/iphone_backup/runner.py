@@ -1065,7 +1065,20 @@ class BackupRunner:
             bootstrap_slot = Slot.A if Slot.A not in accepted_slots else Slot.B
             plan = replace(plan, slot=bootstrap_slot, full=True, due=True, reason=f"install bootstrap {bootstrap_slot.value}")
             self._update_pending_slot(bootstrap_slot)
-        self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot    def _prepare_in_place_transaction(
+        self.transaction_manager.bootstrap_in_progress = bootstrap and plan.slot is Slot.A
+
+        self._update_pending_slot(plan.slot)
+        if self.state_store.load().scheduler.attempt_started_at is None:
+            self._update_scheduler(attempt_started_at=now)
+
+
+        ctx.plan = plan
+        ctx.bootstrap = bootstrap
+        ctx.device = device
+        ctx.device_udid = device_udid
+        return None
+
+    def _prepare_in_place_transaction(
         self, ctx: _RunContext
     ) -> _PreparedInPlaceTransaction | str:
         now = ctx.now
@@ -1131,7 +1144,7 @@ class BackupRunner:
             previous_uuid=previous_uuid,
         )
         self.transaction_manager.begin_preparing(tx)
-        ctx.transaction_started = True
+        transaction_started = True
         # The other slot must be a fully accepted backup before this target
         # slot is modified. Bootstrap's first Full A is the sole empty-root
         # exception; the immediately following Full B must see accepted A.
@@ -1225,7 +1238,7 @@ class BackupRunner:
         )
         info_signature_before = self._info_plist_signature(prepared.candidate_path)
         self.transaction_manager.mark_writer_starting(prepared.transaction_id)
-        ctx.writer_stopped = False
+        writer_stopped = False
         try:
             try:
                 self._writer_active = True
@@ -1241,7 +1254,7 @@ class BackupRunner:
                             self.alerts.storage_alert(free_at_warning, now)
                     except Exception:
                         self.logger.exception("could not send deferred low-space warning")
-            ctx.writer_stopped = True
+            writer_stopped = True
             self.storage_guard.validate()
             info_signature_after = self._info_plist_signature(prepared.candidate_path)
             if info_signature_after is None or info_signature_after == info_signature_before:
@@ -1249,12 +1262,12 @@ class BackupRunner:
                     "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
                 )
         except ShutdownIncompleteError:
-            ctx.writer_stopped = False
+            writer_stopped = False
             raise
         except BackupToolError:
             # Assumption: BackupToolError is raised by PymobiledeviceBackupTool.run only
             # after the writer process has exited (see backup_tool.py).
-            ctx.writer_stopped = True
+            writer_stopped = True
             raise
 
         if prepared.candidate_path.is_symlink() or not prepared.candidate_path.is_dir():
@@ -1332,9 +1345,7 @@ class BackupRunner:
     def _register_and_promote(
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
     ) -> str:
-        plan = prepared.plan
-        device = prepared.device
-        device_udid = prepared.device_udid
+        full = prepared.full
         self.transaction_manager.register_candidate(prepared.tx)
         result = self.transaction_manager.promote()
         if result == "rolled_back":
@@ -1356,23 +1367,12 @@ class BackupRunner:
         return f"backup-complete:{prepared.plan.slot.value}:{'full' if full else 'incremental'}:{result}"
 
 
-    
     def _run_writer_and_verify(self, ctx: _RunContext) -> str:
         prepared = self._prepare_in_place_transaction(ctx)
         if isinstance(prepared, str):
             return prepared
         self._execute_writer_and_audit(ctx, prepared)
         return self._register_and_promote(ctx, prepared)
-
-an.slot.value,
-            "full" if full else "incremental",
-            device_udid,
-            device.host,
-        )
-        if not self._complete_pending_settings_audit():
-            return "backup-complete:settings-audit-pending"
-        return f"backup-complete:{plan.slot.value}:{'full' if full else 'incremental'}:{result}"
-
 
     def run_once(self, now: datetime | None = None) -> str:
         now = now or datetime.now(timezone.utc)
