@@ -247,3 +247,30 @@ def test_adoption_rejects_encrypted_manifest_only_evidence(tmp_path: Path) -> No
     adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: manifest_only)
     with pytest.raises(AdoptionError, match="lacks PAYLOAD_AUDIT"):
         adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+
+
+
+def test_adoption_receipt_reader_rejects_count_derived_oversize(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    receipt = path / ".backup-complete.json"
+    # Two regular files in this fixture: Manifest.db and payload.
+    from iphone_backup.verification import receipt_size_limit
+    limit = receipt_size_limit(2)
+    with receipt.open("r+b") as stream:
+        stream.truncate(limit + 1)
+    with pytest.raises(AdoptionError, match="manifest-derived size limit"):
+        LegacyGenerationAdopter._receipt_finished_at(path, file_count=2)
+
+
+def test_adoption_receipt_reader_rejects_over_64_mib(tmp_path: Path) -> None:
+    from iphone_backup.verification import MAX_RECEIPT_BYTES
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    receipt = path / ".backup-complete.json"
+    with receipt.open("r+b") as stream:
+        stream.truncate(MAX_RECEIPT_BYTES + 1)
+    with pytest.raises(AdoptionError, match="manifest-derived size limit"):
+        LegacyGenerationAdopter._receipt_finished_at(path, file_count=1_000_000)
