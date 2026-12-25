@@ -11,6 +11,7 @@ from iphone_backup.generation import GenerationMarker, read_marker, update_marke
 from iphone_backup.models import (
     DurabilityEvidence,
     PersistentState,
+    RecoveryReason,
     SchedulerState,
     Slot,
     TransactionPhase,
@@ -544,7 +545,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
     assert store.load().scheduler.pending_slot is Slot.A
 
 
-def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) -> None:
+def test_recovery_registers_marked_in_place_target_before_registration(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
     store = StateStore(tmp_path / "internal" / "state.json")
@@ -554,16 +555,16 @@ def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) 
     )
     txid = str(uuid4())
     candidate_uuid = str(uuid4())
-    candidate = root / ".staging" / txid
+    candidate = root / "Backup-A" / "test-device"
     tx = TransactionRecord(
         transaction_id=txid,
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(root / "Backup-A"),
-        rollback_path=str(root / ".rollback" / txid),
-        rejected_path=str(root / ".rejected" / txid),
-        quarantine_path=str(root / ".quarantine" / txid),
+        active_path=str(candidate),
+        rollback_path=str(root / ".rollback" / txid / "test-device"),
+        rejected_path=str(root / ".rejected" / txid / "test-device"),
+        quarantine_path=str(root / ".quarantine" / txid / "test-device"),
         candidate_uuid=candidate_uuid,
         device_udid="test-device",
         full_backup=True,
@@ -576,10 +577,12 @@ def test_recovery_promotes_candidate_marked_before_registration(tmp_path: Path) 
         candidate,
         generation_uuid=candidate_uuid,
         transaction_id=txid,
+        slot=Slot.A,
         full_backup=True,
     )
     assert manager.recover() == "committed"
-    assert (root / "Backup-A").is_dir()
+    assert candidate.is_dir()
+    assert not (root / ".staging").exists()
     assert store.load().transaction is None
 
 
@@ -1314,11 +1317,13 @@ def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Pa
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    manager._verify_other_slot_fallback(current)
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+        manager._verify_other_slot_fallback(current)
     after = store.load().transaction
     assert after is not None
     assert after.recovery_note is not None
     assert "needs attention" in after.recovery_note
+    assert after.recovery_reason is RecoveryReason.FALLBACK_ATTENTION
     assert after.phase is current.phase
 
 
@@ -1418,20 +1423,24 @@ def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
     assert store.load().transaction is None
 
 
-def test_fallback_resolution_failure_is_attention_only(tmp_path: Path) -> None:
-    manager, store, root, _tx = setup_transaction(tmp_path)
+def test_fallback_resolution_failure_blocks_target_promotion(tmp_path: Path) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
     # A second sibling makes the slot layout ambiguous for the configured device.
     (root / "Backup-B" / "other-device").mkdir()
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    manager._verify_other_slot_fallback(current)
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+        manager._verify_other_slot_fallback(current)
     after = store.load().transaction
     assert after is not None and after.phase is current.phase
     assert after.recovery_note and "cannot resolve non-target slot path" in after.recovery_note
-    # The damaged non-target slot is diagnostic only; target promotion still works.
-    assert manager.promote() == "committed"
-    assert (root / "Backup-A").is_dir()
+    assert after.recovery_reason is RecoveryReason.FALLBACK_ATTENTION
+    # An unresolvable fallback must prevent promotion; the old target remains intact.
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+        manager.promote()
+    assert Path(tx.active_path).is_dir()
+    assert Path(tx.candidate_path).is_dir()
     assert store.load().last_fallback_warning == after.recovery_note
 
 
