@@ -905,6 +905,7 @@ class TransactionManager:
                 TransactionPhase.CANDIDATE_READY,
                 TransactionPhase.SWAP_INTENT,
                 TransactionPhase.INSTALLED_VERIFIED,
+                TransactionPhase.NEW_INSTALLED,
             }
             and tx.slot is Slot.A
             and tx.full_backup
@@ -951,6 +952,27 @@ class TransactionManager:
             except OSError as exc:
                 self._operator(tx, f"candidate marker presence is ambiguous: {exc}")
             if marker_exists:
+                if tx.candidate_path == tx.active_path:
+                    # An in-place PREPARING journal points at the predecessor
+                    # directory until a new candidate marker with this transaction
+                    # identity is published. Do not mistake the predecessor marker
+                    # for completed writer output when startup never occurred.
+                    try:
+                        observed = self._marker(tx.candidate_path)
+                    except NeedsOperatorError:
+                        raise
+                    is_candidate_marker = (
+                        observed.generation_uuid == tx.candidate_uuid
+                        and observed.transaction_id == tx.transaction_id
+                        and observed.slot is tx.slot
+                    )
+                    if not is_candidate_marker:
+                        if tx.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+                            self.abort_preparing(writer_stopped=True)
+                            return "aborted"
+                        self._operator(tx, "in-place marker does not match the candidate transaction")
+                    if tx.writer_state is WriterState.NOT_STARTED:
+                        self._operator(tx, "candidate marker exists although the writer was never started")
                 if tx.writer_state is not WriterState.STOPPED:
                     self._operator(tx, "candidate marker exists without persisted writer-stop confirmation")
                 self._assert_candidate(tx, tx.candidate_path, require_durability=False)
