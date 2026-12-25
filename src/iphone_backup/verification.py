@@ -59,6 +59,20 @@ class VerificationConfig:
             raise ValueError("keyring timeout must be positive")
 
 
+MAX_RECEIPT_BYTES = 64 * 1024 * 1024
+RECEIPT_FIXED_BYTES = 64 * 1024
+RECEIPT_ENTRY_BYTES = 128
+RECEIPT_MARGIN_BYTES = 64 * 1024
+
+
+def receipt_size_limit(file_count: int) -> int:
+    """Bound receipt JSON by manifest file count, with a 64 MiB hard ceiling."""
+    if type(file_count) is not int or file_count < 0:
+        raise ValueError("file_count must be a non-negative integer")
+    derived = RECEIPT_FIXED_BYTES + file_count * RECEIPT_ENTRY_BYTES + RECEIPT_MARGIN_BYTES
+    return min(MAX_RECEIPT_BYTES, derived)
+
+
 class EncryptedBackupVerifier:
     """Verify backup metadata and decrypt/iterate its manifest without exposing secrets."""
 
@@ -173,7 +187,9 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"backup metadata has an invalid structure: {path.name}")
         return value
 
-    def _require_completion_marker(self, backup_directory: Path, expected_udid: str) -> tuple[str, dict[str, str]]:
+    def _require_completion_marker(
+        self, backup_directory: Path, expected_udid: str, *, max_bytes: int
+    ) -> tuple[str, dict[str, str]]:
         """Completion proof: receipt written only after clean writer exit.
         Returns the manifest digest and per-payload SHA-256 map."""
         import json
@@ -203,8 +219,8 @@ class EncryptedBackupVerifier:
                 raise VerificationError("backup completion receipt is not a regular file")
             if info.st_nlink != 1:
                 raise VerificationError("backup completion receipt must be a single-link file")
-            if info.st_size > 2 * 1024 * 1024 * 1024:
-                raise VerificationError("backup completion receipt exceeds the 2 GiB safety limit")
+            if info.st_size > max_bytes:
+                raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -220,8 +236,8 @@ class EncryptedBackupVerifier:
                     break
                 chunks.append(piece)
                 total += len(piece)
-                if total > 2 * 1024 * 1024 * 1024:
-                    raise VerificationError("backup completion receipt exceeds the 2 GiB safety limit")
+                if total > max_bytes:
+                    raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
             raw = b"".join(chunks)
         except VerificationError:
             raise
@@ -751,17 +767,19 @@ class EncryptedBackupVerifier:
         try:
             if not backup_directory.is_dir() or backup_directory.is_symlink():
                 raise VerificationError("backup directory is missing or is not a real directory")
-            expected_manifest_digest, receipt_payload_hashes = self._require_completion_marker(backup_directory, expected_udid)
             manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
-            actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
-            if actual_digest != expected_manifest_digest:
-                raise VerificationError("backup completion receipt does not match Manifest.db contents")
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
                 file_count, _total_size, details, actual_payload_hashes = self._audit_payload(
                     backup, backup_directory
                 )
+            expected_manifest_digest, receipt_payload_hashes = self._require_completion_marker(
+                backup_directory, expected_udid, max_bytes=receipt_size_limit(file_count)
+            )
+            actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+            if actual_digest != expected_manifest_digest:
+                raise VerificationError("backup completion receipt does not match Manifest.db contents")
             if receipt_payload_hashes != actual_payload_hashes:
                 raise VerificationError("payload content changed since the receipt was written")
         except VerificationError:
