@@ -306,6 +306,15 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
     monkeypatch.setattr("iphone_backup.verification.subprocess.run",
         lambda command, **kwargs: calls.append((command, kwargs)) or SimpleNamespace(stdout="test-secret\n"))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="device-1", secret_tool="/usr/bin/secret-tool"))
+    expected_hashes = {
+        f"{index + 1:040x}": hashlib.sha256(f"payload-{index}".encode()).hexdigest()
+        for index in range(3)
+    }
+    monkeypatch.setattr(
+        verifier,
+        "_audit_payload",
+        lambda _backup, _path: (3, sum(len(f"payload-{i}") for i in range(3)), "Full payload audit passed", expected_hashes),
+    )
     evidence = verifier.verify(backup_path)
     assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
     assert evidence.manifest_ok is True and evidence.file_count == 3
