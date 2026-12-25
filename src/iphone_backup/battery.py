@@ -1,6 +1,7 @@
 """Laptop and paired-iPhone battery state probes and floor decisions."""
 from __future__ import annotations
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,7 +93,11 @@ def read_device_batteries(host: str, device_udid: str) -> DeviceBatteryStates:
     laptop = read_laptop_battery()
     try:
         phone = read_phone_battery(host, device_udid)
-    except BatteryReadError:
+    except BatteryReadError as exc:
+        logging.getLogger("iphone_backup").warning(
+            "phone battery telemetry unavailable; treating phone battery as unknown and non-blocking: %s",
+            exc,
+        )
         phone = BatteryState(None, None)
     return DeviceBatteryStates(laptop, phone)
 
