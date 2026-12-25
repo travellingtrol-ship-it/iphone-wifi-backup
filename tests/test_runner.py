@@ -59,7 +59,6 @@ class FakeVerifier:
             manifest_ok=True,
             payload_audit_ok=True,
             details="test verifier",
-            payload_audit_ok=True,
         )
 
 
