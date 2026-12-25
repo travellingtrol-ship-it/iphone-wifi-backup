@@ -37,7 +37,7 @@ def legacy_backup(root: Path, device_udid: str = "device-1") -> Path:
         "writer_exit": 0,
         "backup_udid": device_udid,
         "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
-        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": datetime(2025, 1, 2, tzinfo=timezone.utc).isoformat(),
     }
     (path / ".backup-complete.json").write_text(json.dumps(receipt), encoding="utf-8")
     return path
