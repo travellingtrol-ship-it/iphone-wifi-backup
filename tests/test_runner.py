@@ -47,6 +47,9 @@ class FakeVerifier:
     def verify_candidate(self, path, device_udid=None):
         return self.verify(path, device_udid)
 
+    def verify_candidate_with_hashes(self, path, device_udid=None):
+        return self.verify(path, device_udid), {"0" * 40: "a" * 64}
+
     def verify(self, path, device_udid=None):
         assert device_udid == self.config.device_udid
         return VerificationEvidence(
@@ -79,23 +82,6 @@ class FakeBackupTool:
         (device_path / "Status.plist").write_bytes(b"status")
         if self.on_stopped:
             self.on_stopped()
-
-
-class FakeWorkingCopyBuilder:
-    calls = []
-
-    def __init__(self, backup_root, storage_mount, *, min_free_bytes, **kwargs):
-        self.backup_root = backup_root
-        self.free_space_probe = kwargs.get("free_space_probe")
-
-    def build(self, source, destination):
-        self.calls.append((Path(source), Path(destination)))
-        shutil.copytree(
-            source,
-            destination,
-            ignore=shutil.ignore_patterns(".iphone-backup-generation.json"),
-        )
-        return SimpleNamespace(path=destination, regular_files=2, bytes_copied=20)
 
 
 def make_config(tmp_path: Path) -> BackupConfig:
@@ -134,6 +120,7 @@ def write_completion_receipt(path: Path, device_udid: str) -> None:
             "backup_udid": device_udid,
             "finished_at": "2026-12-17T00:00:00+00:00",
             "manifest_sha256": digest,
+            "payload_hashes": {},
         }),
         encoding="utf-8",
     )
@@ -148,12 +135,10 @@ def make_runner(config: BackupConfig) -> BackupRunner:
 
 def install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeBackupTool.calls = []
-    FakeWorkingCopyBuilder.calls = []
     monkeypatch.setattr("iphone_backup.runner.StorageGuard", FakeStorageGuard)
     monkeypatch.setattr("iphone_backup.runner.BonjourDeviceDiscovery", FakeDiscovery)
     monkeypatch.setattr("iphone_backup.runner.EncryptedBackupVerifier", FakeVerifier)
     monkeypatch.setattr("iphone_backup.runner.PymobiledeviceBackupTool", FakeBackupTool)
-    monkeypatch.setattr("iphone_backup.runner.WorkingCopyBuilder", FakeWorkingCopyBuilder)
     monkeypatch.setattr("iphone_backup.runner.available_bytes", lambda path: 200 * 1024**3)
     safe_battery = SimpleNamespace(
         laptop=SimpleNamespace(percent=100, charging=True),
@@ -188,7 +173,6 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     assert second.startswith("backup-complete:B:full")
     assert third.startswith("backup-complete:A:incremental")
     assert [call[1] for call in FakeBackupTool.calls] == [True, True, False]
-    assert len(FakeWorkingCopyBuilder.calls) == 1
     assert {
         item.relative_to(active_b).as_posix(): item.read_bytes()
         for item in active_b.rglob("*") if item.is_file()
@@ -232,7 +216,7 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
     from iphone_backup.verification import VerificationError
     def fail_audit(self, path, device_udid=None):
         raise VerificationError("simulated missing payload")
-    monkeypatch.setattr(FakeVerifier, "verify_candidate", fail_audit)
+    monkeypatch.setattr(FakeVerifier, "verify_candidate_with_hashes", fail_audit)
 
     result = runner.run_once(first + timedelta(days=5))
     assert result == "failed"
@@ -1193,7 +1177,7 @@ def test_runner_verify_candidate_failure_does_not_publish_receipt(tmp_path: Path
     runner = make_runner(config)
     def reject_candidate(path, device_udid=None):
         raise VerificationError("candidate rejected")
-    monkeypatch.setattr(runner.verifier, "verify_candidate", reject_candidate)
+    monkeypatch.setattr(runner.verifier, "verify_candidate_with_hashes", lambda path, device_udid=None: reject_candidate(path, device_udid))
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
@@ -1204,15 +1188,15 @@ def test_runner_verifies_candidate_before_writing_receipt(tmp_path: Path, monkey
     config = make_config(tmp_path)
     runner = make_runner(config)
     calls = []
-    original_verify = runner.verifier.verify_candidate
+    original_verify = runner.verifier.verify_candidate_with_hashes
     original_write = runner._write_completion_marker
-    def verify_candidate(path, device_udid=None):
+    def verify_candidate_with_hashes(path, device_udid=None):
         calls.append("verify_candidate")
         return original_verify(path, device_udid)
     def write_receipt(*args, **kwargs):
         calls.append("write_receipt")
         return original_write(*args, **kwargs)
-    monkeypatch.setattr(runner.verifier, "verify_candidate", verify_candidate)
+    monkeypatch.setattr(runner.verifier, "verify_candidate_with_hashes", verify_candidate_with_hashes)
     monkeypatch.setattr(runner, "_write_completion_marker", write_receipt)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result.startswith("backup-complete:A:full")
@@ -1418,7 +1402,7 @@ def test_runner_rejects_encrypted_manifest_only_evidence_before_receipt(tmp_path
         file_count=2,
         manifest_ok=True,
     )
-    monkeypatch.setattr(runner.verifier, "verify_candidate", lambda path, device_udid=None: encrypted_only)
+    monkeypatch.setattr(runner.verifier, "verify_candidate_with_hashes", lambda path, device_udid=None: (encrypted_only, {}))
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
@@ -1542,7 +1526,7 @@ def test_runner_reverifies_candidate_after_receipt_publication(tmp_path: Path, m
             events.append("post-receipt-verification-saw-receipt")
             raise VerificationError("post-receipt verification rejected candidate")
         return original_verify(path,device_udid)
-    monkeypatch.setattr(runner.verifier,"verify_candidate",verify_candidate)
+    monkeypatch.setattr(runner.verifier,"verify_candidate_with_hashes",lambda path, device_udid=None: (verify_candidate(path, device_udid), {}))
     monkeypatch.setattr(runner,"_write_completion_marker",write_receipt)
     monkeypatch.setattr(runner.verifier,"verify",verify_after_receipt)
     result=runner.run_once(datetime(2026,12,17,10,0,tzinfo=timezone.utc))
