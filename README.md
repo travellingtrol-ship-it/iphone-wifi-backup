@@ -19,6 +19,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - Full A refreshes follow the fixed quarterly calendar grid anchored to the first Full A. A delayed Full A does not move later quarterly dates.
 - Full B follows five days after the actual completion of Full A, including when Full A is late. At initial bootstrap only, Full A and Full B run immediately one after the other; bootstrap Full B does not trigger another Full B five days later.
 - Ordinary backups are incremental; the writer updates the target slot's accepted directory in place using `pymobiledevice3`. The previous target generation is work in progress while it is being replaced. Reflinks and hardlinks are not used.
+- An empty, sparse or incomplete target is not trusted as an incremental base: the runner forces a full backup when accepted lineage is unavailable, and `pymobiledevice3` promotes incomplete local backup metadata to a full backup.
 - A missed device window leaves the selected slot pending; the five-minute systemd timer retries Bonjour discovery.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
 - Send a separate daily alert when no successful verified backup has been recorded for more than ten days. Full-refresh overdue alerts use a fourteen-day grace period after the applicable staggered due date.
