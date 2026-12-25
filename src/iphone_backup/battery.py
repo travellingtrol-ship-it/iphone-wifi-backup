@@ -32,7 +32,7 @@ def read_laptop_battery() -> BatteryState:
             percents.append(value)
             statuses.append(status)
     if not percents:
-        return BatteryState(None, True)
+        return BatteryState(None, None)
     ac_sources = list(Path("/sys/class/power_supply").glob("AC*/online"))
     if ac_sources:
         powered = False
@@ -49,7 +49,7 @@ def battery_floor_ok(state: BatteryState, *, floor_percent: int) -> bool:
     return state.charging is True or (state.percent is not None and state.percent >= floor_percent)
 
 async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState:
-    try:
+    async def read() -> BatteryState:
         from pymobiledevice3.lockdown import create_using_mobdev2
         from pymobiledevice3.services.diagnostics import DiagnosticsService
         async with await create_using_mobdev2(host) as lockdown:
@@ -61,9 +61,15 @@ async def _read_phone_battery_async(host: str, device_udid: str) -> BatteryState
             percent = raw.get("CurrentCapacity")
             if isinstance(percent, bool) or not isinstance(percent, int) or not 0 <= percent <= 100:
                 percent = None
-            value = raw.get("IsCharging")
-            charging = value if isinstance(value, bool) else None
+            charging_value = raw.get("IsCharging")
+            external_value = raw.get("ExternalConnected")
+            known = isinstance(charging_value, bool) or isinstance(external_value, bool)
+            charging = bool(charging_value is True or external_value is True) if known else None
             return BatteryState(percent, charging)
+    try:
+        return await asyncio.wait_for(read(), timeout=15.0)
+    except asyncio.TimeoutError as exc:
+        raise BatteryReadError("phone battery read timed out after 15 seconds") from exc
     except BatteryReadError:
         raise
     except Exception as exc:
