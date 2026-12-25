@@ -759,6 +759,47 @@ class EncryptedBackupVerifier:
         evidence, _payload_hashes = self.verify_candidate_with_hashes(backup_directory, device_udid)
         return evidence
 
+    def verify_persisted_acceptance(
+        self,
+        backup_directory: Path,
+        device_udid: str | None = None,
+        *,
+        expected_file_count: int,
+    ) -> None:
+        """Check persisted acceptance evidence without decrypting payload files.
+
+        This is a tick-planning hint only. The transaction write boundary still
+        performs a fresh full peer verification before modifying the other slot.
+        """
+        backup_directory = Path(backup_directory)
+        expected_udid = device_udid or self.config.device_udid
+        if expected_udid.casefold() != self.config.device_udid.casefold():
+            raise VerificationError("requested device identity differs from verifier configuration")
+        if type(expected_file_count) is not int or expected_file_count <= 0:
+            raise VerificationError("persisted payload-audit file count is invalid")
+        try:
+            if not backup_directory.is_dir() or backup_directory.is_symlink():
+                raise VerificationError("backup directory is missing or is not a real directory")
+            expected_manifest_digest, receipt_payload_hashes, receipt_size = self._require_completion_marker(
+                backup_directory,
+                expected_udid,
+                max_bytes=receipt_size_limit(expected_file_count),
+            )
+            if len(receipt_payload_hashes) != expected_file_count:
+                raise VerificationError("completion receipt payload count differs from persisted verification evidence")
+            manifest_bytes = self._read_manifest_bytes(backup_directory)
+            actual_digest = hashlib.sha256(manifest_bytes).hexdigest()
+            if actual_digest != expected_manifest_digest:
+                raise VerificationError("backup completion receipt does not match Manifest.db contents")
+            if receipt_size > receipt_size_limit(expected_file_count):
+                raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
+        except VerificationError:
+            raise
+        except Exception as exc:
+            raise VerificationError(
+                f"persisted backup acceptance evidence could not be checked ({type(exc).__name__})"
+            ) from exc
+
     def verify(self, backup_directory: Path, device_udid: str | None = None) -> VerificationEvidence:
         """Require receipt integrity and a complete payload audit for accepted backups."""
         backup_directory = Path(backup_directory)
@@ -772,6 +813,9 @@ class EncryptedBackupVerifier:
                 backup_directory, expected_udid, max_bytes=MAX_RECEIPT_BYTES
             )
             manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
+            actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
+            if actual_digest != expected_manifest_digest:
+                raise VerificationError("backup completion receipt does not match Manifest.db contents")
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
@@ -780,9 +824,6 @@ class EncryptedBackupVerifier:
                 )
             if receipt_size > receipt_size_limit(file_count):
                 raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
-            actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
-            if actual_digest != expected_manifest_digest:
-                raise VerificationError("backup completion receipt does not match Manifest.db contents")
             if receipt_payload_hashes != actual_payload_hashes:
                 raise VerificationError("payload content changed since the receipt was written")
         except VerificationError:
