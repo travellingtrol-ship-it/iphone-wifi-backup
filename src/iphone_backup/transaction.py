@@ -937,12 +937,18 @@ class TransactionManager:
                     )
                     full_a = max(value for value in (now, scheduler.last_full_a_at) if value is not None) if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at
                     full_b = max(value for value in (now, scheduler.last_full_b_at) if value is not None) if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at
+                    full_a_anchor = (
+                        scheduler.full_a_anchor_at or scheduler.last_full_a_at or scheduler_time
+                        if tx.full_backup and tx.slot is Slot.A
+                        else scheduler.full_a_anchor_at
+                    )
                     scheduler = replace(
                         scheduler,
                         last_success_at=scheduler_time,
                         last_slot=tx.slot,
                         last_full_a_at=full_a,
                         last_full_b_at=full_b,
+                        full_a_anchor_at=full_a_anchor,
                         pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
                         attempt_started_at=None,
                         attempt_deadline_warned_at=None,
@@ -967,7 +973,7 @@ class TransactionManager:
                         last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(commit)
-                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_note and tx.recovery_note.startswith("non-target slot ") else None))
+                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None), recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE))
                 return self._continue_retirement(tx)
 
             if tx.phase in {
