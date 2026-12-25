@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from iphone_backup.durability import fsync_directory
+from iphone_backup.errors import classify_error
 from iphone_backup.generation import GenerationMarker, read_marker, update_marker, write_marker
 from iphone_backup.models import (
     DurabilityEvidence,
@@ -80,6 +81,22 @@ def make_generation(
             ),
         ),
     )
+
+
+def snapshot_tree(path: Path):
+    """Capture directory entries and file bytes for no-mutation assertions."""
+    if not path.exists() and not path.is_symlink():
+        return None
+    snapshot = {}
+    for item in sorted(path.rglob("*")):
+        relative = item.relative_to(path).as_posix()
+        if item.is_symlink():
+            snapshot[relative] = ("symlink", os.readlink(item))
+        elif item.is_dir():
+            snapshot[relative] = ("directory",)
+        elif item.is_file():
+            snapshot[relative] = ("file", item.read_bytes())
+    return snapshot
 
 
 def setup_transaction(
@@ -1303,7 +1320,8 @@ def test_fresh_candidate_encrypted_manifest_only_evidence_is_rejected(tmp_path: 
 
 def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    fallback = root / "Backup-B" / "test-device"
+    fallback_root = root / "Backup-B"
+    fallback = fallback_root / "test-device"
     marker = read_marker(fallback)
     update_marker(
         fallback,
@@ -1314,15 +1332,28 @@ def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Pa
         expected_generation_uuid=marker.generation_uuid,
         expected_transaction_id=marker.transaction_id,
     )
+    # Keep this a distinct regression for the encrypted-manifest-only marker.
+    assert read_marker(fallback).verification.level is VerificationLevel.ENCRYPTED_MANIFEST
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+    warnings = []
+    manager.alert_on_fallback_warning = warnings.append
+    active_before = snapshot_tree(Path(tx.active_path))
+    candidate_before = snapshot_tree(Path(tx.candidate_path))
+    other_slot_before = snapshot_tree(fallback_root)
+
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup") as raised:
         manager._verify_other_slot_fallback(current)
+
+    assert classify_error(raised.value) == "needs_operator"
+    assert len(warnings) == 1 and "needs attention" in warnings[0]
+    assert snapshot_tree(Path(tx.active_path)) == active_before
+    assert snapshot_tree(Path(tx.candidate_path)) == candidate_before
+    assert snapshot_tree(fallback_root) == other_slot_before
     after = store.load().transaction
     assert after is not None
-    assert after.recovery_note is not None
-    assert "needs attention" in after.recovery_note
+    assert after.recovery_note == warnings[0]
     assert after.recovery_reason is RecoveryReason.FALLBACK_ATTENTION
     assert after.phase is current.phase
 
@@ -1430,17 +1461,28 @@ def test_fallback_resolution_failure_blocks_target_promotion(tmp_path: Path) -> 
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
-    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+    warnings = []
+    manager.alert_on_fallback_warning = warnings.append
+    active_before = snapshot_tree(Path(tx.active_path))
+    candidate_before = snapshot_tree(Path(tx.candidate_path))
+    other_slot_before = snapshot_tree(root / "Backup-B")
+
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup") as raised:
         manager._verify_other_slot_fallback(current)
+    assert classify_error(raised.value) == "needs_operator"
     after = store.load().transaction
     assert after is not None and after.phase is current.phase
     assert after.recovery_note and "cannot resolve non-target slot path" in after.recovery_note
     assert after.recovery_reason is RecoveryReason.FALLBACK_ATTENTION
-    # An unresolvable fallback must prevent promotion; the old target remains intact.
-    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup"):
+    assert len(warnings) == 1 and warnings[0] == after.recovery_note
+
+    # Promotion must remain blocked; neither target nor non-target slot may change.
+    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup") as promote_error:
         manager.promote()
-    assert Path(tx.active_path).is_dir()
-    assert Path(tx.candidate_path).is_dir()
+    assert classify_error(promote_error.value) == "needs_operator"
+    assert snapshot_tree(Path(tx.active_path)) == active_before
+    assert snapshot_tree(Path(tx.candidate_path)) == candidate_before
+    assert snapshot_tree(root / "Backup-B") == other_slot_before
     assert store.load().last_fallback_warning == after.recovery_note
 
 
