@@ -9,6 +9,7 @@ from iphone_backup.scheduler import (
     full_backup_overdue,
     full_refresh_due,
     plan_next_backup,
+    SchedulerPolicy,
     set_pending_slot,
 )
 
@@ -85,7 +86,7 @@ def test_quarterly_full_a_grid_does_not_drift_when_refresh_is_late() -> None:
         full_a_anchor_at=anchor,
         bootstrap_completed_at=anchor,
     )
-    assert not full_refresh_due(state, Slot.A, datetime(2026, 7, 30, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
+    assert not full_refresh_due(state, Slot.A, datetime(2026, 7, 30, 12, 0, tzinfo=timezone.utc), SchedulerPolicy())
     assert full_refresh_due(state, Slot.A, datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
     # B is staggered from the actual completion timestamp, not the missed grid date.
     assert full_refresh_due(state, Slot.B, datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc), __import__("iphone_backup.scheduler", fromlist=["SchedulerPolicy"]).SchedulerPolicy())
