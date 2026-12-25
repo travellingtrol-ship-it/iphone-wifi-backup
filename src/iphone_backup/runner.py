@@ -761,9 +761,14 @@ class BackupRunner:
             legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
             if legacy_state is None:
                 if adopted_markers:
+                    # On equal adopted timestamps, treat B as most recent so A
+                    # remains next: preserve the Full A -> Full B bootstrap order.
                     latest_slot = max(
                         adopted_markers,
-                        key=lambda item: adopted_markers[item].created_at,
+                        key=lambda item: (
+                            adopted_markers[item].created_at,
+                            item is Slot.B,
+                        ),
                     )
                     next_slot = Slot.B if latest_slot is Slot.A else Slot.A
                     marker_a = adopted_markers.get(Slot.A)
