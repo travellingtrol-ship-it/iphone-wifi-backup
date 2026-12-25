@@ -15,6 +15,7 @@ class FakeEntry:
         self.domain = domain
         self.relative_path = relative_path
         self.content = content
+        self.size = len(content) if isinstance(content, bytes) else None
 
     def read_bytes(self):
         if isinstance(self.content, Exception):
@@ -62,4 +63,16 @@ def test_inventory_fails_closed_when_settings_file_cannot_be_decrypted(tmp_path:
     ]
     inventory = PyiosbackupSettingsInventory(FakeVerifier(FakeBackup(entries)))
     with pytest.raises(SettingsInventoryError, match="cannot decrypt settings artifact"):
+        inventory.inventory(tmp_path / "backup", "device-1")
+
+
+
+def test_inventory_refuses_unbounded_settings_artifact_before_reading(tmp_path: Path) -> None:
+    content = b"x" * (4 * 1024 * 1024 + 1)
+    entry = FakeEntry("HomeDomain", "Library/Preferences/large.plist", content)
+    def forbidden_read():
+        raise AssertionError("oversized settings artifact must not be read")
+    entry.read_bytes = forbidden_read
+    inventory = PyiosbackupSettingsInventory(FakeVerifier(FakeBackup([entry])))
+    with pytest.raises(SettingsInventoryError, match="4 MiB"):
         inventory.inventory(tmp_path / "backup", "device-1")

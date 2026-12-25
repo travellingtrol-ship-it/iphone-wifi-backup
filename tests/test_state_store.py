@@ -133,3 +133,25 @@ def test_state_store_reports_persisted_state_without_substituting_defaults(tmp_p
     assert store.has_persisted_state() is False
     store.save(PersistentState(), expected_revision=None)
     assert store.has_persisted_state() is True
+
+
+def test_state_store_save_preserves_last_fallback_warning(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    original = PersistentState(last_fallback_warning="non-target slot B needs attention")
+    saved = store.save(original, expected_revision=None)
+    assert saved.last_fallback_warning == original.last_fallback_warning
+    assert store.load().last_fallback_warning == original.last_fallback_warning
+
+
+def test_update_preserves_fallback_warning_by_default_and_explicitly_clears(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "state.json")
+    initial = store.save(PersistentState(last_fallback_warning="non-target slot B needs attention"), expected_revision=None)
+    preserved = store.update(lambda state: PersistentState(
+        revision=state.revision, scheduler=state.scheduler, transaction=state.transaction,
+        last_storage_alert_at=state.last_storage_alert_at,
+        last_full_backup_alert_at=state.last_full_backup_alert_at,
+        pending_settings_audit=state.pending_settings_audit,
+    ))
+    assert preserved.last_fallback_warning == initial.last_fallback_warning
+    cleared = store.update(lambda state: replace(state, last_fallback_warning=None), clear_fallback_warning=True)
+    assert cleared.last_fallback_warning is None

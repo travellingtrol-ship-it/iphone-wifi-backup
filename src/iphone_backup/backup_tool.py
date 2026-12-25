@@ -2,15 +2,83 @@
 from __future__ import annotations
 
 import os
+import logging
 import signal
+import stat
 import subprocess
 import time
 import threading
 from dataclasses import dataclass
+from .battery import BatteryReadError, BatteryState, DeviceBatteryStates, device_batteries_floor_ok, read_laptop_battery
 from pathlib import Path
 from typing import Callable
 
 from .storage import available_bytes
+
+
+def _rotate_log_if_needed(path: Path, *, max_bytes: int = 5 * 1024 * 1024) -> None:
+    """Rotate without deleting the previous .1 until the new .1 is installed."""
+    parent_fd = -1
+    try:
+        parent_fd = os.open(
+            path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        rotated = path.name + ".1"
+        temporary = path.name + ".rotate"
+
+        # Finish a prior interrupted rotation first. The current log was renamed
+        # to this single-link temporary file before the atomic .1 replacement.
+        try:
+            pending = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pending = None
+        if pending is not None:
+            if not stat.S_ISREG(pending.st_mode) or pending.st_nlink != 1:
+                raise BackupToolError("temporary pymobiledevice3 log is unsafe")
+            try:
+                old = os.stat(rotated, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                old = None
+            if old is not None and (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1):
+                raise BackupToolError("rotated pymobiledevice3 log is unsafe")
+            os.replace(temporary, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.fsync(parent_fd)
+
+        try:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupToolError("pymobiledevice3 log must be a single-link regular file")
+        if info.st_size <= max_bytes:
+            return
+        try:
+            old = os.stat(rotated, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            old = None
+        if old is not None and (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1):
+            raise BackupToolError("rotated pymobiledevice3 log is unsafe")
+        try:
+            os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise BackupToolError("temporary pymobiledevice3 log already exists")
+        os.rename(path.name, temporary, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        # os.replace atomically swaps the new .1 into place; never unlink the
+        # only prior rotated log before the replacement is safely present.
+        os.replace(temporary, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BackupToolError:
+        raise
+    except OSError as exc:
+        raise BackupToolError(f"cannot safely rotate pymobiledevice3 log: {exc}") from exc
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
 
 
 class BackupToolError(RuntimeError):
@@ -19,6 +87,10 @@ class BackupToolError(RuntimeError):
 
 class LowSpaceError(BackupToolError):
     """The SSD crossed the non-negotiable 50 GiB reserve during transfer."""
+
+
+class LowBatteryError(BackupToolError):
+    """A monitored device fell below its configured battery floor."""
 
 
 class BackupTimeoutError(BackupToolError):
@@ -45,6 +117,11 @@ class BackupToolConfig:
     terminate_seconds: float = 10.0
     kill_reap_seconds: float = 10.0
     min_free_bytes: int = 50 * 1024**3
+    battery_check_interval_seconds: float = 60.0
+    battery_probe_timeout_seconds: float = 15.0
+    laptop_battery_during_floor_percent: int = 20
+    phone_battery_during_floor_percent: int = 20
+    log_file: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.device_udid:
@@ -57,6 +134,12 @@ class BackupToolConfig:
             raise ValueError("shutdown waits must be positive and bounded")
         if self.min_free_bytes <= 0:
             raise ValueError("minimum free-space reserve must be positive")
+        if self.battery_check_interval_seconds <= 0:
+            raise ValueError("battery check interval must be positive")
+        if self.battery_probe_timeout_seconds <= 0:
+            raise ValueError("battery probe timeout must be positive")
+        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 100 for v in (self.laptop_battery_during_floor_percent, self.phone_battery_during_floor_percent)):
+            raise ValueError("battery floors must be integers from 0 to 99")
 
 
 def build_backup_command(config: BackupToolConfig, destination_parent: Path, *, full: bool) -> list[str]:
@@ -145,6 +228,7 @@ class PymobiledeviceBackupTool:
         sleeper: Callable[[float], None] = time.sleep,
         on_started: Callable[[int], None] | None = None,
         on_stopped: Callable[[], None] | None = None,
+        device_battery_probe: Callable[[float], DeviceBatteryStates] | None = None,
     ):
         self.config = config
         self.free_space_probe = free_space_probe
@@ -152,12 +236,14 @@ class PymobiledeviceBackupTool:
         self.sleeper = sleeper
         self.on_started = on_started
         self.on_stopped = on_stopped
+        self.device_battery_probe = device_battery_probe
 
     def run(self, destination_parent: Path, *, full: bool, storage_mount: Path) -> int:
         process = None
         previous_handlers: dict[int, object] = {}
         pending_signal: int | None = None
         stopped_notified = False
+        log_stream = None
 
         def notify_stopped() -> None:
             nonlocal stopped_notified
@@ -199,14 +285,13 @@ class PymobiledeviceBackupTool:
                     signal.signal(signum, handle_signal)
 
             try:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    close_fds=True,
-                )
+                output = subprocess.DEVNULL
+                if self.config.log_file is not None:
+                    _rotate_log_if_needed(self.config.log_file)
+                    log_fd = os.open(self.config.log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+                    log_stream = os.fdopen(log_fd, "ab", buffering=0)
+                    output = log_stream
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True, close_fds=True)
             except OSError as exc:
                 notify_stopped()
                 raise BackupToolError(f"cannot start pymobiledevice3: {exc}") from exc
@@ -226,6 +311,7 @@ class PymobiledeviceBackupTool:
 
             started = self.monotonic()
             next_space_check = started
+            next_battery_check = started
             while True:
                 if pending_signal is not None:
                     stop_and_notify()
@@ -268,6 +354,46 @@ class PymobiledeviceBackupTool:
                             f"backup stopped below the configured {self.config.min_free_bytes / 1024**3:g} GiB reserve ({free} bytes free)"
                         )
                     next_space_check = now + self.config.space_check_interval_seconds
+                if self.device_battery_probe is not None and now >= next_battery_check:
+                    try:
+                        probe_started = self.monotonic()
+                        remaining = self.config.timeout_seconds - (probe_started - started)
+                        if remaining <= 0:
+                            stop_and_notify()
+                            raise BackupTimeoutError(
+                                f"backup exceeded {self.config.timeout_seconds} seconds before battery monitoring"
+                            )
+                        # Bound one synchronous poll-loop probe independently of
+                        # the overall writer deadline, so reserve/signal/exit checks
+                        # cannot be starved by a stalled phone diagnostics connection.
+                        probe_timeout = min(
+                            remaining,
+                            self.config.battery_probe_timeout_seconds,
+                            self.config.space_check_interval_seconds,
+                        )
+                        states = self.device_battery_probe(probe_timeout)
+                    except BatteryReadError as exc:
+                        logging.getLogger("iphone_backup").warning(
+                            "phone battery probe failed during transfer; phone battery is unknown and non-blocking: %s",
+                            exc,
+                        )
+                        states = DeviceBatteryStates(read_laptop_battery(), BatteryState(None, None))
+                    except Exception as exc:
+                        stop_and_notify()
+                        raise BackupToolError(f"cannot monitor device batteries: {exc}") from exc
+                    if states is not None and states.laptop.percent is None and states.laptop.charging is None:
+                        stop_and_notify()
+                        raise BackupToolError("cannot establish laptop battery state during transfer")
+                    if states is not None and not device_batteries_floor_ok(states, laptop_floor_percent=self.config.laptop_battery_during_floor_percent, phone_floor_percent=self.config.phone_battery_during_floor_percent):
+                        stop_and_notify()
+                        raise LowBatteryError(f"backup stopped below the configured battery floor (laptop={states.laptop.percent}% charging={states.laptop.charging}, phone={states.phone.percent}% charging={states.phone.charging})")
+                    probe_finished = self.monotonic()
+                    if probe_finished - started >= self.config.timeout_seconds:
+                        stop_and_notify()
+                        raise BackupTimeoutError(
+                            f"backup exceeded {self.config.timeout_seconds} seconds during battery monitoring"
+                        )
+                    next_battery_check = probe_finished + self.config.battery_check_interval_seconds
                 remaining = max(0.0, self.config.timeout_seconds - (now - started))
                 self.sleeper(min(self.config.poll_interval_seconds, remaining))
         except BaseException:
@@ -278,3 +404,5 @@ class PymobiledeviceBackupTool:
         finally:
             for signum, previous_handler in previous_handlers.items():
                 signal.signal(signum, previous_handler)
+            if log_stream is not None:
+                log_stream.close()

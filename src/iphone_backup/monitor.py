@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .models import PersistentState
-from .scheduler import full_backup_overdue
+from .scheduler import SchedulerPolicy, full_backup_overdue
 
 
 GIB = 1024**3
@@ -26,6 +26,24 @@ class FullBackupAssessment:
     overdue: bool
     alert_due: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class NoVerifiedBackupAssessment:
+    overdue: bool
+    alert_due: bool
+    days_since: int | None
+    reason: str
+
+
+def assess_no_verified_backup(state: PersistentState, now: datetime, *, max_days: int = 10) -> NoVerifiedBackupAssessment:
+    last = state.scheduler.last_success_at
+    if last is None:
+        return NoVerifiedBackupAssessment(True, True, None, "no successful verified backup recorded")
+    elapsed = now - last
+    days = elapsed.days
+    overdue = elapsed > timedelta(days=max_days)
+    return NoVerifiedBackupAssessment(overdue, overdue, days, f"{days} days since the last successful verified backup")
 
 
 def assess_storage(
@@ -68,11 +86,16 @@ def assess_full_backup_age(
     state: PersistentState,
     now: datetime,
     timezone_name: str,
+    *,
+    full_interval_months: int = 3,
 ) -> FullBackupAssessment:
-    overdue = full_backup_overdue(state.scheduler, now)
+    overdue = full_backup_overdue(
+        state.scheduler, now,
+        SchedulerPolicy(full_interval_months=full_interval_months),
+    )
     due = overdue
     return FullBackupAssessment(
         overdue=overdue,
         alert_due=due,
-        reason="more than ten days since the last successful full backup" if overdue else "full backup age is within policy",
+        reason="full refresh is overdue beyond the fourteen-day grace period after its due date" if overdue else "full backup age is within policy",
     )

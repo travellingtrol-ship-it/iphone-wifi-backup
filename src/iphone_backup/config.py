@@ -51,6 +51,19 @@ class BackupConfig:
     min_free_bytes: int
     alert_free_bytes: int
     notifications: NotificationConfig
+    laptop_battery_floor_start_percent: int = 30
+    laptop_battery_floor_during_percent: int = 20
+    phone_battery_floor_start_percent: int = 30
+    phone_battery_floor_during_percent: int = 20
+    battery_check_interval_seconds: int = 60
+    attempt_deadline_hours: int = 48
+    attempt_warning_repeat_hours: int = 24
+    full_prewarning_stages_hours: tuple[float, ...] = (6, 3, 0.25)
+    retry_backoff_base_seconds: int = 60
+    retry_backoff_max_seconds: int = 3600
+    retry_backoff_alert_after: int = 10
+    backup_interval_days: int = 5
+    full_interval_months: int = 3
 
     @classmethod
     def load(cls, path: Path) -> "BackupConfig":
@@ -81,6 +94,12 @@ class BackupConfig:
             "timezone", "discovery_timeout_seconds", "backup_timeout_seconds",
             "space_check_interval_seconds", "graceful_stop_seconds",
             "terminate_seconds", "kill_reap_seconds",
+            "laptop_battery_floor_start_percent", "laptop_battery_floor_during_percent",
+            "phone_battery_floor_start_percent", "phone_battery_floor_during_percent",
+            "battery_check_interval_seconds", "attempt_deadline_hours",
+            "attempt_warning_repeat_hours", "full_prewarning_stages_hours",
+            "retry_backoff_base_seconds", "retry_backoff_max_seconds",
+            "retry_backoff_alert_after", "backup_interval_days", "full_interval_months",
         })
         notifications = section("notifications", {
             "sendmail", "email_sender", "email_recipient", "ntfy_server",
@@ -168,7 +187,12 @@ class BackupConfig:
             state_dir / "state.json",
             state_dir / "state.json.lock",
             state_dir / "runner.log",
+            state_dir / "pymobiledevice3.log",
+            state_dir / "pymobiledevice3.log.1",
+            state_dir / "pymobiledevice3.log.rotate",
             state_dir / "settings-audit",
+            state_dir / "alert-quota.json",
+            state_dir / "alert-delivery.json",
         }
         if lock_path.parent != state_dir or lock_path in reserved_lock_paths:
             raise ConfigurationError(
@@ -246,6 +270,25 @@ class BackupConfig:
             raise ConfigurationError("alert_free_gib must be greater than min_free_gib")
 
         backup_timeout = positive_integer(schedule, "backup_timeout_seconds", 8 * 60 * 60)
+        floors = {}
+        for key, default in (("laptop_battery_floor_start_percent", 30), ("laptop_battery_floor_during_percent", 20), ("phone_battery_floor_start_percent", 30), ("phone_battery_floor_during_percent", 20)):
+            value = schedule.get(key, default)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 100:
+                raise ConfigurationError(f"{key} must be an integer from 0 to 99")
+            floors[key] = value
+        battery_interval = positive_integer(schedule, "battery_check_interval_seconds", 60)
+        deadline_hours = positive_integer(schedule, "attempt_deadline_hours", 48)
+        repeat_hours = positive_integer(schedule, "attempt_warning_repeat_hours", 24)
+        backoff_base = positive_integer(schedule, "retry_backoff_base_seconds", 60)
+        backoff_max = positive_integer(schedule, "retry_backoff_max_seconds", 3600)
+        backoff_alert = positive_integer(schedule, "retry_backoff_alert_after", 10)
+        backup_interval_days = positive_integer(schedule, "backup_interval_days", 5)
+        full_interval_months = positive_integer(schedule, "full_interval_months", 3)
+        if backoff_max < backoff_base:
+            raise ConfigurationError("retry_backoff_max_seconds must be >= retry_backoff_base_seconds")
+        stages = schedule.get("full_prewarning_stages_hours", [6, 3, 0.25])
+        if not isinstance(stages, list) or not stages or any(isinstance(x, bool) or not isinstance(x, (int, float)) or float(x) not in {6.0, 3.0, 0.25} for x in stages) or len({float(x) for x in stages}) != len(stages):
+            raise ConfigurationError("full_prewarning_stages_hours must contain unique values from 6, 3 and 0.25")
 
         return cls(
             device_udid=udid,
@@ -267,4 +310,14 @@ class BackupConfig:
             min_free_bytes=min_free,
             alert_free_bytes=alert_free,
             notifications=notification_config,
+            **floors,
+            battery_check_interval_seconds=battery_interval,
+            attempt_deadline_hours=deadline_hours,
+            attempt_warning_repeat_hours=repeat_hours,
+            full_prewarning_stages_hours=tuple(float(x) for x in stages),
+            retry_backoff_base_seconds=backoff_base,
+            retry_backoff_max_seconds=backoff_max,
+            retry_backoff_alert_after=backoff_alert,
+            backup_interval_days=backup_interval_days,
+            full_interval_months=full_interval_months,
         )

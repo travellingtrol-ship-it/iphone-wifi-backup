@@ -14,9 +14,10 @@ from .durability import ensure_directory_path_nofollow
 from .device_discovery import BonjourDeviceDiscovery, DeviceDiscoveryError
 from .generation import GenerationError, read_marker
 from .locking import ExclusiveRunLock, LockBusyError, LockError
-from .models import Slot
+from .models import Slot, VerificationLevel
+from .state_store import StateStore
 from .storage import StorageGuard, StorageOperationError, path_under_root, resolve_device_backup_path
-from .verification import EncryptedBackupVerifier, VerificationError
+from .verification import EncryptedBackupVerifier, VerificationError, has_payload_audit_evidence
 
 
 class RestoreError(RuntimeError):
@@ -107,12 +108,96 @@ class BackupRestorer:
         )
         self.lock = ExclusiveRunLock(config.lock_path)
 
+    def _inspect_restore_slots(self, filesystem_type: str) -> list[dict[str, object]]:
+        """Return only accepted, freshly PAYLOAD_AUDIT-verified generations."""
+        records: list[dict[str, object]] = []
+        accepted: list[tuple[object, dict[str, object]]] = []
+        for slot in (Slot.A, Slot.B):
+            try:
+                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                backup_path = resolve_device_backup_path(
+                    self.config.backup_root, slot_root, self.config.device_udid
+                )
+                backup_root_info = self.config.backup_root.lstat()
+                if stat.S_ISLNK(backup_root_info.st_mode) or not stat.S_ISDIR(backup_root_info.st_mode):
+                    raise RestoreError("backup root is not a real directory")
+                slot_root = path_under_root(self.config.backup_root, slot_root, allow_missing=False)
+                backup_path = path_under_root(self.config.backup_root, backup_path, allow_missing=False)
+                slot_info = slot_root.lstat()
+                backup_info = backup_path.lstat()
+                if (
+                    not stat.S_ISDIR(slot_info.st_mode)
+                    or not stat.S_ISDIR(backup_info.st_mode)
+                    or slot_info.st_dev != backup_root_info.st_dev
+                    or backup_info.st_dev != backup_root_info.st_dev
+                    or os.path.ismount(slot_root)
+                    or os.path.ismount(backup_path)
+                ):
+                    raise RestoreError("slot path is unsafe or crosses a filesystem boundary")
+                marker = read_marker(backup_path)
+                if marker.slot is not slot or marker.device_udid.casefold() != self.config.device_udid.casefold():
+                    raise RestoreError("generation marker does not match the slot/device")
+                if not has_payload_audit_evidence(marker.verification):
+                    raise RestoreError("generation is not accepted at PAYLOAD_AUDIT level")
+                if marker.durability is None or marker.durability.filesystem_type != filesystem_type:
+                    raise RestoreError("generation has no matching filesystem durability evidence")
+                evidence = self.verifier.verify(backup_path, self.config.device_udid)
+                if (
+                    not has_payload_audit_evidence(evidence)
+                    or evidence.file_count != marker.verification.file_count
+                ):
+                    raise RestoreError("fresh full payload audit did not match the generation marker")
+                record: dict[str, object] = {
+                    "slot": slot.value,
+                    "accepted": True,
+                    "created_at": marker.created_at.isoformat(),
+                    "verification_level": marker.verification.level.value,
+                    "generation_uuid": marker.generation_uuid,
+                }
+                accepted.append((marker.created_at, record))
+            except (RestoreError, GenerationError, VerificationError, StorageOperationError, OSError) as exc:
+                records.append({
+                    "slot": slot.value,
+                    "accepted": False,
+                    "reason": str(exc) or type(exc).__name__,
+                })
+        accepted.sort(key=lambda item: item[0], reverse=True)
+        ordered: list[dict[str, object]] = []
+        for index, (_created, record) in enumerate(accepted):
+            record["position"] = "latest accepted" if index == 0 else "previous accepted"
+            ordered.append(record)
+        ordered.extend(records)
+        return ordered
+
+    def list_accepted_backups(self) -> list[dict[str, object]]:
+        """Show available accepted slots with dates and verification levels."""
+        try:
+            self.lock.acquire()
+        except LockBusyError as exc:
+            raise RestoreError("another backup or restore operation currently holds the lock") from exc
+        except LockError as exc:
+            raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
+        try:
+            try:
+                filesystem_type = self.storage_guard.validate()
+                validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+                if callable(validate_backup_path):
+                    validate_backup_path(self.config.backup_root)
+            except Exception as exc:
+                raise RestoreError("external backup SSD identity check failed") from exc
+            return self._inspect_restore_slots(filesystem_type)
+        finally:
+            self.lock.release()
+
     def restore(
         self,
         slot: Slot,
         *,
+        expected_generation_uuid: str,
         target_udid: str,
         confirmed_target_udid: str,
+        confirm_only_backup: bool = False,
+        available_slots: list[dict[str, object]] | None = None,
     ) -> None:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
@@ -123,11 +208,19 @@ class BackupRestorer:
         except LockError as exc:
             raise RestoreError(f"restore lock could not be acquired safely: {exc}") from exc
         try:
-            self._restore_locked(slot, target_udid)
+            self._restore_locked(
+                slot, expected_generation_uuid, target_udid,
+                confirm_only_backup=confirm_only_backup,
+                available_slots=available_slots,
+            )
         finally:
             self.lock.release()
 
-    def _restore_locked(self, slot: Slot, target_udid: str) -> None:
+    def _restore_locked(
+        self, slot: Slot, expected_generation_uuid: str, target_udid: str,
+        *, confirm_only_backup: bool = False,
+        available_slots: list[dict[str, object]] | None = None,
+    ) -> None:
         try:
             filesystem_type = self.storage_guard.validate()
             validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
@@ -137,6 +230,16 @@ class BackupRestorer:
             raise RestoreError("external backup SSD identity check failed") from exc
 
         source_udid = self.config.device_udid
+        # The earlier CLI listing is informational only. Re-audit both slots
+        # while this method holds the exclusive operation lock.
+        available = self._inspect_restore_slots(filesystem_type)
+        accepted_backups = [item for item in available if item.get("accepted") is True]
+        if len(accepted_backups) == 1 and not confirm_only_backup:
+            raise RestoreError("only one accepted backup is available; repeat restore with explicit single-backup confirmation")
+        selected = next((item for item in available if item.get("slot") == slot.value), None)
+        if selected is None or selected.get("accepted") is not True:
+            reason = selected.get("reason", "selected slot is not an accepted backup") if selected else "selected slot is not available"
+            raise RestoreError(f"selected backup is not offered for restore: {reason}")
         slot_root = self.config.backup_root / f"Backup-{slot.value}"
         try:
             backup_path = resolve_device_backup_path(
@@ -168,8 +271,14 @@ class BackupRestorer:
             marker = read_marker(backup_path)
         except GenerationError as exc:
             raise RestoreError("selected backup has no valid generation marker") from exc
+        if marker.generation_uuid != expected_generation_uuid:
+            raise RestoreError(
+                "selected backup generation is no longer at this slot; re-list and choose again"
+            )
         if marker.slot is not slot or marker.device_udid.casefold() != source_udid.casefold():
             raise RestoreError("selected generation marker does not match the requested backup")
+        if not has_payload_audit_evidence(marker.verification):
+            raise RestoreError("selected backup is not accepted at PAYLOAD_AUDIT level")
         if marker.durability is None:
             raise RestoreError("selected backup has no recorded filesystem durability evidence")
         if marker.durability.filesystem_type != filesystem_type:
@@ -204,10 +313,11 @@ class BackupRestorer:
                             raise RestoreError("private restore snapshot has a different generation identity")
                         evidence = self.verifier.verify(snapshot_backup, source_udid)
                         if (
-                            evidence.file_count != marker.verification.file_count
-                            or evidence.level != marker.verification.level
+                            not has_payload_audit_evidence(evidence)
+                            or not evidence.manifest_ok
+                            or evidence.file_count != marker.verification.file_count
                         ):
-                            raise RestoreError("private restore snapshot verification differs from its generation marker")
+                            raise RestoreError("private restore snapshot failed PAYLOAD_AUDIT or differs from its generation marker")
                     except RestoreError:
                         raise
                     except (OSError, GenerationError, VerificationError, shutil.Error) as exc:

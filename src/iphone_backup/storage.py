@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
 import stat
@@ -10,6 +11,12 @@ from typing import Iterable
 
 from .durability import DurabilityError, fsync_directory, mount_id_for_fd, preflight_tree_mounts
 
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_RENAMEAT2 = getattr(_LIBC, "renameat2", None)
+if _RENAMEAT2 is not None:
+    _RENAMEAT2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    _RENAMEAT2.restype = ctypes.c_int
 
 
 def _decode_mountinfo_path(value: str) -> str:
@@ -29,6 +36,10 @@ class StorageIdentityError(RuntimeError):
 
 class StorageOperationError(RuntimeError):
     """A safe filesystem operation could not be completed."""
+
+
+class UnsafeBackupPathError(StorageOperationError):
+    """A backup path contains a symlink or other unsafe directory component."""
 
 
 class StorageGuard:
@@ -52,20 +63,21 @@ class StorageGuard:
             device_info = self.device_path.stat()
             if not stat.S_ISBLK(device_info.st_mode):
                 raise StorageIdentityError("configured UUID does not resolve to a block device")
-            mounted = self.mountpoint.stat()
         except StorageIdentityError:
             raise
         except OSError as exc:
             raise StorageIdentityError(f"cannot validate backup filesystem identity: {exc}") from exc
-        mounted_device = (os.major(mounted.st_dev), os.minor(mounted.st_dev))
         expected_device = (os.major(device_info.st_rdev), os.minor(device_info.st_rdev))
         mountpoint = str(self.mountpoint.resolve())
         filesystem_type = None
         mounted_source = None
         mount_fd = -1
+        opened_mount_device = None
         try:
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             mount_fd = os.open(self.mountpoint, flags)
+            opened_device = os.fstat(mount_fd).st_dev
+            opened_mount_device = (os.major(opened_device), os.minor(opened_device))
             visible_mount_id = mount_id_for_fd(mount_fd)
             with open("/proc/self/mountinfo", encoding="utf-8") as stream:
                 for line in stream:
@@ -106,9 +118,9 @@ class StorageGuard:
                 raise StorageIdentityError(
                     f"wrong Btrfs source mounted: expected {self.device_path}, found {mounted_source}"
                 )
-        elif mounted_device != expected_device:
+        elif opened_mount_device != expected_device:
             raise StorageIdentityError(
-                f"wrong filesystem mounted: expected device {expected_device}, found {mounted_device}"
+                f"wrong filesystem mounted: expected device {expected_device}, found {opened_mount_device}"
             )
         self._validated_mount_id = visible_mount_id
         return filesystem_type
@@ -162,7 +174,7 @@ def path_under_root(root: Path, path: Path, *, allow_missing: bool = True) -> Pa
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect path {current}: {exc}") from exc
         if stat.S_ISLNK(info.st_mode):
-            raise StorageOperationError(f"symlink in backup path: {current}")
+            raise UnsafeBackupPathError(f"symlink in backup path: {current}")
     return path
 
 
@@ -176,7 +188,9 @@ def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: 
         return slot_root / device_udid
     except OSError as exc:
         raise StorageOperationError(f"cannot inspect backup slot directory: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(info.st_mode):
+        raise UnsafeBackupPathError("backup slot must not be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
         raise StorageOperationError("backup slot must be a real directory")
     try:
         children = list(slot_root.iterdir())
@@ -191,7 +205,9 @@ def resolve_device_backup_path(backup_root: Path, slot_root: Path, device_udid: 
         )
     child = matches[0]
     child_info = child.lstat()
-    if stat.S_ISLNK(child_info.st_mode) or not stat.S_ISDIR(child_info.st_mode):
+    if stat.S_ISLNK(child_info.st_mode):
+        raise UnsafeBackupPathError("iPhone backup directory must not be a symlink")
+    if not stat.S_ISDIR(child_info.st_mode):
         raise StorageOperationError("iPhone backup directory must be a real directory")
     return child
 
@@ -291,13 +307,9 @@ def _open_directory_beneath(root: Path, directory: Path) -> int:
 
 def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, destination_name: str) -> None:
     """Linux renameat2(RENAME_NOREPLACE): never replace a concurrently-created destination."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
+    if _RENAMEAT2 is None:
         raise StorageOperationError("renameat2 is unavailable; refusing a race-prone rename")
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    result = renameat2(
+    result = _RENAMEAT2(
         source_fd,
         os.fsencode(source_name),
         destination_fd,
@@ -306,6 +318,10 @@ def _rename_noreplace(source_fd: int, source_name: str, destination_fd: int, des
     )
     if result != 0:
         error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL):
+            raise StorageOperationError(
+                f"safe renameat2(RENAME_NOREPLACE) is unsupported: {os.strerror(error)}"
+            )
         raise OSError(error, os.strerror(error), source_name, destination_name)
 
 

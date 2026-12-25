@@ -161,6 +161,17 @@ def test_marker_publication_crash_window_leaves_single_link_recoverable_marker(
     assert not list(root.glob(f".{MARKER_NAME}.*.tmp"))
 
 
+def test_read_marker_wraps_json_integer_limit_value_error(tmp_path: Path) -> None:
+    root = tmp_path / "generation"
+    root.mkdir()
+    (root / MARKER_NAME).write_text(
+        '{"schema_version":1,"oversized":' + ("9" * 4301) + '}',
+        encoding="utf-8",
+    )
+    with pytest.raises(GenerationError, match="cannot read generation marker"):
+        read_marker(root)
+
+
 def test_write_marker_rejects_oversized_payload_before_publication(tmp_path: Path) -> None:
     root = tmp_path / "generation"
     root.mkdir()

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import os
+import re
 import stat
 from typing import Callable
 from uuid import uuid4
@@ -13,6 +15,7 @@ from .durability import durable_candidate
 from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
 from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 from .storage import path_under_root
+from .verification import has_payload_audit_evidence, receipt_size_limit
 
 
 class AdoptionError(RuntimeError):
@@ -32,6 +35,68 @@ class LegacyGenerationAdopter:
         self.storage_guard = storage_guard
         self.verifier = verifier
         self.tool_version = tool_version
+
+    @staticmethod
+    def _receipt_finished_at(path: Path, *, file_count: int) -> datetime:
+        receipt = path / ".backup-complete.json"
+        fd = -1
+        try:
+            fd = os.open(
+                receipt,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AdoptionError("completion receipt is not a regular single-link file")
+            max_bytes = receipt_size_limit(file_count)
+            if info.st_size > max_bytes:
+                raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
+            raw = bytearray()
+            total = 0
+            while True:
+                try:
+                    piece = os.read(fd, 65536)
+                except InterruptedError:
+                    continue
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_bytes:
+                    raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
+                raw.extend(piece)
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise AdoptionError("completion receipt has an invalid structure")
+            payload_hashes = payload.get("payload_hashes")
+            if not isinstance(payload_hashes, dict):
+                raise AdoptionError("completion receipt has no per-payload hash map")
+            for file_id, digest in payload_hashes.items():
+                if (
+                    not isinstance(file_id, str)
+                    or re.fullmatch(r"[0-9a-fA-F]{40}", file_id) is None
+                    or not isinstance(digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                ):
+                    raise AdoptionError("completion receipt has an invalid per-payload hash map")
+            value = payload.get("finished_at")
+            if not isinstance(value, str):
+                raise AdoptionError("completion receipt has no finished_at timestamp")
+            finished_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if finished_at.tzinfo is None or finished_at.utcoffset() is None:
+                raise AdoptionError("completion receipt finished_at is not timezone-aware")
+            return finished_at.astimezone(timezone.utc)
+        except AdoptionError:
+            raise
+        except FileNotFoundError as exc:
+            raise AdoptionError("legacy generation has no completion receipt") from exc
+        except OSError as exc:
+            raise AdoptionError("completion receipt is not a safe regular single-link file") from exc
+        except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+            raise AdoptionError("cannot read original backup completion time from completion receipt") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
     def adopt(self, path: Path, *, slot: Slot, device_udid: str) -> GenerationMarker:
         path = path_under_root(self.backup_root, path, allow_missing=False)
@@ -54,6 +119,7 @@ class LegacyGenerationAdopter:
             or os.path.ismount(path)
         ):
             raise AdoptionError("legacy generation identity changed, is a mountpoint, or resides on another filesystem")
+
         def revalidate_path_identity() -> None:
             try:
                 current = path.lstat()
@@ -69,6 +135,9 @@ class LegacyGenerationAdopter:
                 raise AdoptionError("legacy generation path identity changed during adoption")
 
         revalidate_path_identity()
+        # Verify the receipt and payload before changing or creating a marker.
+        evidence = self._verify(path, device_udid)
+        finished_at = self._receipt_finished_at(path, file_count=evidence.file_count)
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
@@ -86,9 +155,17 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
             if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
                 raise AdoptionError("existing generation marker belongs to another slot or device")
-            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
+            if marker.created_at != finished_at:
+                marker = replace(marker, created_at=finished_at)
+                update_marker(
+                    path,
+                    marker,
+                    expected_generation_uuid=marker.generation_uuid,
+                    expected_transaction_id=marker.transaction_id,
+                )
+                needs_barrier = True
+            needs_barrier = needs_barrier or marker.durability is None or marker.durability.filesystem_type != filesystem_type
         else:
-            evidence = self._verify(path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=str(uuid4()),
                 transaction_id=str(uuid4()),
@@ -96,7 +173,7 @@ class LegacyGenerationAdopter:
                 device_udid=device_udid,
                 backup_format="mobilebackup2",
                 tool_version=self.tool_version,
-                created_at=datetime.now(timezone.utc),
+                created_at=finished_at,
                 full_backup=None,
                 parent_uuid=None,
                 verification=evidence,
@@ -145,20 +222,32 @@ class LegacyGenerationAdopter:
         return marker
 
     def _verify(self, path: Path, device_udid: str) -> VerificationEvidence:
+        # Check the receipt path directly so we do not depend on verifier
+        # exception wording.
+        receipt_path = path / ".backup-complete.json"
+        try:
+            receipt_info = receipt_path.lstat()
+        except FileNotFoundError:
+            raise AdoptionError(
+                "this backup has no completion receipt and cannot be adopted automatically. "
+                "If it is a pre-receipt legacy backup, choose a new backup root and new state directory, "
+                "initialize, run one full backup, then retire the old root. "
+                "If it is a new backup whose receipt was lost, discard it and start again."
+            )
+        except OSError as exc:
+            raise AdoptionError(f"cannot inspect legacy receipt: {exc}") from exc
+        if not stat.S_ISREG(receipt_info.st_mode) or receipt_info.st_nlink != 1:
+            raise AdoptionError(
+                "legacy backup completion receipt is not a regular single-link file"
+            )
         try:
             evidence = self.verifier(path, device_udid)
         except Exception as exc:
-            raise AdoptionError(f"legacy backup verification failed ({type(exc).__name__})") from exc
+            raise AdoptionError(
+                f"legacy backup verification failed ({type(exc).__name__})"
+            ) from exc
         if not isinstance(evidence, VerificationEvidence):
             raise AdoptionError("legacy verifier returned invalid evidence")
-        if (
-            evidence.level not in {
-                VerificationLevel.ENCRYPTED_MANIFEST,
-                VerificationLevel.PAYLOAD_AUDIT,
-                VerificationLevel.PHYSICAL_RESTORE,
-            }
-            or not evidence.manifest_ok
-            or evidence.file_count is None
-        ):
-            raise AdoptionError("legacy backup lacks encrypted-manifest verification")
+        if not has_payload_audit_evidence(evidence):
+            raise AdoptionError("legacy backup lacks PAYLOAD_AUDIT verification")
         return evidence

@@ -35,6 +35,8 @@ class TransactionPhase(StrEnum):
     PREPARING = "PREPARING"
     CANDIDATE_READY = "CANDIDATE_READY"
     SWAP_INTENT = "SWAP_INTENT"
+    # Legacy staged-transaction compatibility only. New in-place transactions
+    # never park or roll back the target predecessor.
     OLD_PARKED = "OLD_PARKED"
     NEW_INSTALLED = "NEW_INSTALLED"
     INSTALLED_VERIFIED = "INSTALLED_VERIFIED"
@@ -42,6 +44,8 @@ class TransactionPhase(StrEnum):
     RETIRE_INTENT = "RETIRE_INTENT"
     RETIRING = "RETIRING"
     DONE = "DONE"
+    # Legacy recovery states retained for journal compatibility and the
+    # existing staged-transaction regression tests; not emitted in-place.
     ROLLBACK_INTENT = "ROLLBACK_INTENT"
     CANDIDATE_REJECT_INTENT = "CANDIDATE_REJECT_INTENT"
     CANDIDATE_REJECTED = "CANDIDATE_REJECTED"
@@ -56,6 +60,15 @@ class WriterState(StrEnum):
     STARTING = "STARTING"
     RUNNING = "RUNNING"
     STOPPED = "STOPPED"
+
+
+class RecoveryReason(StrEnum):
+    NONE = "none"
+    FALLBACK_ATTENTION = "fallback_attention"
+    ABANDONMENT_IN_PROGRESS = "abandonment_in_progress"
+    RECEIPT_MISSING_SWAP = "receipt_missing_swap"
+    TARGET_PREDECESSOR_WORK_IN_PROGRESS = "target_predecessor_work_in_progress"
+    IN_PLACE_VERIFICATION_FAILED = "in_place_verification_failed"
 
 
 def _aware_datetime(value: Any, field_name: str) -> datetime | None:
@@ -90,6 +103,7 @@ class VerificationEvidence:
     file_count: int | None = None
     manifest_ok: bool = False
     details: str = ""
+    payload_audit_ok: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.level, VerificationLevel):
@@ -98,8 +112,8 @@ class VerificationEvidence:
             not isinstance(self.verified_at, datetime) or self.verified_at.tzinfo is None or self.verified_at.utcoffset() is None
         ):
             raise ModelError("verified_at must be timezone-aware")
-        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str):
-            raise ModelError("manifest_ok must be boolean and details must be text")
+        if not isinstance(self.manifest_ok, bool) or not isinstance(self.details, str) or not isinstance(self.payload_audit_ok, bool):
+            raise ModelError("manifest_ok and payload_audit_ok must be boolean and details must be text")
         if self.file_count is not None and (
             not isinstance(self.file_count, int) or isinstance(self.file_count, bool) or self.file_count < 0
         ):
@@ -116,6 +130,10 @@ class VerificationEvidence:
             raise ModelError("successful verification requires a timestamp")
         if self.level in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE) and not self.manifest_ok:
             raise ModelError("higher verification levels require manifest verification")
+        if self.level is VerificationLevel.PHYSICAL_RESTORE and not self.payload_audit_ok:
+            raise ModelError("PHYSICAL_RESTORE requires explicit successful PAYLOAD_AUDIT evidence")
+        if self.payload_audit_ok and self.level not in (VerificationLevel.PAYLOAD_AUDIT, VerificationLevel.PHYSICAL_RESTORE):
+            raise ModelError("payload_audit_ok requires PAYLOAD_AUDIT or PHYSICAL_RESTORE level")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,11 +142,12 @@ class VerificationEvidence:
             "file_count": self.file_count,
             "manifest_ok": self.manifest_ok,
             "details": self.details,
+            "payload_audit_ok": self.payload_audit_ok,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VerificationEvidence":
-        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details"}, "verification")
+        _keys(data, {"level", "verified_at", "file_count", "manifest_ok", "details", "payload_audit_ok"}, "verification")
         try:
             level = VerificationLevel(data["level"])
         except (KeyError, ValueError) as exc:
@@ -141,8 +160,11 @@ class VerificationEvidence:
         details = data.get("details", "")
         if not isinstance(details, str):
             raise ModelError("verification details must be text")
+        payload_audit_ok = data.get("payload_audit_ok", False)
+        if not isinstance(payload_audit_ok, bool):
+            raise ModelError("payload_audit_ok must be boolean")
         return cls(level, _aware_datetime(data.get("verified_at"), "verified_at"),
-                   count, data.get("manifest_ok", False), details)
+                   count, data.get("manifest_ok", False), details, payload_audit_ok)
 
 
 
@@ -197,6 +219,7 @@ class TransactionRecord:
     full_backup: bool
     previous_uuid: str | None = None
     recovery_note: str | None = None
+    recovery_reason: RecoveryReason = RecoveryReason.NONE
     operator_resume_phase: TransactionPhase | None = None
     writer_state: WriterState = WriterState.NOT_STARTED
     writer_pgid: int | None = None
@@ -223,6 +246,8 @@ class TransactionRecord:
             raise ModelError("incremental transactions require a previous generation UUID")
         if self.recovery_note is not None and not isinstance(self.recovery_note, str):
             raise ModelError("recovery_note must be text or null")
+        if not isinstance(self.recovery_reason, RecoveryReason):
+            raise ModelError("recovery_reason must be a RecoveryReason")
         if self.operator_resume_phase is not None and not isinstance(self.operator_resume_phase, TransactionPhase):
             raise ModelError("operator_resume_phase must be a TransactionPhase or null")
         if self.operator_resume_phase is not None and self.phase is not TransactionPhase.NEEDS_OPERATOR:
@@ -242,8 +267,8 @@ class TransactionRecord:
                  self.rejected_path, self.quarantine_path)
         if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
             raise ModelError("all transaction paths must be absolute paths")
-        if len(set(paths)) != len(paths):
-            raise ModelError("transaction paths must be distinct")
+        if self.candidate_path != self.active_path and len(set(paths)) != len(paths):
+            raise ModelError("transaction paths must be distinct except for the in-place candidate/active path")
         if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise ModelError("created_at must be a timezone-aware datetime")
 
@@ -262,6 +287,7 @@ class TransactionRecord:
             "full_backup": self.full_backup,
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
             "recovery_note": self.recovery_note,
+            "recovery_reason": self.recovery_reason.value,
             "operator_resume_phase": self.operator_resume_phase.value if self.operator_resume_phase else None,
             "writer_state": self.writer_state.value,
             "writer_pgid": self.writer_pgid,
@@ -276,7 +302,7 @@ class TransactionRecord:
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
                      "device_udid", "full_backup", "previous_uuid", "recovery_note",
-                     "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
+                     "recovery_reason", "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
                      "durability", "created_at", "verification"}, "transaction")
         try:
             return cls(
@@ -293,6 +319,7 @@ class TransactionRecord:
                 full_backup=data["full_backup"],
                 previous_uuid=data.get("previous_uuid"),
                 recovery_note=data.get("recovery_note"),
+                recovery_reason=RecoveryReason(data.get("recovery_reason", RecoveryReason.NONE.value)),
                 operator_resume_phase=(
                     TransactionPhase(data["operator_resume_phase"])
                     if data.get("operator_resume_phase") is not None else None
@@ -317,13 +344,21 @@ class SchedulerState:
     last_full_b_at: datetime | None = None
     last_slot: Slot = Slot.B
     pending_slot: Slot | None = None
+    attempt_started_at: datetime | None = None
+    attempt_deadline_warned_at: datetime | None = None
+    full_prewarned_stages: tuple[str, ...] = ()
+    bootstrap_completed_at: datetime | None = None
+    last_attempt_failure_reason: str | None = None
+    attempt_failure_count: int = 0
+    attempt_next_retry_at: datetime | None = None
+    full_a_anchor_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.last_slot, Slot):
             raise ModelError("last_slot must be a Slot")
         if self.pending_slot is not None and not isinstance(self.pending_slot, Slot):
             raise ModelError("pending_slot must be a Slot or null")
-        for name in ("last_success_at", "last_full_a_at", "last_full_b_at"):
+        for name in ("last_success_at", "last_full_a_at", "last_full_b_at", "attempt_started_at", "attempt_deadline_warned_at", "bootstrap_completed_at", "attempt_next_retry_at", "full_a_anchor_at"):
             value = getattr(self, name)
             if value is not None and (
                 not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
@@ -334,6 +369,12 @@ class SchedulerState:
                 value = getattr(self, name)
                 if value is not None and value > self.last_success_at:
                     raise ModelError(f"{name} cannot be later than last_success_at")
+        if not isinstance(self.full_prewarned_stages, tuple) or any(x not in {"6h", "3h", "15m"} for x in self.full_prewarned_stages):
+            raise ModelError("full_prewarned_stages must contain only 6h, 3h or 15m")
+        if self.last_attempt_failure_reason is not None and not isinstance(self.last_attempt_failure_reason, str):
+            raise ModelError("last_attempt_failure_reason must be text or null")
+        if not isinstance(self.attempt_failure_count, int) or isinstance(self.attempt_failure_count, bool) or self.attempt_failure_count < 0:
+            raise ModelError("attempt_failure_count must be a non-negative integer")
 
     def to_dict(self) -> dict[str, Any]:
         def iso(value: datetime | None) -> str | None:
@@ -344,22 +385,45 @@ class SchedulerState:
             "last_full_b_at": iso(self.last_full_b_at),
             "last_slot": self.last_slot.value,
             "pending_slot": self.pending_slot.value if self.pending_slot else None,
+            "attempt_started_at": iso(self.attempt_started_at),
+            "attempt_deadline_warned_at": iso(self.attempt_deadline_warned_at),
+            "full_prewarned_stages": list(self.full_prewarned_stages),
+            "bootstrap_completed_at": iso(self.bootstrap_completed_at),
+            "last_attempt_failure_reason": self.last_attempt_failure_reason,
+            "attempt_failure_count": self.attempt_failure_count,
+            "attempt_next_retry_at": iso(self.attempt_next_retry_at),
+            "full_a_anchor_at": iso(self.full_a_anchor_at),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
-        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot"}, "scheduler")
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot", "attempt_started_at", "attempt_deadline_warned_at", "full_prewarned_stages", "bootstrap_completed_at", "last_attempt_failure_reason", "attempt_failure_count", "attempt_next_retry_at", "full_a_anchor_at"}, "scheduler")
         try:
             last_slot = Slot(data.get("last_slot", "B"))
             pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
         except ValueError as exc:
             raise ModelError("invalid scheduler slot") from exc
+        stages = data.get("full_prewarned_stages", [])
+        if not isinstance(stages, list) or any(not isinstance(x, str) for x in stages):
+            raise ModelError("full_prewarned_stages must be a list of strings")
+        reason = data.get("last_attempt_failure_reason")
+        count = data.get("attempt_failure_count", 0)
+        if reason is not None and not isinstance(reason, str):
+            raise ModelError("last_attempt_failure_reason must be text or null")
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ModelError("attempt_failure_count must be a non-negative integer")
         return cls(
             _aware_datetime(data.get("last_success_at"), "last_success_at"),
             _aware_datetime(data.get("last_full_a_at"), "last_full_a_at"),
             _aware_datetime(data.get("last_full_b_at"), "last_full_b_at"),
-            last_slot,
-            pending,
+            last_slot, pending,
+            _aware_datetime(data.get("attempt_started_at"), "attempt_started_at"),
+            _aware_datetime(data.get("attempt_deadline_warned_at"), "attempt_deadline_warned_at"),
+            tuple(stages),
+            _aware_datetime(data.get("bootstrap_completed_at"), "bootstrap_completed_at"),
+            reason, count,
+            _aware_datetime(data.get("attempt_next_retry_at"), "attempt_next_retry_at"),
+            _aware_datetime(data.get("full_a_anchor_at"), "full_a_anchor_at"),
         )
 
 
@@ -407,6 +471,7 @@ class PersistentState:
     last_storage_alert_at: datetime | None = None
     last_full_backup_alert_at: datetime | None = None
     pending_settings_audit: PendingSettingsAudit | None = None
+    last_fallback_warning: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scheduler, SchedulerState):
@@ -415,6 +480,8 @@ class PersistentState:
             raise ModelError("transaction must be TransactionRecord or null")
         if self.pending_settings_audit is not None and not isinstance(self.pending_settings_audit, PendingSettingsAudit):
             raise ModelError("pending_settings_audit must be PendingSettingsAudit or null")
+        if self.last_fallback_warning is not None and not isinstance(self.last_fallback_warning, str):
+            raise ModelError("last_fallback_warning must be a string or null")
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
             raise ModelError("revision must be a non-negative integer")
 
@@ -427,12 +494,14 @@ class PersistentState:
             "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
             "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
             "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
+            "last_fallback_warning": self.last_fallback_warning,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
         _keys(data, {"schema_version", "revision", "scheduler", "transaction",
-                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit"}, "state")
+                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit",
+                     "last_fallback_warning"}, "state")
         if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
             raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
         revision = data.get("revision")
@@ -451,6 +520,7 @@ class PersistentState:
             last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
             last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
             pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
+            last_fallback_warning=data.get("last_fallback_warning"),
         )
 
 

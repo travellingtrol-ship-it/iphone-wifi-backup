@@ -420,3 +420,23 @@ def test_audit_directory_fsync_failure_is_classified_as_settings_audit_error(
     monkeypatch.setattr(audit_module.os, "fsync", fail_directory_sync)
     with pytest.raises(SettingsAuditError, match="sync settings audit directory"):
         audit.record_for_generation(generation)
+
+
+
+def test_audit_lookup_scans_only_latest_three_archives(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    for number in range(1, 5):
+        path = tmp_path / f"settings-changes-{number:08d}.jsonl"
+        path.write_text("malformed oldest archive" if number == 1 else "")
+    assert audit._read_log_records() == []
+
+
+def test_audit_rotation_retains_at_most_twelve_archives(tmp_path: Path) -> None:
+    audit = SettingsAudit(tmp_path)
+    audit.MAX_LOG_SEGMENT_BYTES = 1024
+    for number in range(1, 15):
+        (tmp_path / f"settings-changes-{number:08d}.jsonl").write_text("{}\n")
+    audit.log_path.write_text("x" * audit.MAX_LOG_SEGMENT_BYTES)
+    audit._append_log({"schema_version": 1, "generation_uuid": str(uuid4()), "changes": []})
+    archives = sorted(tmp_path.glob("settings-changes-*.jsonl"))
+    assert len(archives) == 12

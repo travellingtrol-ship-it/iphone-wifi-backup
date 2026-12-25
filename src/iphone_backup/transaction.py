@@ -26,8 +26,10 @@ from .models import (
     VerificationEvidence,
     VerificationLevel,
     WriterState,
+    RecoveryReason,
 )
 from .state_store import StateStore, StateStoreError
+from .verification import CompletionReceiptMissingError, has_payload_audit_evidence
 from .storage import (
     StorageGuard,
     StorageIdentityError,
@@ -36,6 +38,7 @@ from .storage import (
     ensure_directory,
     path_under_root,
     safe_remove_tree,
+    resolve_device_backup_path,
 )
 
 
@@ -56,13 +59,6 @@ def current_boot_id() -> str | None:
         return None
 
 
-_VERIFIED_LEVELS = {
-    VerificationLevel.ENCRYPTED_MANIFEST,
-    VerificationLevel.PAYLOAD_AUDIT,
-    VerificationLevel.PHYSICAL_RESTORE,
-}
-
-
 class TransactionManager:
     """Filesystem transaction engine driven by persisted phase and UUID evidence."""
 
@@ -73,12 +69,17 @@ class TransactionManager:
         storage_guard: StorageGuard,
         verification_runner: Callable[[Path, str], object],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        alert_on_fallback_warning: Callable[[str], None] | None = None,
     ):
         self.root = Path(root)
         self.state_store = state_store
         self.storage_guard = storage_guard
         self.verification_runner = verification_runner
         self.clock = clock
+        self.alert_on_fallback_warning = alert_on_fallback_warning
+        self._fallback_alerted_transactions: set[str] = set()
+        self._fallback_audit_memo: set[str] = set()
+        self.bootstrap_in_progress = False
 
     def _validate_storage(self) -> str:
         filesystem_type = self.storage_guard.validate()
@@ -114,8 +115,15 @@ class TransactionManager:
         return path_under_root(self.root, Path(value), allow_missing=not must_exist)
 
     def _staging_root(self, tx: TransactionRecord) -> Path:
-        """Return this transaction's private staging directory and enforce its layout."""
+        """Validate either the in-place slot directory or legacy private staging path."""
         candidate = self._path(tx.candidate_path)
+        active = self._path(tx.active_path)
+        if candidate == active:
+            relative = candidate.relative_to(self.root)
+            parts = relative.parts
+            if len(parts) != 2 or parts[0] not in {"Backup-A", "Backup-B"}:
+                raise TransactionError("in-place candidate must be the configured slot's device directory")
+            return candidate
         relative = candidate.relative_to(self.root)
         parts = relative.parts
         if (
@@ -165,8 +173,8 @@ class TransactionManager:
         if tx.verification.level is not VerificationLevel.NONE and marker.verification != tx.verification:
             self._operator(tx, f"candidate verification evidence changed at {path_value}")
         evidence = marker.verification
-        if evidence.level not in _VERIFIED_LEVELS or not evidence.manifest_ok:
-            self._operator(tx, f"candidate lacks encrypted-manifest verification at {path_value}")
+        if not has_payload_audit_evidence(evidence):
+            self._operator(tx, f"candidate lacks PAYLOAD_AUDIT verification at {path_value}")
         if require_durability and marker.durability is None:
             self._operator(tx, f"candidate has no recorded filesystem durability barrier at {path_value}")
         if tx.durability is not None and marker.durability != tx.durability:
@@ -177,16 +185,25 @@ class TransactionManager:
         marker = self._assert_candidate(tx, path_value)
         try:
             actual = self.verification_runner(self._path(path_value, must_exist=True), tx.device_udid)
+        except CompletionReceiptMissingError:
+            if (
+                tx.phase in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT)
+                and path_value == tx.candidate_path
+                and tx.candidate_path != tx.active_path
+                and tx.previous_uuid is not None
+                and self._exists(tx.active_path)
+                and not self._exists(tx.rollback_path)
+            ):
+                self._operator(tx, "staged candidate lacks completion receipt; swap not applied", recovery_reason=RecoveryReason.RECEIPT_MISSING_SWAP)
+            raise TransactionError("candidate verification could not be completed: completion receipt missing")
         except Exception as exc:
             raise TransactionError(f"candidate verification could not be completed: {exc}") from exc
         if not isinstance(actual, VerificationEvidence):
             self._operator(tx, "verification runner returned an invalid evidence object")
-        if actual.level not in _VERIFIED_LEVELS or not actual.manifest_ok:
-            self._operator(tx, "fresh encrypted-manifest verification failed")
+        if not has_payload_audit_evidence(actual):
+            self._operator(tx, "fresh PAYLOAD_AUDIT verification failed")
         if marker.verification.file_count is None or actual.file_count != marker.verification.file_count:
             self._operator(tx, "fresh verification file count differs from recorded candidate evidence")
-        if actual.level != marker.verification.level:
-            self._operator(tx, "fresh verification assurance level differs from recorded candidate evidence")
 
     def _assert_previous(self, tx: TransactionRecord, path_value: str) -> GenerationMarker:
         if tx.previous_uuid is None:
@@ -199,7 +216,7 @@ class TransactionManager:
             self._operator(tx, f"previous generation identity mismatch at {path_value}")
         if marker.device_udid != tx.device_udid:
             self._operator(tx, f"previous generation belongs to a different device at {path_value}")
-        if marker.verification.level not in _VERIFIED_LEVELS or not marker.verification.manifest_ok:
+        if not has_payload_audit_evidence(marker.verification):
             self._operator(tx, f"previous generation lacks required verification at {path_value}")
         if marker.durability is None:
             self._operator(tx, f"previous generation has no recorded durability barrier at {path_value}")
@@ -214,12 +231,77 @@ class TransactionManager:
             self._operator(tx, f"previous generation verification could not be completed at {path_value}: {exc}")
         if (
             not isinstance(actual, VerificationEvidence)
-            or actual.level not in _VERIFIED_LEVELS
-            or not actual.manifest_ok
+            or not has_payload_audit_evidence(actual)
             or actual.file_count != marker.verification.file_count
-            or actual.level != marker.verification.level
         ):
-            self._operator(tx, f"previous generation failed fresh encrypted-manifest verification at {path_value}")
+            self._operator(tx, f"previous generation failed fresh PAYLOAD_AUDIT verification at {path_value}")
+
+    def _verify_other_slot_fallback(self, tx: TransactionRecord) -> None:
+        """Verify the non-target slot; ordinary in-place writes require it to be accepted."""
+        if tx.transaction_id in self._fallback_audit_memo:
+            return
+        other_slot = Slot.B if tx.slot is Slot.A else Slot.A
+
+        def note_attention(reason: str) -> None:
+            if self.bootstrap_in_progress and "missing" in reason:
+                import logging
+                logging.getLogger("iphone_backup").info("bootstrap: non-target slot %s is not populated yet", other_slot.value)
+                self._fallback_audit_memo.add(tx.transaction_id)
+                return
+            message = f"non-target slot {other_slot.value} needs attention: {reason}"
+            self._persist(replace(tx, recovery_note=message, recovery_reason=RecoveryReason.FALLBACK_ATTENTION))
+            if self.alert_on_fallback_warning is not None and tx.transaction_id not in self._fallback_alerted_transactions:
+                self._fallback_alerted_transactions.add(tx.transaction_id)
+                try:
+                    self.alert_on_fallback_warning(message)
+                except Exception as exc:
+                    import logging
+                    logging.getLogger("iphone_backup").exception(
+                        "could not deliver fallback-warning alert: %s", exc
+                    )
+            raise TransactionError(
+                f"refusing to modify slot {tx.slot.value}: the other slot {other_slot.value} is not a verified accepted backup"
+            )
+
+        try:
+            other_slot_root = self.root / f"Backup-{other_slot.value}"
+            fallback_dir = resolve_device_backup_path(self.root, other_slot_root, tx.device_udid)
+            fallback_value = str(fallback_dir)
+        except Exception as exc:
+            note_attention(f"cannot resolve non-target slot path ({type(exc).__name__})")
+            return
+        try:
+            fallback_exists = self._exists(fallback_value)
+        except Exception as exc:
+            note_attention(f"cannot inspect non-target slot ({type(exc).__name__})")
+            return
+        if not fallback_exists:
+            note_attention(f"non-target fallback slot {other_slot.value} is missing")
+            return
+        try:
+            marker = self._marker(fallback_value)
+        except NeedsOperatorError as exc:
+            note_attention(f"non-target fallback slot {other_slot.value} has no valid generation marker: {exc}")
+            return
+        if marker.slot is not other_slot or marker.device_udid.casefold() != tx.device_udid.casefold() or not has_payload_audit_evidence(marker.verification) or marker.durability is None:
+            note_attention(f"non-target fallback slot {other_slot.value} is not recorded as PAYLOAD_AUDIT restore-ready")
+            return
+        try:
+            actual = self.verification_runner(self._path(fallback_value, must_exist=True), tx.device_udid)
+        except Exception as exc:
+            note_attention(f"non-target fallback slot {other_slot.value} failed full payload verification: {exc}")
+            return
+        if not isinstance(actual, VerificationEvidence) or not has_payload_audit_evidence(actual) or actual.file_count != marker.verification.file_count:
+            note_attention(f"non-target fallback slot {other_slot.value} failed PAYLOAD_AUDIT verification")
+            return
+        self._fallback_audit_memo.add(tx.transaction_id)
+        warning = self.state_store.load().last_fallback_warning
+        if warning is not None and warning.startswith(f"non-target slot {other_slot.value} "):
+            self.state_store.update(lambda state: replace(state, last_fallback_warning=None), clear_fallback_warning=True)
+        current = self._tx()
+        if current.recovery_reason is RecoveryReason.FALLBACK_ATTENTION:
+            self._persist(replace(current, recovery_note=None, recovery_reason=RecoveryReason.NONE))
+        return
 
     def _persist(self, tx: TransactionRecord, *, scheduler: SchedulerState | None = None) -> None:
         def transform(state: PersistentState) -> PersistentState:
@@ -232,6 +314,7 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else state.last_fallback_warning),
             )
         try:
             self.state_store.update(transform)
@@ -240,7 +323,10 @@ class TransactionManager:
 
     def _phase(self, tx: TransactionRecord, phase: TransactionPhase) -> TransactionRecord:
         updated = replace(
-            tx, phase=phase, recovery_note=None, operator_resume_phase=None
+            tx, phase=phase,
+            recovery_note=(tx.recovery_note if tx.recovery_reason in (RecoveryReason.FALLBACK_ATTENTION, RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS) else None),
+            recovery_reason=(tx.recovery_reason if tx.recovery_reason in (RecoveryReason.FALLBACK_ATTENTION, RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS) else RecoveryReason.NONE),
+            operator_resume_phase=None
         )
         self._persist(updated)
         return updated
@@ -266,12 +352,13 @@ class TransactionManager:
                 os.close(parent_fd)
         self._validate_storage()
 
-    def _operator(self, tx: TransactionRecord, reason: str) -> None:
+    def _operator(self, tx: TransactionRecord, reason: str, *, recovery_reason: RecoveryReason = RecoveryReason.NONE) -> None:
         resume_phase = tx.operator_resume_phase or tx.phase
         updated = replace(
             tx,
             phase=TransactionPhase.NEEDS_OPERATOR,
             recovery_note=reason[:1000],
+            recovery_reason=recovery_reason,
             operator_resume_phase=(
                 resume_phase if resume_phase is not TransactionPhase.NEEDS_OPERATOR else None
             ),
@@ -295,20 +382,39 @@ class TransactionManager:
             raise TransactionError("new transaction must begin in PREPARING")
         if tx.writer_state is not WriterState.NOT_STARTED or tx.writer_pgid is not None:
             raise TransactionError("new transactions must begin before the backup writer starts")
+        in_place = tx.candidate_path == tx.active_path
         self._staging_root(tx)
         if self.state_store.load().transaction is not None:
             raise TransactionError("another transaction is already active")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
-        if self._exists(tx.candidate_path):
-            raise TransactionError("candidate path already exists before PREPARING")
-        if self._exists(tx.active_path):
-            if tx.previous_uuid is None:
-                raise TransactionError("active generation exists but transaction has no previous UUID")
-            self._assert_previous(tx, tx.active_path)
-        elif tx.previous_uuid is not None:
-            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        if in_place:
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    if not tx.full_backup:
+                        raise TransactionError("damaged target predecessor requires a full replacement")
+                    warning = (
+                        f"target predecessor in slot {tx.slot.value} is not accepted; "
+                        "the slot is work in progress and will be replaced by a full backup"
+                    )
+                    tx = replace(
+                        tx, recovery_note=warning,
+                        recovery_reason=RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+                    )
+                else:
+                    self._assert_previous(tx, tx.active_path)
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
+        else:
+            if self._exists(tx.candidate_path):
+                raise TransactionError("candidate path already exists before PREPARING")
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    raise TransactionError("active generation exists but transaction has no previous UUID")
+                self._assert_previous(tx, tx.active_path)
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
             if self._exists(value):
                 raise TransactionError(f"transaction destination already exists: {value}")
@@ -321,6 +427,7 @@ class TransactionManager:
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
                 )
             )
         except StateStoreError as exc:
@@ -387,37 +494,68 @@ class TransactionManager:
         self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
 
     def abort_preparing(self, *, writer_stopped: bool) -> str:
-        """Remove only this transaction's incomplete staging tree after writer exit is proven."""
+        """Leave an interrupted in-place target as unaccepted WIP; clean only legacy staging."""
         if not writer_stopped:
-            raise TransactionError("staging cleanup requires confirmed writer exit and reaping")
+            raise TransactionError("WIP cleanup requires confirmed writer exit and reaping")
         self._validate_storage()
         tx = self._tx()
-        if tx.phase is not TransactionPhase.PREPARING:
-            raise TransactionError("only a PREPARING transaction can be aborted this way")
+        in_place = tx.candidate_path == tx.active_path
+        allowed = {TransactionPhase.PREPARING}
+        if in_place:
+            allowed.update({
+                TransactionPhase.CANDIDATE_READY,
+                TransactionPhase.SWAP_INTENT,
+                TransactionPhase.NEW_INSTALLED,
+                TransactionPhase.INSTALLED_VERIFIED,
+            })
+        if tx.phase not in allowed:
+            raise TransactionError("transaction phase cannot be abandoned before commit")
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
-            raise TransactionError("staging cleanup requires a persisted STOPPED writer state")
-        staging_root = self._staging_root(tx)
-        marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
-        try:
-            marker_path.lstat()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise TransactionError(
-                f"cannot establish marker absence before staging cleanup: {exc}"
-            ) from exc
+            raise TransactionError("WIP cleanup requires a persisted STOPPED writer state")
+        candidate = self._path(tx.candidate_path)
+        if in_place:
+            # PREPARING is persisted before fallback verification. If the writer
+            # never started, preserve any old acceptance metadata byte-for-byte.
+            # Once the writer has been started/stopped, the target is WIP and its
+            # receipt/marker must be absent regardless of how far it progressed.
+            if tx.writer_state is not WriterState.NOT_STARTED and self._exists(tx.active_path):
+                directory_fd = os.open(
+                    candidate,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                try:
+                    for name in (MARKER_NAME, ".backup-complete.json"):
+                        try:
+                            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            raise NeedsOperatorError(f"refusing to clear unsafe WIP metadata: {name}")
+                        os.unlink(name, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         else:
-            raise TransactionError(
-                "marked candidate must be preserved for restartable registration recovery"
-            )
-        # Remove only this transaction's private staging directory. Never infer
-        # the cleanup target from an arbitrary candidate parent supplied in state.
-        safe_remove_tree(self.root, staging_root)
+            marker_path = candidate / MARKER_NAME
+            try:
+                marker_path.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise TransactionError(
+                    f"cannot establish marker absence before staging cleanup: {exc}"
+                ) from exc
+            else:
+                raise TransactionError(
+                    "marked candidate must be preserved for restartable registration recovery"
+                )
+            safe_remove_tree(self.root, self._staging_root(tx))
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
             if current is None or current.transaction_id != tx.transaction_id:
-                raise TransactionError("transaction changed while aborting PREPARING")
+                raise TransactionError("transaction changed while aborting WIP")
             return PersistentState(
                 revision=state.revision,
                 scheduler=replace(state.scheduler, pending_slot=tx.slot),
@@ -425,10 +563,13 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
+        self._fallback_alerted_transactions.discard(tx.transaction_id)
+        self._fallback_audit_memo.discard(tx.transaction_id)
         return "aborted"
-
+    
     def register_candidate(self, tx: TransactionRecord) -> None:
         """Register a closed, marked and verified candidate before any slot rename."""
         self._validate_storage()
@@ -446,14 +587,26 @@ class TransactionManager:
         candidate_marker = self._assert_candidate(
             tx, tx.candidate_path, require_durability=False
         )
-        if self._exists(tx.active_path):
-            if tx.previous_uuid is None:
-                raise TransactionError("active generation exists but transaction has no previous UUID")
-            previous_marker = self._assert_previous(tx, tx.active_path)
-            if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
-                raise TransactionError("candidate and previous generation device identities differ")
-        elif tx.previous_uuid is not None:
-            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        in_place = tx.candidate_path == tx.active_path
+        if not in_place:
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    if not tx.full_backup:
+                        raise TransactionError("damaged target predecessor requires a full replacement")
+                    warning = f"target predecessor in slot {tx.slot.value} could not be adopted; installing a full replacement"
+                    tx = replace(
+                        tx, recovery_note=warning,
+                        recovery_reason=RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+                    )
+                    self._persist(tx)
+                    if self.alert_on_fallback_warning is not None:
+                        self.alert_on_fallback_warning(warning)
+                else:
+                    previous_marker = self._assert_previous(tx, tx.active_path)
+                    if previous_marker.device_udid.casefold() != candidate_marker.device_udid.casefold():
+                        raise TransactionError("candidate and previous generation device identities differ")
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
             if self._exists(value):
                 raise TransactionError(f"transaction destination already exists: {value}")
@@ -476,12 +629,23 @@ class TransactionManager:
         self._validate_storage()
         candidate_marker = self._assert_candidate(tx, tx.candidate_path, require_durability=True)
         self._verify_candidate(tx, tx.candidate_path)
+        if tx.previous_uuid is not None and not in_place:
+            # The staged-copy transaction still retains the target predecessor.
+            self._verify_previous_generation(tx, tx.active_path)
+        self._verify_other_slot_fallback(tx)
+        # The fallback helper persists attention notes; refresh the transaction
+        # before carrying that note into candidate registration.
+        tx = self._tx()
+        keep_warning = tx.recovery_reason in (
+            RecoveryReason.FALLBACK_ATTENTION,
+            RecoveryReason.TARGET_PREDECESSOR_WORK_IN_PROGRESS,
+        )
+        warning_note = tx.recovery_note if keep_warning else None
+        warning_reason = tx.recovery_reason if keep_warning else RecoveryReason.NONE
         ready = replace(
-            tx,
-            phase=TransactionPhase.CANDIDATE_READY,
-            recovery_note=None,
-            verification=candidate_marker.verification,
-            durability=durability,
+            tx, phase=TransactionPhase.CANDIDATE_READY, recovery_note=warning_note,
+            recovery_reason=warning_reason,
+            verification=candidate_marker.verification, durability=durability,
         )
         try:
             self.state_store.update(
@@ -492,10 +656,17 @@ class TransactionManager:
                     last_storage_alert_at=state.last_storage_alert_at,
                     last_full_backup_alert_at=state.last_full_backup_alert_at,
                     pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
                 )
             )
         except StateStoreError as exc:
             raise TransactionError(f"cannot register candidate: {exc}") from exc
+
+    def verify_other_slot_fallback_before_write(self, tx: TransactionRecord) -> None:
+        """Require the non-target accepted backup before any in-place target mutation."""
+        if tx.candidate_path != tx.active_path:
+            raise TransactionError("pre-write fallback check is reserved for in-place transactions")
+        self._verify_other_slot_fallback(tx)
 
     def promote(self) -> str:
         """Promote a registered candidate, commit scheduler credit, then retire old data."""
@@ -532,6 +703,131 @@ class TransactionManager:
         }
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
             raise NeedsOperatorError("writer process-group exit is not confirmed")
+        if action == "abandon-unapplied-swap":
+            if resume_phase not in (TransactionPhase.CANDIDATE_READY, TransactionPhase.SWAP_INTENT) or tx.recovery_reason not in (
+                RecoveryReason.RECEIPT_MISSING_SWAP,
+                RecoveryReason.ABANDONMENT_IN_PROGRESS,
+            ):
+                raise TransactionError("abandon-unapplied-swap is only permitted for a receipt-less unapplied swap")
+            if tx.previous_uuid is None:
+                raise NeedsOperatorError("unapplied swap has no recorded active predecessor")
+            if not self._exists(tx.active_path) or self._exists(tx.rollback_path):
+                raise NeedsOperatorError("active predecessor is missing or swap state is ambiguous; refusing to abandon")
+            try:
+                self._verify_previous_generation(tx, tx.active_path)
+            except NeedsOperatorError:
+                # Preserve the original receipt-less diagnosis so this explicit
+                # abandonment action remains retryable after a transient audit failure.
+                latest = self._tx()
+                if latest.recovery_reason is not tx.recovery_reason or latest.recovery_note != tx.recovery_note:
+                    self._persist(replace(
+                        latest,
+                        recovery_note=tx.recovery_note,
+                        recovery_reason=tx.recovery_reason,
+                    ))
+                raise
+            intent = replace(
+                tx,
+                phase=TransactionPhase.NEEDS_OPERATOR,
+                operator_resume_phase=resume_phase,
+                recovery_note="abandonment in progress",
+                recovery_reason=RecoveryReason.ABANDONMENT_IN_PROGRESS,
+            )
+            self._persist(intent)
+            candidate_path = Path(intent.candidate_path)
+            if self._exists(intent.candidate_path):
+                marker_path = candidate_path / MARKER_NAME
+                marker_present = self._exists(str(marker_path))
+                if marker_present:
+                    self._assert_candidate(intent, intent.candidate_path)
+                else:
+                    with os.scandir(candidate_path) as iterator:
+                        remaining = next(iterator, None)
+                    if remaining is not None:
+                        raise NeedsOperatorError(
+                            "markerless candidate still contains data; refusing to abandon"
+                        )
+                self._delete_generation_tree(candidate_path, intent.candidate_uuid, intent.slot)
+            else:
+                if candidate_path.parent.exists():
+                    try:
+                        parent_fd = self._open_parent_for_generation(candidate_path.parent)
+                    except (OSError, StorageOperationError) as exc:
+                        raise NeedsOperatorError(f"cannot confirm absent candidate parent durability: {exc}") from exc
+                    try:
+                        os.fsync(parent_fd)
+                    except OSError as exc:
+                        raise NeedsOperatorError(f"cannot durably sync absent candidate parent: {exc}") from exc
+                    finally:
+                        os.close(parent_fd)
+            self.state_store.update(lambda state: PersistentState(
+                revision=state.revision, scheduler=state.scheduler, transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
+            ))
+            self._fallback_alerted_transactions.discard(tx.transaction_id)
+            self._fallback_audit_memo.discard(tx.transaction_id)
+            return "unapplied-swap-abandoned"
+
+        if action == "abandon-in-place-wip":
+            if (
+                resume_phase is not TransactionPhase.INSTALLED_VERIFIED
+                or tx.candidate_path != tx.active_path
+                or tx.recovery_reason not in (
+                    RecoveryReason.IN_PLACE_VERIFICATION_FAILED,
+                    RecoveryReason.ABANDONMENT_IN_PROGRESS,
+                )
+            ):
+                raise TransactionError(
+                    "abandon-in-place-wip is only permitted for an unverified in-place target at INSTALLED_VERIFIED"
+                )
+            if not self._exists(tx.active_path):
+                raise NeedsOperatorError("in-place WIP target is missing; refusing to abandon")
+            intent = replace(
+                tx,
+                recovery_note="in-place WIP abandonment in progress",
+                recovery_reason=RecoveryReason.ABANDONMENT_IN_PROGRESS,
+            )
+            self._persist(intent)
+            target = self._path(intent.active_path, must_exist=True)
+            directory_fd = os.open(
+                target,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                for name in (MARKER_NAME, ".backup-complete.json"):
+                    try:
+                        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise NeedsOperatorError(
+                            f"refusing to clear unsafe in-place WIP metadata: {name}"
+                        )
+                    os.unlink(name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            except OSError as exc:
+                raise NeedsOperatorError(
+                    f"could not durably clear in-place WIP acceptance metadata: {exc}"
+                ) from exc
+            finally:
+                os.close(directory_fd)
+            self.state_store.update(lambda state: PersistentState(
+                revision=state.revision,
+                scheduler=replace(state.scheduler, pending_slot=intent.slot),
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
+            ))
+            self._fallback_alerted_transactions.discard(intent.transaction_id)
+            self._fallback_audit_memo.discard(intent.transaction_id)
+            return "in-place-wip-abandoned"
+
         if action == "resume":
             if resume_phase not in post_commit_phases:
                 raise TransactionError("forward resume is only permitted for a committed transaction")
@@ -548,6 +844,24 @@ class TransactionManager:
         if action == "rollback":
             if resume_phase in post_commit_phases:
                 raise TransactionError("a committed generation cannot be rolled back")
+            if tx.candidate_path == tx.active_path:
+                # The target predecessor was intentionally overwritten in place.
+                # The other slot is the recovery point; discard only acceptance
+                # metadata and leave the target as WIP for a later full retry.
+                self._verify_other_slot_fallback(tx)
+                preparing = replace(
+                    tx,
+                    phase=TransactionPhase.PREPARING,
+                    recovery_note=None,
+                    recovery_reason=RecoveryReason.NONE,
+                    operator_resume_phase=None,
+                )
+                self._persist(preparing)
+                return self.abort_preparing(writer_stopped=True)
+            if tx.recovery_reason is RecoveryReason.ABANDONMENT_IN_PROGRESS and not self._exists(tx.candidate_path):
+                raise NeedsOperatorError(
+                    "Abandonment is already in progress; re-run resolve with action abandon-unapplied-swap to finish safely before attempting any rollback."
+                )
             if tx.previous_uuid is None:
                 raise NeedsOperatorError("no previous generation exists to restore safely")
             previous_locations = []
@@ -578,9 +892,27 @@ class TransactionManager:
     def recover(self) -> str:
         """Resume the one persisted transaction from observed UUIDs and its phase."""
         self._validate_storage()
-        tx = self.state_store.load().transaction
+        state = self.state_store.load()
+        tx = state.transaction
         if tx is None:
             return "idle"
+        # The first bootstrap Full A is the sole case allowed to start without
+        # an accepted fallback. Reconstruct that exception after a process
+        # restart from the persisted scheduler state and transaction identity.
+        if (
+            tx.phase in {
+                TransactionPhase.PREPARING,
+                TransactionPhase.CANDIDATE_READY,
+                TransactionPhase.SWAP_INTENT,
+                TransactionPhase.INSTALLED_VERIFIED,
+                TransactionPhase.NEW_INSTALLED,
+            }
+            and tx.slot is Slot.A
+            and tx.full_backup
+            and state.scheduler.bootstrap_completed_at is None
+            and state.scheduler.last_success_at is None
+        ):
+            self.bootstrap_in_progress = True
         if tx.phase is TransactionPhase.NEEDS_OPERATOR:
             raise NeedsOperatorError(tx.recovery_note or "transaction requires operator resolution")
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
@@ -620,6 +952,27 @@ class TransactionManager:
             except OSError as exc:
                 self._operator(tx, f"candidate marker presence is ambiguous: {exc}")
             if marker_exists:
+                if tx.candidate_path == tx.active_path:
+                    # An in-place PREPARING journal points at the predecessor
+                    # directory until a new candidate marker with this transaction
+                    # identity is published. Do not mistake the predecessor marker
+                    # for completed writer output when startup never occurred.
+                    try:
+                        observed = self._marker(tx.candidate_path)
+                    except NeedsOperatorError:
+                        raise
+                    is_candidate_marker = (
+                        observed.generation_uuid == tx.candidate_uuid
+                        and observed.transaction_id == tx.transaction_id
+                        and observed.slot is tx.slot
+                    )
+                    if not is_candidate_marker:
+                        if tx.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
+                            self.abort_preparing(writer_stopped=True)
+                            return "aborted"
+                        self._operator(tx, "in-place marker does not match the candidate transaction")
+                    if tx.writer_state is WriterState.NOT_STARTED:
+                        self._operator(tx, "candidate marker exists although the writer was never started")
                 if tx.writer_state is not WriterState.STOPPED:
                     self._operator(tx, "candidate marker exists without persisted writer-stop confirmation")
                 self._assert_candidate(tx, tx.candidate_path, require_durability=False)
@@ -652,7 +1005,19 @@ class TransactionManager:
 
     def _continue_forward(self, tx: TransactionRecord) -> str:
         while True:
+            in_place = tx.candidate_path == tx.active_path
+            if in_place and tx.phase is TransactionPhase.SWAP_INTENT:
+                self._verify_other_slot_fallback(tx)
+                self._verify_candidate(tx, tx.active_path)
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
+            if in_place and tx.phase is TransactionPhase.OLD_PARKED:
+                tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
+                continue
             if tx.phase is TransactionPhase.SWAP_INTENT:
+                # Legacy staged transactions protect their predecessor through
+                # the rollback path; the peer-slot fallback gate is in-place only.
+                tx = self._tx()
                 active = self._exists(tx.active_path)
                 staged = self._exists(tx.candidate_path)
                 parked = self._exists(tx.rollback_path)
@@ -680,12 +1045,17 @@ class TransactionManager:
                     else:
                         self._operator(tx, "ambiguous paths at SWAP_INTENT")
                 elif active or parked:
-                    if active and not staged:
+                    if active and staged and not parked and tx.full_backup and tx.previous_uuid is None:
+                        ensure_directory(self.root, Path(tx.quarantine_path).parent)
+                        durable_rename(self.root, Path(tx.active_path), Path(tx.quarantine_path))
+                        active = False
+                    elif active and not staged:
                         self._assert_candidate(tx, tx.active_path)
                         self._sync_visible_rename(tx.candidate_path, tx.active_path)
                         tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                         continue
-                    self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
+                    else:
+                        self._operator(tx, "unexpected active or rollback path at initial SWAP_INTENT")
                 tx = self._phase(tx, TransactionPhase.OLD_PARKED)
                 continue
 
@@ -708,9 +1078,9 @@ class TransactionManager:
 
             if tx.phase is TransactionPhase.NEW_INSTALLED:
                 self._assert_candidate(tx, tx.active_path)
-                if tx.previous_uuid is not None:
+                if tx.previous_uuid is not None and not in_place:
                     self._assert_previous(tx, tx.rollback_path)
-                elif self._exists(tx.rollback_path):
+                elif not in_place and self._exists(tx.rollback_path):
                     self._operator(tx, "unexpected rollback generation for first backup")
                 tx = self._phase(tx, TransactionPhase.INSTALLED_VERIFIED)
                 continue
@@ -721,6 +1091,12 @@ class TransactionManager:
                 try:
                     self._verify_candidate(tx, tx.active_path)
                 except TransactionError as candidate_error:
+                    if in_place:
+                        self._operator(
+                            tx,
+                            f"in-place target remains work in progress after verification failure: {candidate_error}",
+                            recovery_reason=RecoveryReason.IN_PLACE_VERIFICATION_FAILED,
+                        )
                     if tx.previous_uuid is None:
                         self._operator(
                             tx,
@@ -737,8 +1113,11 @@ class TransactionManager:
                     # previous generation that has just passed fresh verification.
                     tx = self._phase(tx, TransactionPhase.ROLLBACK_INTENT)
                     return self._continue_rollback(tx)
-                if tx.previous_uuid is not None:
+                if tx.previous_uuid is not None and not in_place:
                     self._verify_previous_generation(tx, tx.rollback_path)
+                if in_place:
+                    self._verify_other_slot_fallback(tx)
+                tx = self._tx()
                 now = self.clock()
                 if now.tzinfo is None or now.utcoffset() is None:
                     raise TransactionError("transaction clock must return a timezone-aware timestamp")
@@ -763,26 +1142,38 @@ class TransactionManager:
                             scheduler.last_full_b_at,
                         ) if value is not None
                     )
+                    full_a = max(value for value in (now, scheduler.last_full_a_at) if value is not None) if tx.full_backup and tx.slot is Slot.A else scheduler.last_full_a_at
+                    full_b = max(value for value in (now, scheduler.last_full_b_at) if value is not None) if tx.full_backup and tx.slot is Slot.B else scheduler.last_full_b_at
+                    full_a_anchor = (
+                        scheduler.full_a_anchor_at or scheduler.last_full_a_at or scheduler_time
+                        if tx.full_backup and tx.slot is Slot.A
+                        else scheduler.full_a_anchor_at
+                    )
                     scheduler = replace(
                         scheduler,
                         last_success_at=scheduler_time,
                         last_slot=tx.slot,
-                        last_full_a_at=(
-                            max(value for value in (now, scheduler.last_full_a_at) if value is not None)
-                            if tx.full_backup and tx.slot is Slot.A
-                            else scheduler.last_full_a_at
-                        ),
-                        last_full_b_at=(
-                            max(value for value in (now, scheduler.last_full_b_at) if value is not None)
-                            if tx.full_backup and tx.slot is Slot.B
-                            else scheduler.last_full_b_at
-                        ),
+                        last_full_a_at=full_a,
+                        last_full_b_at=full_b,
+                        full_a_anchor_at=full_a_anchor,
                         pending_slot=None if scheduler.pending_slot is tx.slot else scheduler.pending_slot,
+                        attempt_started_at=None,
+                        attempt_deadline_warned_at=None,
+                        full_prewarned_stages=(),
+                        last_attempt_failure_reason=None,
+                        attempt_failure_count=0,
+                        attempt_next_retry_at=None,
+                        bootstrap_completed_at=(scheduler.bootstrap_completed_at or scheduler_time) if full_a is not None and full_b is not None else scheduler.bootstrap_completed_at,
                     )
                     return PersistentState(
                         revision=state.revision,
                         scheduler=scheduler,
-                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None),
+                        transaction=replace(
+                            tx,
+                            phase=TransactionPhase.COMMITTED,
+                            recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None),
+                            recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE),
+                        ),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=PendingSettingsAudit(
@@ -791,9 +1182,10 @@ class TransactionManager:
                             device_udid=tx.device_udid,
                             captured_at=now,
                         ),
+                        last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(commit)
-                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=None)
+                tx = replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None), recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE))
                 return self._continue_retirement(tx)
 
             if tx.phase in {
@@ -808,6 +1200,13 @@ class TransactionManager:
 
     def _continue_retirement(self, tx: TransactionRecord) -> str:
         self._validate_storage()
+        if tx.candidate_path == tx.active_path:
+            self._verify_candidate(tx, tx.active_path)
+            if tx.phase in (TransactionPhase.COMMITTED, TransactionPhase.RETIRE_INTENT, TransactionPhase.RETIRING):
+                tx = self._phase(tx, TransactionPhase.DONE)
+            if tx.phase is TransactionPhase.DONE:
+                return self._clear_done(tx)
+            raise TransactionError(f"cannot finish in-place transaction from {tx.phase.value}")
         try:
             self._verify_candidate(tx, tx.active_path)
         except NeedsOperatorError:
@@ -1081,6 +1480,7 @@ class TransactionManager:
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=state.pending_settings_audit,
+                        last_fallback_warning=state.last_fallback_warning,
                     )
                 self.state_store.update(finish_rollback)
                 tx = replace(tx, phase=TransactionPhase.ROLLED_BACK, recovery_note=None)
@@ -1104,6 +1504,9 @@ class TransactionManager:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+            last_fallback_warning=state.last_fallback_warning,
             )
         self.state_store.update(clear)
+        self._fallback_alerted_transactions.discard(tx.transaction_id)
+        self._fallback_audit_memo.discard(tx.transaction_id)
         return "rolled_back" if tx.phase is TransactionPhase.ROLLED_BACK else "committed"

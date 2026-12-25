@@ -151,6 +151,7 @@ class SettingsAudit:
         return filter_settings_inventory(data["entries"])
 
     MAX_LOG_SEGMENT_BYTES = 32 * 1024 * 1024
+    MAX_ARCHIVE_SEGMENTS = 12
 
     def _append_log(self, record: dict) -> None:
         parent_fd = -1
@@ -192,6 +193,17 @@ class SettingsAudit:
                         src_dir_fd=parent_fd,
                         dst_dir_fd=parent_fd,
                     )
+                    os.fsync(parent_fd)
+                    archives = []
+                    for name in os.listdir(parent_fd):
+                        match = re.fullmatch(r"settings-changes-(\d{8})\.jsonl", name)
+                        if match:
+                            archives.append((int(match.group(1)), name))
+                    for _number, old_name in sorted(archives)[:-self.MAX_ARCHIVE_SEGMENTS]:
+                        old_info = os.stat(old_name, dir_fd=parent_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(old_info.st_mode) or old_info.st_nlink != 1:
+                            raise SettingsAuditError("old settings audit segment is unsafe; refusing retention cleanup")
+                        os.unlink(old_name, dir_fd=parent_fd)
                     os.fsync(parent_fd)
                 current_info = None
                 current_size = 0
@@ -247,7 +259,10 @@ class SettingsAudit:
                 if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                     raise SettingsAuditError(f"settings audit segment changed while opening: {name}")
                 raw = stream.read(self.MAX_LOG_SEGMENT_BYTES + 1)
-                os.fsync(stream.fileno())
+                if repair_tail:
+                    # Only the live append log may need a durability retry.
+                    # Archived segments were fsynced before atomic rotation.
+                    os.fsync(stream.fileno())
         except SettingsAuditError:
             raise
         except OSError as exc:
@@ -303,7 +318,7 @@ class SettingsAudit:
                 if match:
                     archives.append((int(match.group(1)), name))
             records: list[dict] = []
-            for _, name in sorted(archives):
+            for _, name in sorted(archives)[-3:]:
                 records.extend(self._read_log_file(parent_fd, name, repair_tail=False))
             records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
             # Re-establish directory-entry durability as well: an earlier
@@ -387,7 +402,7 @@ class SettingsAudit:
         # A legacy oversized complete record must not make every later backup
         # unrecoverable. Keep the last known-good snapshot; the next capture
         # can compare against it and publish a bounded replacement.
-        if len(snapshot_payload) > 8 * 1024 * 1024:
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024:
             return
         try:
             atomic_write_json(self.snapshot_path, snapshot_document, mode=0o600)
@@ -496,10 +511,10 @@ class SettingsAudit:
         record_payload = (
             json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
-        if len(snapshot_payload) > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
+        if len(snapshot_payload) + 1 > 8 * 1024 * 1024 or len(record_payload) > self.MAX_LOG_SEGMENT_BYTES:
             reason = (
                 "settings snapshot exceeds the 8 MiB limit"
-                if len(snapshot_payload) > 8 * 1024 * 1024
+                if len(snapshot_payload) + 1 > 8 * 1024 * 1024
                 else "settings audit record exceeds the 32 MiB segment limit"
             )
             # Supplemental audit is explicitly incomplete, not a blocker for

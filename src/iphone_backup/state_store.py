@@ -252,6 +252,7 @@ class StateStore:
                 last_storage_alert_at=state.last_storage_alert_at,
                 last_full_backup_alert_at=state.last_full_backup_alert_at,
                 pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
             )
             self._check_encoded_size(updated)
             try:
@@ -260,13 +261,31 @@ class StateStore:
                 raise StateStoreError(f"durable state write failed: {exc}") from exc
             return updated
 
-    def update(self, transform: Callable[[PersistentState], PersistentState]) -> PersistentState:
-        """Apply one read/modify/write operation while holding the exclusive lock."""
+    def update(
+        self,
+        transform: Callable[[PersistentState], PersistentState],
+        *,
+        clear_fallback_warning: bool = False,
+    ) -> PersistentState:
+        """Apply one read/modify/write operation while holding the exclusive lock.
+
+        clear_fallback_warning=False (default): a transform returning
+        last_fallback_warning=None KEEPS the current warning, so a transform
+        that rebuilds PersistentState and forgets the field cannot silently
+        drop the warning.
+        clear_fallback_warning=True: explicit clear; the transform's None
+        clears the warning."""
         with self._lock(exclusive=True):
             current = self._read_unlocked() or PersistentState()
             proposed = transform(current)
             if not isinstance(proposed, PersistentState):
                 raise TypeError("state transform must return PersistentState")
+            if clear_fallback_warning:
+                fallback_warning = proposed.last_fallback_warning
+            elif proposed.last_fallback_warning is not None:
+                fallback_warning = proposed.last_fallback_warning
+            else:
+                fallback_warning = current.last_fallback_warning
             updated = PersistentState(
                 revision=current.revision + 1,
                 scheduler=proposed.scheduler,
@@ -274,6 +293,7 @@ class StateStore:
                 last_storage_alert_at=proposed.last_storage_alert_at,
                 last_full_backup_alert_at=proposed.last_full_backup_alert_at,
                 pending_settings_audit=proposed.pending_settings_audit,
+                last_fallback_warning=fallback_warning,
             )
             self._check_encoded_size(updated)
             try:
