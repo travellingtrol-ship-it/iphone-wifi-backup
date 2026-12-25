@@ -140,6 +140,15 @@ def plan_next_backup(
     if b_due_at is not None and now >= b_due_at:
         return BackupPlan(Slot.B, True, True, b_due_at, "Full B due five days after Full A")
     if due_at is not None and now < due_at:
+        future_fulls = []
+        if a_due_at is not None and a_due_at > now:
+            future_fulls.append((a_due_at, Slot.A, "fixed-grid quarterly Full A scheduled"))
+        if b_due_at is not None and b_due_at > now:
+            future_fulls.append((b_due_at, Slot.B, "Full B scheduled five days after Full A"))
+        if future_fulls:
+            full_due, full_slot, reason = min(future_fulls, key=lambda item: (item[0], 0 if item[1] is Slot.A else 1))
+            if full_due <= due_at:
+                return BackupPlan(full_slot, False, True, full_due, reason)
         return BackupPlan(next_slot(state), False, False, due_at, "backup interval has not elapsed")
     return BackupPlan(
         slot=next_slot(state),
