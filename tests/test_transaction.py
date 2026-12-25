@@ -1439,7 +1439,11 @@ def test_fallback_warning_survives_phase_changes_and_journal_clear(tmp_path: Pat
     manager, store, _root, tx = setup_transaction(tmp_path)
     current = store.load().transaction
     assert current is not None
-    warned = replace(current, recovery_note="non-target slot B needs attention: damaged")
+    warned = replace(
+        current,
+        recovery_note="non-target slot B needs attention: damaged",
+        recovery_reason=RecoveryReason.FALLBACK_ATTENTION,
+    )
     manager._persist(warned)
     state = store.load()
     assert state.last_fallback_warning == warned.recovery_note
@@ -1473,7 +1477,11 @@ def test_fallback_warning_is_carried_into_candidate_ready(tmp_path: Path, monkey
     preparing = store.load().transaction
     assert preparing is not None and preparing.phase is TransactionPhase.PREPARING
     def warn(_tx):
-        manager._persist(replace(_tx, recovery_note="non-target slot B needs attention: ambiguous layout"))
+        manager._persist(replace(
+            _tx,
+            recovery_note="non-target slot B needs attention: ambiguous layout",
+            recovery_reason=RecoveryReason.FALLBACK_ATTENTION,
+        ))
     monkeypatch.setattr(manager, "_verify_other_slot_fallback", warn)
     manager.register_candidate(preparing)
     ready = store.load().transaction
@@ -1627,7 +1635,11 @@ def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_p
 def test_successful_fallback_recheck_clears_warning_across_next_phase_change(tmp_path: Path) -> None:
     manager,store,_root,_tx=setup_transaction(tmp_path)
     current=store.load().transaction; assert current is not None
-    manager._persist(replace(current,recovery_note="non-target slot B needs attention: stale warning"))
+    manager._persist(replace(
+        current,
+        recovery_note="non-target slot B needs attention: stale warning",
+        recovery_reason=RecoveryReason.FALLBACK_ATTENTION,
+    ))
     manager._fallback_audit_memo.discard(current.transaction_id)
     manager._verify_other_slot_fallback(store.load().transaction)
     assert store.load().last_fallback_warning is None
