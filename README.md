@@ -17,7 +17,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 - Ordinary backups are incremental; the writer updates the target slot's accepted directory in place using `pymobiledevice3`. The previous target generation is work in progress while it is being replaced. Reflinks and hardlinks are not used.
 - A missed device window leaves the selected slot pending; the five-minute systemd timer retries Bonjour discovery.
 - Below 100 GiB free, send one daily storage warning through both configured channels. Below 50 GiB, postpone or stop the transfer.
-- Warn once daily when more than ten days have elapsed since the last successful full backup.
+- Send a separate daily alert when no successful verified backup has been recorded for more than ten days. Full-refresh overdue alerts use a fourteen-day grace period after the applicable staggered due date.
 - Keep a dated, hash-only log of identifiable preference/configuration artifact changes. A committed generation's audit identity is persisted with the commit. If an allowlisted artifact cannot be read, the log records an explicit incomplete-audit event, preserves the last successful snapshot, and allows later backups to proceed. Audit history rotates into bounded, durable segments.
 - No iCloud dependency.
 
@@ -141,6 +141,36 @@ The systemd user units in `systemd/` check for a due backup every five minutes. 
 
 **This branch is not installed or merged.** Existing Backup-A and Backup-B directories have not been changed by this implementation. Installation, real-device backup runs, restore tests and merging remain blocked until the implementation receives fresh independent reviews and the user explicitly approves the next stage.
 
+
+
+## Storage estimates, logs and retained audit history
+
+Before and after each run, the runner logs the SSD capacity and free space, the
+sizes of Backup-A and Backup-B, the configured reserve, and an estimated space
+requirement for the next operation. Before modifying the target slot, it makes
+a pre-flight estimate: a full backup uses at least 20 GiB or 1.5 times the
+largest existing slot plus 1 GiB; an incremental backup uses at least 1 GiB or
+25% of the largest existing slot plus 512 MiB. These are conservative planning
+estimates, not guarantees of the iPhone's final backup size. The transfer-time
+free-space monitor remains authoritative and stops the writer below the
+configured 50 GiB reserve.
+
+The `pymobiledevice3.log` writer log is rotated at 5 MiB, retaining the current
+file and one `.1` archive. Settings-audit history is split into durable
+32 MiB segments. At most 12 archived segments are retained, and a lookup scans
+the latest three archives plus the current log.
+
+Quarantined generations are not automatically deleted by an operator cleanup
+job. Before considering cleanup, run `iphone-backup status` and confirm there
+is no active transaction, then run `iphone-backup restore` without a slot to
+list the independently accepted restore points. Do not remove a quarantine
+directory referenced by an active transaction. Review each remaining
+`.quarantine/<transaction-id>/` directory individually; preserve a separate
+copy if its contents may be needed for investigation. Only after confirming
+that at least one accepted backup remains independently restorable should an
+operator remove a specific, unreferenced quarantine directory. Never use a
+wildcard deletion of the entire `.quarantine` tree.
+
 ## Licence
 
 GPL-3.0-or-later. See `LICENSE`, `LICENSING.md` and `LEGAL-NOTICE.md`. The legal notice is informational and is not legal advice.
@@ -164,7 +194,8 @@ exists, use `--confirm-only-backup` explicitly before restoring it.
 ### Battery, scheduling and retry safeguards
 
 The systemd timer checks for work every five minutes. A full backup is scheduled at
-02:00 local time on its due date. Full A refreshes follow a fixed three-calendar-month
+02:00 local time on its due date (the gate applies to every scheduled backup
+attempt, not just full backups). Full A refreshes follow a fixed three-calendar-month
 grid anchored to the first Full A; missed dates do not shift the grid. Full B is
 due five days after Full A actually completes. Initial bootstrap runs Full A and
 Full B immediately on the same day. The full-backup overdue alert has a
