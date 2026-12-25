@@ -360,7 +360,7 @@ class BackupRunner:
 
     def _write_completion_marker(
         self, backup_dir: Path, device_udid: str, now: datetime, manifest_sha256: str,
-        payload_hashes: dict[str, str],
+        payload_hashes: dict[str, str] | None = None,
     ) -> None:
         """Write the receipt proving this backup was produced by a writer that exited cleanly."""
         import json
@@ -370,7 +370,7 @@ class BackupRunner:
             "backup_udid": device_udid,
             "finished_at": now.astimezone(timezone.utc).isoformat(),
             "manifest_sha256": manifest_sha256,
-            "payload_hashes": payload_hashes,
+            "payload_hashes": payload_hashes or {},
         }
         tmp_name = f".backup-complete.json.tmp.{uuid4().hex}"
         marker_name = ".backup-complete.json"
