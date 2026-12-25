@@ -1294,9 +1294,22 @@ def test_completion_receipt_creation_does_not_follow_symlink(
 def test_candidate_symlink_is_rejected_without_publishing_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import traceback
+
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
+    observed = []
+    original_classifier = __import__("iphone_backup.runner", fromlist=["classify_error"]).classify_error
+
+    def capture_classification(exc):
+        observed.append(
+            (type(exc).__module__, type(exc).__name__, str(exc),
+             "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        )
+        return original_classifier(exc)
+
+    monkeypatch.setattr("iphone_backup.runner.classify_error", capture_classification)
     target = tmp_path / "symlink-target"
 
     def symlink_run(self, destination_parent, *, full, storage_mount):
@@ -1315,7 +1328,7 @@ def test_candidate_symlink_is_rejected_without_publishing_receipt(
     monkeypatch.setattr(FakeBackupTool, "run", symlink_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
-    assert result == "postponed-storage"
+    assert result == "failed", f"result={result}; classify_error observations={observed!r}"
     assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
 
@@ -1421,9 +1434,22 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
 
 
 def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import traceback
+
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
+    observed = []
+    original_classifier = __import__("iphone_backup.runner", fromlist=["classify_error"]).classify_error
+
+    def capture_classification(exc):
+        observed.append(
+            (type(exc).__module__, type(exc).__name__, str(exc),
+             "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        )
+        return original_classifier(exc)
+
+    monkeypatch.setattr("iphone_backup.runner.classify_error", capture_classification)
     def dangling_run(self, destination_parent, *, full, storage_mount):
         candidate = Path(destination_parent) / self.config.device_udid
         candidate.symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
@@ -1433,7 +1459,7 @@ def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pyt
             self.on_stopped()
     monkeypatch.setattr(FakeBackupTool, "run", dangling_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
-    assert result == "postponed-storage"
+    assert result == "failed", f"result={result}; classify_error observations={observed!r}"
     assert not list(config.backup_root.rglob(".backup-complete.json"))
 
 
