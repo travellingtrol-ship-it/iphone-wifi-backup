@@ -491,8 +491,10 @@ def test_verify_rejects_hardlinked_receipt(tmp_path: Path) -> None:
         with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
 
 def test_verify_rejects_oversized_receipt(tmp_path: Path) -> None:
-    backup_dir = _make_fake_backup(tmp_path); (backup_dir / ".backup-complete.json").write_bytes(b" " * 65537)
-    with pytest.raises(VerificationError, match="unexpectedly large"):
+    backup_dir = _make_fake_backup(tmp_path)
+    with (backup_dir / ".backup-complete.json").open("wb") as stream:
+        stream.truncate(2 * 1024 * 1024 * 1024 + 1)
+    with pytest.raises(VerificationError, match="2 GiB safety limit"):
         with EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E")).open_backup(backup_dir): pass
 
 def test_verify_rejects_malformed_json(tmp_path: Path) -> None:

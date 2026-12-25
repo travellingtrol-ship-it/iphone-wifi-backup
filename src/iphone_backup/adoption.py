@@ -48,8 +48,8 @@ class LegacyGenerationAdopter:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise AdoptionError("completion receipt is not a regular single-link file")
-            if info.st_size > 65536:
-                raise AdoptionError("completion receipt exceeds its size limit")
+            if info.st_size > 2 * 1024 * 1024 * 1024:
+                raise AdoptionError("completion receipt exceeds the 2 GiB safety limit")
             raw = os.read(fd, 65537)
             if len(raw) > 65536:
                 raise AdoptionError("completion receipt exceeds its size limit")
