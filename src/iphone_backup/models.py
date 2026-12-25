@@ -333,13 +333,14 @@ class SchedulerState:
     last_attempt_failure_reason: str | None = None
     attempt_failure_count: int = 0
     attempt_next_retry_at: datetime | None = None
+    full_a_anchor_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.last_slot, Slot):
             raise ModelError("last_slot must be a Slot")
         if self.pending_slot is not None and not isinstance(self.pending_slot, Slot):
             raise ModelError("pending_slot must be a Slot or null")
-        for name in ("last_success_at", "last_full_a_at", "last_full_b_at", "attempt_started_at", "attempt_deadline_warned_at", "bootstrap_completed_at", "attempt_next_retry_at"):
+        for name in ("last_success_at", "last_full_a_at", "last_full_b_at", "attempt_started_at", "attempt_deadline_warned_at", "bootstrap_completed_at", "attempt_next_retry_at", "full_a_anchor_at"):
             value = getattr(self, name)
             if value is not None and (
                 not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
@@ -373,11 +374,12 @@ class SchedulerState:
             "last_attempt_failure_reason": self.last_attempt_failure_reason,
             "attempt_failure_count": self.attempt_failure_count,
             "attempt_next_retry_at": iso(self.attempt_next_retry_at),
+            "full_a_anchor_at": iso(self.full_a_anchor_at),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SchedulerState":
-        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot", "attempt_started_at", "attempt_deadline_warned_at", "full_prewarned_stages", "bootstrap_completed_at", "last_attempt_failure_reason", "attempt_failure_count", "attempt_next_retry_at"}, "scheduler")
+        _keys(data, {"last_success_at", "last_full_a_at", "last_full_b_at", "last_slot", "pending_slot", "attempt_started_at", "attempt_deadline_warned_at", "full_prewarned_stages", "bootstrap_completed_at", "last_attempt_failure_reason", "attempt_failure_count", "attempt_next_retry_at", "full_a_anchor_at"}, "scheduler")
         try:
             last_slot = Slot(data.get("last_slot", "B"))
             pending = Slot(data["pending_slot"]) if data.get("pending_slot") else None
@@ -403,6 +405,7 @@ class SchedulerState:
             _aware_datetime(data.get("bootstrap_completed_at"), "bootstrap_completed_at"),
             reason, count,
             _aware_datetime(data.get("attempt_next_retry_at"), "attempt_next_retry_at"),
+            _aware_datetime(data.get("full_a_anchor_at"), "full_a_anchor_at"),
         )
 
 
