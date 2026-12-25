@@ -28,6 +28,15 @@ Before any device pairing or real backup operation:
 
 The first live backup is therefore a new isolated Wi-Fi backup, not an incremental continuation of a USB backup. Connection method alone is not an isolation boundary; filesystem namespace separation is mandatory.
 
+## Offline code-review findings
+
+- The writer command receives an explicit destination beneath the configured Wi-Fi `backup_root`; it does not rely on the operating system's default USB/iTunes backup directory.
+- The runner writes its device generation beneath `backup_root/Backup-A` or `backup_root/Backup-B`. Its rollback, rejection, quarantine, and transaction paths are also rooted beneath that same configured Wi-Fi root.
+- Configuration and runtime storage guards require the Wi-Fi root to be beneath the selected external SSD mount and validate the mounted filesystem identity.
+- The code cannot discover every arbitrary USB backup location chosen by a user or another application. Therefore, the dedicated Wi-Fi root must be selected so it is not the same as, inside, or an ancestor of any existing USB backup directory. The application does not currently prove that relationship automatically.
+- Restore review confirms that accepted slots are freshly PAYLOAD_AUDIT-verified under the operation lock; restore requires explicit slot and generation UUID, exact target-UDID confirmation, and an additional confirmation when only one accepted backup exists. It creates a private read-only snapshot on the internal disk, verifies that snapshot, re-discovers the target over Wi-Fi, and invokes restore using the snapshot rather than the live source.
+- Automated restore tests cover explicit slot choice, one-backup confirmation, rejection of manifest-only generations, exact target confirmation, and preserving the source backup by restoring from a private snapshot. No physical restore has been performed.
+
 ## Acceptance stages
 
 ### Stage 0 — Repository and test evidence (non-destructive)
@@ -36,12 +45,12 @@ The first live backup is therefore a new isolated Wi-Fi backup, not an increment
 - [x] Confirm the integration branch and squash commit have identical trees.
 - [x] Confirm post-merge Python CI succeeded (474 tests).
 - [ ] Record the exact Round 16 starting SHA and current CI run URL in the execution record.
-- [ ] Review restore code, CLI confirmation flow, snapshot handling, and restore-specific tests against the documented safety invariants.
+- [x] Review restore code, CLI confirmation flow, snapshot handling, and restore-specific tests against the documented safety invariants.
 - [ ] Run no device-facing command during this stage.
 
 ### Stage 1 — Offline restore-path review and automated tests
 
-- [ ] Trace the complete restore path from explicit slot selection through fresh PAYLOAD_AUDIT, private snapshot, target-UDID confirmation, Wi-Fi discovery, and restore invocation.
+- [x] Trace the complete restore path from explicit slot selection through fresh PAYLOAD_AUDIT, private snapshot, target-UDID confirmation, Wi-Fi discovery, and restore invocation.
 - [ ] Verify refusal paths: no slot selected; stale/mismatched generation UUID; mismatched target UDID; only-backup confirmation absent; invalid/unaccepted slot; active operation lock; insufficient internal snapshot space; source mutation or unsafe filesystem entry.
 - [ ] Verify the source generation is never modified by restore preparation and the private snapshot is cleaned safely on success and failure.
 - [ ] Add or improve tests only for concrete gaps found in that trace.
