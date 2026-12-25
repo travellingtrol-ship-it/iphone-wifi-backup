@@ -659,7 +659,7 @@ def test_installed_verified_in_place_candidate_can_be_abandoned_as_wip_without_t
     in_place = replace(
         current,
         candidate_path=tx.active_path,
-        phase=TransactionPhase.INSTALLED_VERIFIED,
+        phase=phase,
         previous_uuid=None,
         writer_state=WriterState.STOPPED,
     )
@@ -1810,8 +1810,9 @@ def test_rollback_refused_while_abandonment_interrupted_and_retry_can_finish(tmp
     monkeypatch.undo()
     assert manager.resolve_operator_state(tx.transaction_id,"abandon-unapplied-swap")=="unapplied-swap-abandoned"
 
-def test_first_full_a_in_place_installed_verified_restart_commits_and_schedules_b(
-    tmp_path: Path,
+@pytest.mark.parametrize("phase", [TransactionPhase.NEW_INSTALLED, TransactionPhase.INSTALLED_VERIFIED])
+def test_first_full_a_in_place_restart_commits_and_schedules_b(
+    tmp_path: Path, phase: TransactionPhase
 ) -> None:
     from iphone_backup.scheduler import SchedulerPolicy, plan_next_backup
 
@@ -1853,6 +1854,30 @@ def test_first_full_a_in_place_installed_verified_restart_commits_and_schedules_
     assert next_plan.full is True
     assert next_plan.due is True
     assert store.load().last_fallback_warning is None
+
+def test_in_place_preparing_predecessor_marker_is_not_mistaken_for_candidate(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path, with_previous=True)
+    predecessor = Path(tx.active_path)
+    predecessor_before = snapshot_tree(predecessor)
+    current = store.load().transaction
+    assert current is not None
+    manager._persist(replace(
+        current,
+        candidate_path=tx.active_path,
+        phase=TransactionPhase.PREPARING,
+        writer_state=WriterState.NOT_STARTED,
+    ))
+
+    restarted = TransactionManager(
+        root, store, FakeStorageGuard(root),
+        verification_runner=lambda path, device_udid: read_marker(path).verification,
+    )
+    assert restarted.recover() == "aborted"
+    assert snapshot_tree(predecessor) == predecessor_before
+    assert store.load().transaction is None
+
 
 def test_in_place_prewrite_gate_runs_fresh_peer_payload_verification(
     tmp_path: Path,
