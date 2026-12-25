@@ -2086,3 +2086,18 @@ def test_scheduler_accepted_slots_use_persisted_evidence_without_full_verify(
     assert runner._accepted_slots() == {Slot.A}
     assert persisted_checks == [("Backup-A", 2)]
 
+def test_attempt_failure_bookkeeping_exception_is_logged_with_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = make_runner(make_config(tmp_path))
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("simulated bookkeeping disk failure")
+
+    runner._record_attempt_failure = fail
+    with caplog.at_level("ERROR", logger="iphone_backup"):
+        runner._record_failure_safely(Slot.A, "test failure")
+
+    assert "could not persist or deliver attempt-failure bookkeeping" in caplog.text
+    assert "RuntimeError: simulated bookkeeping disk failure" in caplog.text
+
