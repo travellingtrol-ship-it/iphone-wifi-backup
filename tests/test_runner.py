@@ -57,6 +57,7 @@ class FakeVerifier:
             verified_at=datetime.now(timezone.utc),
             file_count=2,
             manifest_ok=True,
+            payload_audit_ok=True,
             details="test verifier",
             payload_audit_ok=True,
         )
@@ -467,6 +468,7 @@ def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
         verified_at=now,
         file_count=1,
         manifest_ok=True,
+            payload_audit_ok=True,
     )
     write_marker(
         active,
@@ -637,6 +639,7 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
                 verified_at=now - timedelta(days=15),
                 file_count=2,
                 manifest_ok=True,
+            payload_audit_ok=True,
             ),
             durability=DurabilityEvidence(
                 method="fsync-files-and-directories+syncfs",
@@ -674,6 +677,7 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
                 verified_at=now,
                 file_count=2,
                 manifest_ok=True,
+            payload_audit_ok=True,
             ),
             durability=DurabilityEvidence(
                 method="fsync-files-and-directories+syncfs",
@@ -806,6 +810,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
                 verified_at=now - timedelta(days=20),
                 file_count=2,
                 manifest_ok=True,
+            payload_audit_ok=True,
             ),
             durability=DurabilityEvidence(
                 method="fsync-files-and-directories+syncfs",
@@ -936,6 +941,7 @@ def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_r
                 verified_at=now,
                 file_count=2,
                 manifest_ok=True,
+            payload_audit_ok=True,
             ),
             durability=DurabilityEvidence(
                 method="fsync-files-and-directories+syncfs",
@@ -1131,6 +1137,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
                 verified_at=datetime.now(timezone.utc),
                 file_count=2,
                 manifest_ok=True,
+            payload_audit_ok=True,
             ),
             durability=DurabilityEvidence(
                 method="fsync-files-and-directories+syncfs",
@@ -1523,6 +1530,7 @@ def test_runner_rejects_encrypted_manifest_only_evidence_before_receipt(tmp_path
         verified_at=datetime.now(timezone.utc),
         file_count=2,
         manifest_ok=True,
+            payload_audit_ok=True,
     )
     monkeypatch.setattr(runner.verifier, "verify_candidate_with_hashes", lambda path, device_udid=None: (encrypted_only, {}))
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
@@ -1543,6 +1551,7 @@ def test_runner_rejects_missing_post_receipt_file_count(tmp_path: Path, monkeypa
             verified_at=datetime.now(timezone.utc),
             file_count=None,
             manifest_ok=True,
+            payload_audit_ok=True,
         ),
     )
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
