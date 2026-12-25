@@ -737,7 +737,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     assert result == "initialized:next-slot-A-pending"
     state = runner.state_store.load()
     assert state.scheduler.pending_slot is Slot.A
-    assert state.scheduler.last_success_at == now
+    assert state.scheduler.last_success_at == datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc)
     for slot, (path, payload) in payloads.items():
         marker = read_marker(path)
         assert marker.slot is slot
