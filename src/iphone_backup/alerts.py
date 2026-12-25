@@ -143,7 +143,7 @@ class AlertService:
                 raw = json.loads(raw_bytes.decode("utf-8"))
             except RuntimeError:
                 raise
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise RuntimeError("alert quota state cannot be read safely") from exc
         finally:
             os.close(parent_fd)
