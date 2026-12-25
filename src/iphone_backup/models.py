@@ -68,6 +68,7 @@ class RecoveryReason(StrEnum):
     ABANDONMENT_IN_PROGRESS = "abandonment_in_progress"
     RECEIPT_MISSING_SWAP = "receipt_missing_swap"
     TARGET_PREDECESSOR_WORK_IN_PROGRESS = "target_predecessor_work_in_progress"
+    IN_PLACE_VERIFICATION_FAILED = "in_place_verification_failed"
 
 
 def _aware_datetime(value: Any, field_name: str) -> datetime | None:

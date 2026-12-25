@@ -767,6 +767,63 @@ class TransactionManager:
             self._fallback_audit_memo.discard(tx.transaction_id)
             return "unapplied-swap-abandoned"
 
+        if action == "abandon-in-place-wip":
+            if (
+                resume_phase is not TransactionPhase.INSTALLED_VERIFIED
+                or tx.candidate_path != tx.active_path
+                or tx.recovery_reason not in (
+                    RecoveryReason.IN_PLACE_VERIFICATION_FAILED,
+                    RecoveryReason.ABANDONMENT_IN_PROGRESS,
+                )
+            ):
+                raise TransactionError(
+                    "abandon-in-place-wip is only permitted for an unverified in-place target at INSTALLED_VERIFIED"
+                )
+            if not self._exists(tx.active_path):
+                raise NeedsOperatorError("in-place WIP target is missing; refusing to abandon")
+            intent = replace(
+                tx,
+                recovery_note="in-place WIP abandonment in progress",
+                recovery_reason=RecoveryReason.ABANDONMENT_IN_PROGRESS,
+            )
+            self._persist(intent)
+            target = self._path(intent.active_path, must_exist=True)
+            directory_fd = os.open(
+                target,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                for name in (MARKER_NAME, ".backup-complete.json"):
+                    try:
+                        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise NeedsOperatorError(
+                            f"refusing to clear unsafe in-place WIP metadata: {name}"
+                        )
+                    os.unlink(name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            except OSError as exc:
+                raise NeedsOperatorError(
+                    f"could not durably clear in-place WIP acceptance metadata: {exc}"
+                ) from exc
+            finally:
+                os.close(directory_fd)
+            self.state_store.update(lambda state: PersistentState(
+                revision=state.revision,
+                scheduler=replace(state.scheduler, pending_slot=intent.slot),
+                transaction=None,
+                last_storage_alert_at=state.last_storage_alert_at,
+                last_full_backup_alert_at=state.last_full_backup_alert_at,
+                pending_settings_audit=state.pending_settings_audit,
+                last_fallback_warning=state.last_fallback_warning,
+            ))
+            self._fallback_alerted_transactions.discard(intent.transaction_id)
+            self._fallback_audit_memo.discard(intent.transaction_id)
+            return "in-place-wip-abandoned"
+
         if action == "resume":
             if resume_phase not in post_commit_phases:
                 raise TransactionError("forward resume is only permitted for a committed transaction")
@@ -931,7 +988,8 @@ class TransactionManager:
                 tx = self._phase(tx, TransactionPhase.NEW_INSTALLED)
                 continue
             if tx.phase is TransactionPhase.SWAP_INTENT:
-                self._verify_other_slot_fallback(tx)
+                # Legacy staged transactions protect their predecessor through
+                # the rollback path; the peer-slot fallback gate is in-place only.
                 tx = self._tx()
                 active = self._exists(tx.active_path)
                 staged = self._exists(tx.candidate_path)
@@ -1007,9 +1065,11 @@ class TransactionManager:
                     self._verify_candidate(tx, tx.active_path)
                 except TransactionError as candidate_error:
                     if in_place:
-                        raise TransactionError(
-                            f"in-place target remains work in progress after verification failure: {candidate_error}"
-                        ) from candidate_error
+                        self._operator(
+                            tx,
+                            f"in-place target remains work in progress after verification failure: {candidate_error}",
+                            recovery_reason=RecoveryReason.IN_PLACE_VERIFICATION_FAILED,
+                        )
                     if tx.previous_uuid is None:
                         self._operator(
                             tx,
@@ -1028,7 +1088,8 @@ class TransactionManager:
                     return self._continue_rollback(tx)
                 if tx.previous_uuid is not None and not in_place:
                     self._verify_previous_generation(tx, tx.rollback_path)
-                self._verify_other_slot_fallback(tx)
+                if in_place:
+                    self._verify_other_slot_fallback(tx)
                 tx = self._tx()
                 now = self.clock()
                 if now.tzinfo is None or now.utcoffset() is None:

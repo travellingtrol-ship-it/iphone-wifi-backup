@@ -16,7 +16,7 @@ from .storage import available_bytes
 
 
 def _rotate_log_if_needed(path: Path, *, max_bytes: int = 5 * 1024 * 1024) -> None:
-    """Keep the current writer log bounded, using a pinned parent directory."""
+    """Rotate without deleting the previous .1 until the new .1 is installed."""
     parent_fd = -1
     try:
         parent_fd = os.open(
@@ -24,6 +24,27 @@ def _rotate_log_if_needed(path: Path, *, max_bytes: int = 5 * 1024 * 1024) -> No
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
         )
+        rotated = path.name + ".1"
+        temporary = path.name + ".rotate"
+
+        # Finish a prior interrupted rotation first. The current log was renamed
+        # to this single-link temporary file before the atomic .1 replacement.
+        try:
+            pending = os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pending = None
+        if pending is not None:
+            if not stat.S_ISREG(pending.st_mode) or pending.st_nlink != 1:
+                raise BackupToolError("temporary pymobiledevice3 log is unsafe")
+            try:
+                old = os.stat(rotated, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                old = None
+            if old is not None and (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1):
+                raise BackupToolError("rotated pymobiledevice3 log is unsafe")
+            os.replace(temporary, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.fsync(parent_fd)
+
         try:
             info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -32,16 +53,23 @@ def _rotate_log_if_needed(path: Path, *, max_bytes: int = 5 * 1024 * 1024) -> No
             raise BackupToolError("pymobiledevice3 log must be a single-link regular file")
         if info.st_size <= max_bytes:
             return
-        rotated = path.name + ".1"
         try:
             old = os.stat(rotated, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             old = None
-        if old is not None:
-            if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1:
-                raise BackupToolError("rotated pymobiledevice3 log is unsafe")
-            os.unlink(rotated, dir_fd=parent_fd)
-        os.rename(path.name, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        if old is not None and (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1):
+            raise BackupToolError("rotated pymobiledevice3 log is unsafe")
+        try:
+            os.stat(temporary, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise BackupToolError("temporary pymobiledevice3 log already exists")
+        os.rename(path.name, temporary, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        # os.replace atomically swaps the new .1 into place; never unlink the
+        # only prior rotated log before the replacement is safely present.
+        os.replace(temporary, rotated, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         os.fsync(parent_fd)
     except BackupToolError:
         raise

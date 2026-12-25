@@ -33,6 +33,36 @@ def test_unreadable_laptop_battery_is_unknown_not_charging(tmp_path: Path, monke
     assert read_laptop_battery() == BatteryState(None, None)
 
 
+def test_laptop_falls_back_to_charging_status_when_ac_probe_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    battery_dir = tmp_path / "BAT0"
+    battery_dir.mkdir()
+    (battery_dir / "capacity").write_text("42")
+    (battery_dir / "status").write_text("Charging")
+    ac_online = tmp_path / "AC" / "online"
+    ac_online.parent.mkdir()
+    ac_online.write_text("1")
+    original_glob = Path.glob
+    original_read_text = Path.read_text
+
+    def fake_glob(path: Path, pattern: str):
+        if str(path) == "/sys/class/power_supply" and pattern == "BAT*":
+            return [battery_dir]
+        if str(path) == "/sys/class/power_supply" and pattern == "AC*/online":
+            return [ac_online]
+        return original_glob(path, pattern)
+
+    def failing_ac_read(path: Path, *args, **kwargs):
+        if path == ac_online:
+            raise PermissionError("AC state unavailable")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", fake_glob)
+    monkeypatch.setattr(Path, "read_text", failing_ac_read)
+    assert read_laptop_battery() == BatteryState(42, True)
+
+
 def test_unknown_percentage_is_not_mistaken_for_low_battery() -> None:
     assert battery_floor_ok(BatteryState(None, None), floor_percent=30)
     assert not battery_floor_ok(BatteryState(19, False), floor_percent=20)

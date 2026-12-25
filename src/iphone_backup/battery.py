@@ -36,11 +36,15 @@ def read_laptop_battery() -> BatteryState:
     ac_sources = list(Path("/sys/class/power_supply").glob("AC*/online"))
     if ac_sources:
         powered = False
+        ac_read_succeeded = False
         for source in ac_sources:
             try:
+                ac_read_succeeded = True
                 powered = powered or source.read_text().strip() == "1"
             except OSError:
                 continue
+        if not ac_read_succeeded:
+            powered = any(x in {"charging", "full"} for x in statuses)
     else:
         powered = any(x in {"charging", "full"} for x in statuses)
     return BatteryState(min(percents), powered)

@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from iphone_backup.backup_tool import (
+    _rotate_log_if_needed,
+    BackupToolError,
     BackupToolConfig,
     BackupInterruptedError,
     BackupTimeoutError,
@@ -13,6 +15,33 @@ from iphone_backup.backup_tool import (
     PymobiledeviceBackupTool,
     build_backup_command,
 )
+
+
+def test_log_rotation_keeps_previous_rotated_file_until_replacement_is_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.backup_tool as backup_tool_module
+
+    current = tmp_path / "pymobiledevice3.log"
+    rotated = tmp_path / "pymobiledevice3.log.1"
+    temporary = tmp_path / "pymobiledevice3.log.rotate"
+    current.write_bytes(b"new-current-log")
+    rotated.write_bytes(b"previous-rotated-log")
+    original_replace = backup_tool_module.os.replace
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("simulated atomic replace failure")
+
+    monkeypatch.setattr(backup_tool_module.os, "replace", fail_replace)
+    with pytest.raises(BackupToolError, match="rotate"):
+        _rotate_log_if_needed(current, max_bytes=1)
+    assert rotated.read_bytes() == b"previous-rotated-log"
+    assert temporary.read_bytes() == b"new-current-log"
+
+    monkeypatch.setattr(backup_tool_module.os, "replace", original_replace)
+    _rotate_log_if_needed(current, max_bytes=1)
+    assert rotated.read_bytes() == b"new-current-log"
+    assert not temporary.exists()
 
 
 def test_build_command_uses_host_without_mobdev2_flag(tmp_path: Path) -> None:

@@ -221,6 +221,23 @@ def test_promotion_refuses_unverified_non_target_fallback_before_parking(tmp_pat
     assert read_marker(Path(tx.active_path)).generation_uuid != active_before
     assert not Path(tx.rollback_path).exists()
 
+def test_legacy_staged_promotion_uses_predecessor_not_peer_fallback(
+    tmp_path: Path,
+) -> None:
+    manager, _store, root, tx = setup_transaction(tmp_path)
+    peer = root / "Backup-B" / "test-device"
+    calls: list[Path] = []
+    original = manager.verification_runner
+
+    def recording_verifier(path: Path, device_udid: str):
+        calls.append(Path(path))
+        return original(path, device_udid)
+
+    manager.verification_runner = recording_verifier
+    assert manager.promote() == "committed"
+    assert peer not in calls
+
+
 def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
     assert manager.promote() == "committed"
@@ -625,6 +642,52 @@ def test_first_full_a_bootstrap_recovers_after_registration_in_each_precommit_ph
     assert store.load().transaction is None
     assert store.load().scheduler.last_full_a_at is not None
     assert not (root / "Backup-B").exists()
+
+
+def test_installed_verified_in_place_candidate_can_be_abandoned_as_wip_without_touching_peer(
+    tmp_path: Path,
+) -> None:
+    manager, store, root, tx = setup_transaction(tmp_path)
+    peer = root / "Backup-B" / "test-device"
+    peer_before = snapshot_tree(peer)
+    # Model the in-place writer's completed target: replace the old A contents
+    # with the registered candidate, while retaining the independent B peer.
+    Path(tx.active_path).rename(tmp_path / "old-target")
+    Path(tx.candidate_path).rename(tx.active_path)
+    current = store.load().transaction
+    assert current is not None
+    in_place = replace(
+        current,
+        candidate_path=tx.active_path,
+        phase=TransactionPhase.INSTALLED_VERIFIED,
+        previous_uuid=None,
+        writer_state=WriterState.STOPPED,
+    )
+    manager._persist(in_place)
+    target = Path(tx.active_path)
+    (target / ".backup-complete.json").write_text("receipt")
+    payload_before = (target / "payload").read_bytes()
+
+    def fail_candidate(_path: Path, _device_udid: str):
+        raise TransactionError("candidate manifest cannot be read")
+
+    manager.verification_runner = fail_candidate
+    with pytest.raises(NeedsOperatorError, match="in-place target remains work in progress"):
+        manager.recover()
+    needs_operator = store.load().transaction
+    assert needs_operator is not None
+    assert needs_operator.phase is TransactionPhase.NEEDS_OPERATOR
+    assert needs_operator.operator_resume_phase is TransactionPhase.INSTALLED_VERIFIED
+    assert needs_operator.recovery_reason is RecoveryReason.IN_PLACE_VERIFICATION_FAILED
+
+    assert manager.resolve_operator_state(tx.transaction_id, "abandon-in-place-wip") == "in-place-wip-abandoned"
+    assert target.is_dir()
+    assert (target / "payload").read_bytes() == payload_before
+    assert not (target / ".iphone-backup-generation.json").exists()
+    assert not (target / ".backup-complete.json").exists()
+    assert snapshot_tree(peer) == peer_before
+    assert store.load().transaction is None
+    assert store.load().scheduler.pending_slot is Slot.A
 
 
 def test_operator_state_persistence_failure_is_reported_and_preserves_operator_error(tmp_path: Path) -> None:
