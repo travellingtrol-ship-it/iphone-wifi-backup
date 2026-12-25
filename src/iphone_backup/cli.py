@@ -128,6 +128,7 @@ def _status(config: BackupConfig) -> int:
         "revision": state.revision,
         "last_success_at": state.scheduler.last_success_at.isoformat() if state.scheduler.last_success_at else None,
         "last_full_a_at": state.scheduler.last_full_a_at.isoformat() if state.scheduler.last_full_a_at else None,
+        "full_a_anchor_at": state.scheduler.full_a_anchor_at.isoformat() if state.scheduler.full_a_anchor_at else None,
         "last_full_b_at": state.scheduler.last_full_b_at.isoformat() if state.scheduler.last_full_b_at else None,
         "last_slot": state.scheduler.last_slot.value,
         "pending_slot": state.scheduler.pending_slot.value if state.scheduler.pending_slot else None,
