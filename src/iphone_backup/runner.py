@@ -782,7 +782,7 @@ class BackupRunner:
                     4,
                 ), now)
             if state.scheduler.attempt_failure_count >= self.config.retry_backoff_alert_after:
-                self.alerts.send_typed_alert("repeated_failure", __import__("iphone_backup.notifications", fromlist=["Notification"]).Notification(
+                self.alerts.send_typed_alert("repeated_failure", Notification(
                     "Repeated iPhone backup attempts need attention",
                     f"{state.scheduler.attempt_failure_count} consecutive attempts have been postponed or unsuccessful. Last reason: {state.scheduler.last_attempt_failure_reason or 'unknown'}.",
                     4,
