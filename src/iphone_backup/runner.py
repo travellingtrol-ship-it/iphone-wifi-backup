@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+import shutil
 import stat
 from datetime import datetime, timezone, timedelta, time
 from zoneinfo import ZoneInfo
@@ -174,6 +175,68 @@ class BackupRunner:
                 except Exception:
                     self.logger.exception("could not send low-space warning")
         return free
+
+    @staticmethod
+    def _directory_size(path: Path) -> int:
+        total = 0
+        if not path.exists() or path.is_symlink():
+            return 0
+        for root, directories, files in os.walk(path, followlinks=False):
+            root_path = Path(root)
+            directories[:] = [
+                name for name in directories
+                if not (root_path / name).is_symlink()
+            ]
+            for name in files:
+                item = root_path / name
+                try:
+                    info = item.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+        return total
+
+    def _storage_report(
+        self, stage: str, *, slot: Slot | None = None, full: bool | None = None,
+    ) -> dict[str, int | bool | None]:
+        try:
+            usage = shutil.disk_usage(self.config.storage_mountpoint)
+            sizes = {
+                Slot.A: self._directory_size(self.config.backup_root / "Backup-A"),
+                Slot.B: self._directory_size(self.config.backup_root / "Backup-B"),
+            }
+            largest = max(sizes.values(), default=0)
+            full_estimate = full is not False
+            if full_estimate:
+                estimated = max(20 * 1024**3, int(largest * 1.5) + 1024**3)
+            else:
+                estimated = max(1024**3, int(largest * 0.25) + 512 * 1024**2)
+            reserve = self.config.min_free_bytes
+            fits = usage.free >= reserve + estimated
+            self.logger.info(
+                "storage %s: capacity=%d free=%d A=%d B=%d estimate=%d reserve=%d fits=%s slot=%s full=%s",
+                stage, usage.total, usage.free, sizes[Slot.A], sizes[Slot.B],
+                estimated, reserve, fits, slot.value if slot else "unknown",
+                full if full is not None else "conservative-full",
+            )
+            return {
+                "capacity_bytes": usage.total,
+                "free_bytes": usage.free,
+                "slot_a_bytes": sizes[Slot.A],
+                "slot_b_bytes": sizes[Slot.B],
+                "estimated_next_operation_bytes": estimated,
+                "reserve_bytes": reserve,
+                "fits": fits,
+            }
+        except OSError as exc:
+            self.logger.warning("storage accounting unavailable during %s: %s", stage, exc)
+            return {
+                "capacity_bytes": None, "free_bytes": None,
+                "slot_a_bytes": None, "slot_b_bytes": None,
+                "estimated_next_operation_bytes": None,
+                "reserve_bytes": self.config.min_free_bytes, "fits": False,
+            }
 
     def _scheduler_policy(self) -> SchedulerPolicy:
         return SchedulerPolicy(
@@ -707,6 +770,10 @@ class BackupRunner:
                 return "initialized:legacy-state-imported"
             return "initialized:full-A-pending" if not adopted_markers else f"initialized:next-slot-{scheduler.pending_slot.value}-pending"
         finally:
+            try:
+                self._storage_report("after")
+            except Exception:
+                self.logger.exception("could not write final storage accounting report")
             self.lock.release()
 
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
@@ -759,6 +826,7 @@ class BackupRunner:
                     self.logger.exception("could not evaluate or deliver backup-age alerts")
             self.storage_guard.validate()
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
+            self._storage_report("before")
             interrupted = self._recover_interrupted_preparing()
             if interrupted == "writer-still-running":
                 return "writer-still-running"
@@ -963,6 +1031,15 @@ class BackupRunner:
             # An adopted legacy generation with unknown full/incremental lineage
             # is not a safe incremental base; force a full replacement.
             full = plan.full or previous_uuid is None or previous_full_backup is None
+            estimate = self._storage_report("preflight", slot=plan.slot, full=full)
+            if estimate.get("fits") is not True:
+                reason = (
+                    "estimated backup growth plus the configured reserve does not fit "
+                    f"(estimate={estimate.get('estimated_next_operation_bytes')} bytes, "
+                    f"free={estimate.get('free_bytes')} bytes, reserve={estimate.get('reserve_bytes')} bytes)"
+                )
+                self._record_attempt_failure(plan.slot, reason)
+                return "postponed-low-space"
             transaction_id = str(uuid4())
             candidate_uuid = str(uuid4())
             candidate_parent = active_path.parent
