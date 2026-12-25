@@ -90,7 +90,7 @@ def _make_real_encrypted_backup(path: Path, device_udid: str, password: str, mon
         archive.encode("Mode", self.mode)
         archive.encode("GroupID", self.group_id)
         archive.encode("UserID", self.user_id)
-        archive.encode("EncryptionKey", self.encryption_key)
+        archive.encode("EncryptionKey", archiver.NSMutableData(self.encryption_key))
 
     monkeypatch.setattr(MBFile, "encode_archive", encode_mbfile, raising=False)
     archived_entry = archiver.archive(MBFile(
