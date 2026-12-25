@@ -47,6 +47,7 @@ def _write_completion_marker(
         "backup_udid": udid,
         "finished_at": "2026-12-18T00:00:00+00:00",
         "manifest_sha256": manifest_sha256,
+        "payload_hashes": {},
     }
     (backup_dir / ".backup-complete.json").write_text(
         json.dumps(payload), encoding="utf-8"
@@ -402,9 +403,10 @@ def _payload_audit_fixture(tmp_path: Path, *, data: bytes = b"payload") -> tuple
 
 def test_payload_audit_accepts_complete_manifest_payload(tmp_path: Path) -> None:
     verifier, backup, fake = _payload_audit_fixture(tmp_path)
-    count, total, details = verifier._audit_payload(fake, backup)
+    count, total, details, payload_hashes = verifier._audit_payload(fake, backup)
     assert count == 1 and total == len(b"payload")
     assert "no orphan payload files" in details
+    assert payload_hashes == {"ab" + "1" * 38: hashlib.sha256(b"payload").hexdigest()}
 
 
 def test_payload_audit_rejects_missing_payload(tmp_path: Path) -> None:
@@ -422,14 +424,14 @@ def test_payload_audit_rejects_truncated_payload(tmp_path: Path) -> None:
         verifier._audit_payload(fake, backup)
 
 
-def test_payload_audit_does_not_compare_unavailable_manifest_hash(tmp_path: Path) -> None:
+def test_payload_audit_hashes_actual_plaintext_not_manifest_field(tmp_path: Path) -> None:
     verifier, backup, fake = _payload_audit_fixture(tmp_path)
     entry = next(fake.iter_entries())
     entry.sha256 = "0" * 64
-    count, total, details = verifier._audit_payload(fake, backup)
+    count, total, details, payload_hashes = verifier._audit_payload(fake, backup)
     assert count == 1 and total == len(b"payload")
-    assert "verified by size only" in details
-    assert "no per-file content hash" in details
+    assert payload_hashes[entry.file_id] == hashlib.sha256(b"payload").hexdigest()
+    assert "per-payload SHA-256" in details
 
 
 def test_payload_audit_rejects_unreadable_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -696,7 +698,7 @@ def test_payload_audit_skips_directory_and_symlink_manifest_entries(tmp_path: Pa
     directory = SimpleNamespace(file_id="directory-entry", mode=stat.S_IFDIR | 0o700, size=0)
     symlink = SimpleNamespace(file_id="symlink-entry", mode=stat.S_IFLNK | 0o777, size=0)
     fake.iter_entries = lambda: iter([regular, directory, symlink])
-    count, total, _details = verifier._audit_payload(fake, backup)
+    count, total, _details, _hashes = verifier._audit_payload(fake, backup)
     assert count == 1 and total == len(b"payload")
 
 
@@ -805,10 +807,11 @@ def test_streamed_encrypted_payload_decrypts_aligned_chunks_and_checks_padding(
         is_encrypted=True,
         keybag=SimpleNamespace(get_key=lambda _class: wrapping_key),
     )
-    result, _details = EncryptedBackupVerifier._read_payload_file(
+    result, digest = EncryptedBackupVerifier._read_payload_file(
         payload, backup, entry, root.stat().st_dev
     )
     assert result == len(plaintext)
+    assert digest == hashlib.sha256(plaintext).hexdigest()
 
     payload.write_bytes(ciphertext[:-16])
     with pytest.raises(VerificationError):
@@ -967,12 +970,15 @@ def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path
     payload_dir = backup / "aa"; payload_dir.mkdir()
     payload = payload_dir / ("aa" + "1" * 38); payload.write_bytes(b"valid")
     _write_completion_marker(backup)
+    receipt = json.loads((backup / ".backup-complete.json").read_text())
+    receipt["payload_hashes"] = {"aa" + "1" * 38: hashlib.sha256(b"valid").hexdigest()}
+    (backup / ".backup-complete.json").write_text(json.dumps(receipt))
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
     @contextmanager
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None): yield object()
     def audit(_backup, _path):
         if payload.stat().st_size != 5: raise VerificationError("payload plaintext size mismatch")
-        return 1, 5, "ok"
+        return 1, 5, "ok", {"aa" + "1" * 38: hashlib.sha256(payload.read_bytes()).hexdigest()}
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
     verifier.verify(backup)
@@ -1054,7 +1060,8 @@ def test_unencrypted_synthetic_backup_audits_real_payload_files(tmp_path: Path, 
     )
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid=device_udid))
 
-    count, total, _details = verifier._audit_payload(backup, backup_dir)
+    count, total, _details, payload_hashes = verifier._audit_payload(backup, backup_dir)
 
     assert count == 2
     assert total == len(b"payload-0") + len(b"payload-1")
+    assert len(payload_hashes) == 2
