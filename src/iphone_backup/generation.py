@@ -238,7 +238,7 @@ def read_marker(root: Path) -> GenerationMarker:
         return marker
     except GenerationError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise GenerationError(f"cannot read generation marker: {exc}") from exc
     finally:
         os.close(root_fd)
