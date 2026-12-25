@@ -79,7 +79,7 @@ def test_quarterly_full_a_grid_does_not_drift_when_refresh_is_late() -> None:
     anchor = datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc)
     delayed_a = datetime(2026, 5, 10, 12, 0, tzinfo=timezone.utc)
     state = SchedulerState(
-        last_success_at=delayed_a,
+        last_success_at=datetime(2026, 7, 29, 12, 0, tzinfo=timezone.utc),
         last_full_a_at=delayed_a,
         last_full_b_at=datetime(2026, 2, 5, 12, 0, tzinfo=timezone.utc),
         last_slot=Slot.A,
