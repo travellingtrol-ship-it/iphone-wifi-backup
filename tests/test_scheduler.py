@@ -142,6 +142,7 @@ def test_success_interval_is_measured_from_last_success() -> None:
     state = SchedulerState(
         last_success_at=dt(10),
         last_full_a_at=dt(1),
+        last_full_b_at=dt(1),
         last_slot=Slot.B,
         bootstrap_completed_at=dt(1),
     )
