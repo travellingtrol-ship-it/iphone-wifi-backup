@@ -904,6 +904,7 @@ class TransactionManager:
                 TransactionPhase.PREPARING,
                 TransactionPhase.CANDIDATE_READY,
                 TransactionPhase.SWAP_INTENT,
+                TransactionPhase.INSTALLED_VERIFIED,
             }
             and tx.slot is Slot.A
             and tx.full_backup
