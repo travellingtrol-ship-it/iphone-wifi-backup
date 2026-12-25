@@ -758,6 +758,39 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
         assert (path / "preserve.bin").read_bytes() == payload
 
 
+def test_explicit_initialization_equal_receipt_timestamps_preserves_full_a_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    for slot in (Slot.A, Slot.B):
+        directory_name = config.device_udid.lower() if slot is Slot.A else config.device_udid
+        path = config.backup_root / f"Backup-{slot.value}" / directory_name
+        path.mkdir(parents=True)
+        for name, data in (
+            ("Manifest.plist", b"manifest"),
+            ("Manifest.db", b"database"),
+            ("Info.plist", b"info"),
+            ("Status.plist", b"status"),
+            ("preserve.bin", f"slot-{slot.value}".encode()),
+        ):
+            (path / name).write_bytes(data)
+        # Both receipts intentionally retain the same finished_at timestamp.
+        write_completion_receipt(path, config.device_udid)
+
+    result = runner.initialize_state(
+        confirm_device_udid=config.device_udid,
+        confirm_backup_root=str(config.backup_root),
+        confirm_writer_stopped=True,
+    )
+
+    assert result == "initialized:next-slot-A-pending"
+    state = runner.state_store.load()
+    assert state.scheduler.last_slot is Slot.B
+    assert state.scheduler.pending_slot is Slot.A
+
+
 def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
