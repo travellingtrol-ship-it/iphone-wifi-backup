@@ -482,37 +482,64 @@ class TransactionManager:
         self._persist(replace(tx, writer_state=WriterState.STOPPED, writer_boot_id=None))
 
     def abort_preparing(self, *, writer_stopped: bool) -> str:
-        """Remove only this transaction's incomplete staging tree after writer exit is proven."""
+        """Leave an interrupted in-place target as unaccepted WIP; clean only legacy staging."""
         if not writer_stopped:
-            raise TransactionError("staging cleanup requires confirmed writer exit and reaping")
+            raise TransactionError("WIP cleanup requires confirmed writer exit and reaping")
         self._validate_storage()
         tx = self._tx()
-        if tx.phase is not TransactionPhase.PREPARING:
-            raise TransactionError("only a PREPARING transaction can be aborted this way")
+        in_place = tx.candidate_path == tx.active_path
+        allowed = {TransactionPhase.PREPARING}
+        if in_place:
+            allowed.update({
+                TransactionPhase.CANDIDATE_READY,
+                TransactionPhase.SWAP_INTENT,
+                TransactionPhase.NEW_INSTALLED,
+                TransactionPhase.INSTALLED_VERIFIED,
+            })
+        if tx.phase not in allowed:
+            raise TransactionError("transaction phase cannot be abandoned before commit")
         if tx.writer_state not in (WriterState.NOT_STARTED, WriterState.STOPPED):
-            raise TransactionError("staging cleanup requires a persisted STOPPED writer state")
-        staging_root = self._staging_root(tx)
-        marker_path = self._path(tx.candidate_path, must_exist=False) / MARKER_NAME
-        try:
-            marker_path.lstat()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise TransactionError(
-                f"cannot establish marker absence before staging cleanup: {exc}"
-            ) from exc
+            raise TransactionError("WIP cleanup requires a persisted STOPPED writer state")
+        candidate = self._path(tx.candidate_path)
+        if in_place:
+            if self._exists(tx.active_path):
+                directory_fd = os.open(
+                    candidate,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+                try:
+                    for name in (MARKER_NAME, ".backup-complete.json"):
+                        try:
+                            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                            raise NeedsOperatorError(f"refusing to clear unsafe WIP metadata: {name}")
+                        os.unlink(name, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         else:
-            raise TransactionError(
-                "marked candidate must be preserved for restartable registration recovery"
-            )
-        # Remove only this transaction's private staging directory. Never infer
-        # the cleanup target from an arbitrary candidate parent supplied in state.
-        safe_remove_tree(self.root, staging_root)
+            marker_path = candidate / MARKER_NAME
+            try:
+                marker_path.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise TransactionError(
+                    f"cannot establish marker absence before staging cleanup: {exc}"
+                ) from exc
+            else:
+                raise TransactionError(
+                    "marked candidate must be preserved for restartable registration recovery"
+                )
+            safe_remove_tree(self.root, self._staging_root(tx))
 
         def clear(state: PersistentState) -> PersistentState:
             current = state.transaction
             if current is None or current.transaction_id != tx.transaction_id:
-                raise TransactionError("transaction changed while aborting PREPARING")
+                raise TransactionError("transaction changed while aborting WIP")
             return PersistentState(
                 revision=state.revision,
                 scheduler=replace(state.scheduler, pending_slot=tx.slot),
@@ -526,7 +553,7 @@ class TransactionManager:
         self._fallback_alerted_transactions.discard(tx.transaction_id)
         self._fallback_audit_memo.discard(tx.transaction_id)
         return "aborted"
-
+    
     def register_candidate(self, tx: TransactionRecord) -> None:
         """Register a closed, marked and verified candidate before any slot rename."""
         self._validate_storage()
