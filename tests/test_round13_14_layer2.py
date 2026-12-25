@@ -129,9 +129,9 @@ def test_alert_quota_state_rejects_symlink(tmp_path):
     alerts = AlertService(store, RecordingDispatcher(), timezone_name="Europe/Brussels")
     now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
 
-    try:
-        alerts.send_typed_alert("needs_operator", Notification("test", "test", 3), now)
-    except RuntimeError as exc:
-        assert "single-link regular file" in str(exc)
-    else:
-        raise AssertionError("symlinked alert quota state was accepted")
+    assert alerts.send_typed_alert(
+        "needs_operator", Notification("test", "test", 3), now
+    ) == []
+    assert alerts.dispatcher.calls == []
+    assert (tmp_path / "alert-quota.json").is_symlink()
+    assert outside.read_text(encoding="utf-8") == '{"schema_version": 1}'
