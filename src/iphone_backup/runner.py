@@ -487,17 +487,19 @@ class BackupRunner:
             self.logger.critical("preserving PREPARING staging because writer exit is not proven")
             return
         if writer_stopped or current.writer_state in (WriterState.NOT_STARTED, WriterState.STOPPED):
-            if in_place:
-                self.transaction_manager.abort_preparing(writer_stopped=True)
-                return
             marker = Path(current.candidate_path) / ".iphone-backup-generation.json"
             if self._marker_entry_present(marker):
-                # Marker publication may have succeeded even if registration or
-                # its final state write failed. Preserve the candidate so restart
-                # can revalidate and complete registration idempotently.
+                # A marked in-place target has completed its writer and PAYLOAD_AUDIT
+                # marker publication. Preserve its PREPARING journal so recovery can
+                # revalidate it and finish registration; do not erase its evidence.
                 self.logger.critical(
-                    "preserving marked PREPARING candidate for restartable registration recovery"
+                    "preserving marked PREPARING generation for restartable registration recovery"
                 )
+                return
+            if in_place:
+                # An unmarked target remains WIP. Clear only its journal; the next
+                # attempt will retry this same slot and the other slot is untouched.
+                self.transaction_manager.abort_preparing(writer_stopped=True)
                 return
             self.transaction_manager.abort_preparing(writer_stopped=True)
 
