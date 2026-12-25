@@ -40,6 +40,7 @@ def evidence() -> VerificationEvidence:
         verified_at=now,
         file_count=2,
         manifest_ok=True,
+        payload_audit_ok=True,
     )
 
 
@@ -118,6 +119,8 @@ def setup_transaction(
             else lambda path, device_udid: read_marker(path).verification
         ),
     )
+    if not with_previous:
+        manager.bootstrap_in_progress = True
     tx = TransactionRecord(
         transaction_id=txid,
         slot=slot,
