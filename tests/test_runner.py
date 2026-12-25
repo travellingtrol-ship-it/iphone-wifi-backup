@@ -266,6 +266,25 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
     assert not (target / ".iphone-backup-generation.json").exists()
     assert runner.state_store.load().scheduler.pending_slot is Slot.B
 
+def test_unknown_laptop_battery_postpones_backup_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    unknown_laptop = SimpleNamespace(percent=None, charging=None)
+    charged_phone = SimpleNamespace(percent=100, charging=True)
+    monkeypatch.setattr(
+        "iphone_backup.runner.read_device_batteries",
+        lambda host, udid: SimpleNamespace(laptop=unknown_laptop, phone=charged_phone),
+    )
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+
+    assert runner.run_once(now) == "postponed-battery-low"
+    assert FakeBackupTool.calls == []
+    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+
+
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
