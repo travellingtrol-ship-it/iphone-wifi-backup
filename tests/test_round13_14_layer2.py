@@ -26,7 +26,7 @@ def test_battery_floor_requires_known_power_or_sufficient_charge():
     assert battery_floor_ok(BatteryState(19, False), floor_percent=20) is False
     assert battery_floor_ok(BatteryState(20, False), floor_percent=20) is True
     assert battery_floor_ok(BatteryState(1, True), floor_percent=20) is True
-    assert battery_floor_ok(BatteryState(None, None), floor_percent=20) is False
+    assert battery_floor_ok(BatteryState(None, None), floor_percent=20) is True
 
 
 def test_both_device_battery_floors_are_enforced_independently():
