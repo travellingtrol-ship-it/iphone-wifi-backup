@@ -7,7 +7,7 @@ import subprocess
 import time
 import threading
 from dataclasses import dataclass
-from .battery import DeviceBatteryStates, device_batteries_floor_ok
+from .battery import BatteryReadError, BatteryState, DeviceBatteryStates, device_batteries_floor_ok
 from pathlib import Path
 from typing import Callable
 
@@ -286,6 +286,8 @@ class PymobiledeviceBackupTool:
                 if self.device_battery_probe is not None and now >= next_battery_check:
                     try:
                         states = self.device_battery_probe()
+                    except BatteryReadError:
+                        states = DeviceBatteryStates(BatteryState(None, None), BatteryState(None, None))
                     except Exception as exc:
                         stop_and_notify()
                         raise BackupToolError(f"cannot monitor device batteries: {exc}") from exc
