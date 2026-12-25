@@ -140,6 +140,12 @@ class BackupRunner:
                     self.logger.exception("could not send low-space warning")
         return free
 
+    def _scheduler_policy(self) -> SchedulerPolicy:
+        return SchedulerPolicy(
+            backup_interval=timedelta(days=self.config.backup_interval_days),
+            full_interval_months=self.config.full_interval_months,
+        )
+
     def _update_scheduler(self, **changes) -> None:
         self.state_store.update(lambda state: replace(state, scheduler=replace(state.scheduler, **changes)))
 
@@ -705,7 +711,7 @@ class BackupRunner:
                 self._record_attempt_failure(state.scheduler.pending_slot or Slot.A, storage.reason)
                 return "postponed-low-space"
 
-            plan = plan_next_backup(state.scheduler, now)
+            plan = plan_next_backup(state.scheduler, now, self._scheduler_policy())
             zone = ZoneInfo(self.config.timezone_name)
             due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
             scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone) if due_date is not None else None
@@ -713,7 +719,7 @@ class BackupRunner:
                 plan.full
                 or (
                     scheduled_start is not None
-                    and full_refresh_due(state.scheduler, plan.slot, scheduled_start, SchedulerPolicy())
+                    and full_refresh_due(state.scheduler, plan.slot, scheduled_start, self._scheduler_policy())
                 )
             )
             prewarning_only = False
@@ -728,7 +734,7 @@ class BackupRunner:
                 elif now.astimezone(zone).date() < due_date:
                     return "not-due"
                 else:
-                    plan = replace(plan, due=True, full=full_refresh_due(state.scheduler, plan.slot, now, SchedulerPolicy()))
+                    plan = replace(plan, due=True, full=full_refresh_due(state.scheduler, plan.slot, now, self._scheduler_policy()))
             if full_scheduled:
                 plan = replace(plan, full=True)
 
@@ -782,6 +788,12 @@ class BackupRunner:
                         scheduler_now = self.state_store.load().scheduler
                         self._update_scheduler(full_prewarned_stages=tuple(dict.fromkeys((*scheduler_now.full_prewarned_stages, stage))))
                 return "not-due"
+
+            if device_batteries.laptop.percent is None and device_batteries.laptop.charging is None:
+                reason = "laptop battery unreadable"
+                self._notify_battery_postponed(plan.slot, reason)
+                self._record_attempt_failure(plan.slot, reason)
+                return "postponed-battery-low"
 
             if not device_batteries_floor_ok(device_batteries, laptop_floor_percent=self.config.laptop_battery_floor_start_percent, phone_floor_percent=self.config.phone_battery_floor_start_percent):
                 reason = f"laptop {device_batteries.laptop.percent}% (charging={device_batteries.laptop.charging}), phone {device_batteries.phone.percent}% (charging={device_batteries.phone.charging})"
