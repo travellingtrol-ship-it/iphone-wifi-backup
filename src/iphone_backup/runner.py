@@ -7,7 +7,7 @@ import os
 import stat
 from datetime import datetime, timezone, timedelta, time
 from zoneinfo import ZoneInfo
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -48,66 +48,107 @@ from .transaction import NeedsOperatorError, TransactionError, TransactionManage
 from .verification import EncryptedBackupVerifier, VerificationConfig, VerificationError, has_payload_audit_evidence
 
 
+@dataclass(frozen=True)
+class RunnerDependencies:
+    storage_guard: object
+    state_store: object
+    lock: object
+    verifier: object
+    settings_inventory: object
+    settings_audit: object
+    discovery: object
+    adopter: object
+    dispatcher: object
+    alerts: object
+    transaction_manager: object
+
+
 class BackupRunner:
-    def __init__(self, config: BackupConfig, *, logger: logging.Logger | None = None):
+    def __init__(
+        self,
+        config: BackupConfig,
+        *,
+        dependencies: RunnerDependencies | None = None,
+        logger: logging.Logger | None = None,
+    ):
         self.config = config
         self.logger = logger or logging.getLogger("iphone_backup")
         self._pending_storage_alert = False
         self._pending_storage_free: int | None = None
         self._writer_active = False
-        self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
-        self.state_store = StateStore(config.state_directory / "state.json")
-        self.lock = ExclusiveRunLock(config.lock_path)
-        self.verifier = EncryptedBackupVerifier(VerificationConfig(
-            device_udid=config.device_udid,
-            keyring_service=config.keyring_service,
-            secret_tool=config.secret_tool,
-        ))
-        self.settings_inventory = PyiosbackupSettingsInventory(self.verifier)
-        self.settings_audit = SettingsAudit(config.state_directory / "settings-audit")
-        self.discovery = BonjourDeviceDiscovery(
-            config.device_udid,
-            timeout_seconds=config.discovery_timeout_seconds,
-        )
-        self.adopter = LegacyGenerationAdopter(
-            config.backup_root,
-            self.storage_guard,
-            self.verifier.verify,
-        )
-        email = None
-        if config.notifications.email_sender and config.notifications.email_recipient:
-            email = EmailNotifier(
-                config.notifications.sendmail or "/usr/bin/msmtp",
-                config.notifications.email_sender,
-                config.notifications.email_recipient,
+        if dependencies is None:
+            # Keep construction at module scope so existing tests and callers
+            # can replace collaborators through the established monkeypatches.
+            self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+            self.state_store = StateStore(config.state_directory / "state.json")
+            self.lock = ExclusiveRunLock(config.lock_path)
+            self.verifier = EncryptedBackupVerifier(VerificationConfig(
+                device_udid=config.device_udid,
+                keyring_service=config.keyring_service,
+                secret_tool=config.secret_tool,
+            ))
+            self.settings_inventory = PyiosbackupSettingsInventory(self.verifier)
+            self.settings_audit = SettingsAudit(config.state_directory / "settings-audit")
+            self.discovery = BonjourDeviceDiscovery(
+                config.device_udid,
+                timeout_seconds=config.discovery_timeout_seconds,
             )
-        iphone = None
-        if config.notifications.ntfy_server and config.notifications.ntfy_topic:
-            token_provider = SecretToolTokenProvider(
-                config.notifications.ntfy_token_service,
-                config.notifications.ntfy_token_key,
-                config.secret_tool,
+            self.adopter = LegacyGenerationAdopter(
+                config.backup_root,
+                self.storage_guard,
+                self.verifier.verify,
             )
-            iphone = NtfyNotifier(
-                config.notifications.ntfy_server,
-                config.notifications.ntfy_topic,
-                token_provider,
+            email = None
+            if config.notifications.email_sender and config.notifications.email_recipient:
+                email = EmailNotifier(
+                    config.notifications.sendmail or "/usr/bin/msmtp",
+                    config.notifications.email_sender,
+                    config.notifications.email_recipient,
+                )
+            iphone = None
+            if config.notifications.ntfy_server and config.notifications.ntfy_topic:
+                token_provider = SecretToolTokenProvider(
+                    config.notifications.ntfy_token_service,
+                    config.notifications.ntfy_token_key,
+                    config.secret_tool,
+                )
+                iphone = NtfyNotifier(
+                    config.notifications.ntfy_server,
+                    config.notifications.ntfy_topic,
+                    token_provider,
+                )
+            self.dispatcher = NotificationDispatcher(email=email, iphone=iphone)
+            self.alerts = AlertService(
+                self.state_store,
+                self.dispatcher,
+                timezone_name=config.timezone_name,
+                min_free_bytes=config.min_free_bytes,
+                alert_free_bytes=config.alert_free_bytes,
             )
-        self.dispatcher = NotificationDispatcher(email=email, iphone=iphone)
-        self.notifications_configured = email is not None and iphone is not None
-        self.alerts = AlertService(
-            self.state_store,
-            self.dispatcher,
-            timezone_name=config.timezone_name,
-            min_free_bytes=config.min_free_bytes,
-            alert_free_bytes=config.alert_free_bytes,
-        )
-        self.transaction_manager = TransactionManager(
-            config.backup_root,
-            self.state_store,
-            self.storage_guard,
-            verification_runner=self.verifier.verify,
-            alert_on_fallback_warning=self._send_fallback_alert,
+            self.transaction_manager = TransactionManager(
+                config.backup_root,
+                self.state_store,
+                self.storage_guard,
+                verification_runner=self.verifier.verify,
+                alert_on_fallback_warning=self._send_fallback_alert,
+            )
+        else:
+            self.storage_guard = dependencies.storage_guard
+            self.state_store = dependencies.state_store
+            self.lock = dependencies.lock
+            self.verifier = dependencies.verifier
+            self.settings_inventory = dependencies.settings_inventory
+            self.settings_audit = dependencies.settings_audit
+            self.discovery = dependencies.discovery
+            self.adopter = dependencies.adopter
+            self.dispatcher = dependencies.dispatcher
+            self.alerts = dependencies.alerts
+            self.transaction_manager = dependencies.transaction_manager
+        self.notifications_configured = bool(
+            config.notifications.email_sender
+            and config.notifications.email_recipient
+            and config.notifications.ntfy_server
+            and config.notifications.ntfy_topic
         )
 
     def _send_fallback_alert(self, message: str) -> None:
