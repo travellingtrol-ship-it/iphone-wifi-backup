@@ -39,8 +39,9 @@ def read_laptop_battery() -> BatteryState:
         ac_read_succeeded = False
         for source in ac_sources:
             try:
+                online = source.read_text().strip() == "1"
                 ac_read_succeeded = True
-                powered = powered or source.read_text().strip() == "1"
+                powered = powered or online
             except OSError:
                 continue
         if not ac_read_succeeded:

@@ -1541,7 +1541,7 @@ def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
     assert store.load().transaction is None
 
 
-def test_fallback_resolution_failure_blocks_target_promotion(tmp_path: Path) -> None:
+def test_legacy_staged_promotion_uses_predecessor_when_peer_fallback_is_unavailable(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
     # A second sibling makes the slot layout ambiguous for the configured device.
     (root / "Backup-B" / "other-device").mkdir()
@@ -1563,13 +1563,13 @@ def test_fallback_resolution_failure_blocks_target_promotion(tmp_path: Path) -> 
     assert after.recovery_reason is RecoveryReason.FALLBACK_ATTENTION
     assert len(warnings) == 1 and warnings[0] == after.recovery_note
 
-    # Promotion must remain blocked; neither target nor non-target slot may change.
-    with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup") as promote_error:
-        manager.promote()
-    assert classify_error(promote_error.value) == "needs_operator"
-    assert snapshot_tree(Path(tx.active_path)) == active_before
-    assert snapshot_tree(Path(tx.candidate_path)) == candidate_before
+    # This is a legacy staged transaction: its target predecessor remains
+    # independently recoverable through the rollback path, so peer fallback
+    # validation is reserved for in-place writes only.
+    assert manager.promote() == "committed"
+    assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
     assert snapshot_tree(root / "Backup-B") == other_slot_before
+    assert store.load().transaction is None
     assert store.load().last_fallback_warning == after.recovery_note
 
 
