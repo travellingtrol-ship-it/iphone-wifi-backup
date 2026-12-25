@@ -58,6 +58,14 @@ class WriterState(StrEnum):
     STOPPED = "STOPPED"
 
 
+class RecoveryReason(StrEnum):
+    NONE = "none"
+    FALLBACK_ATTENTION = "fallback_attention"
+    ABANDONMENT_IN_PROGRESS = "abandonment_in_progress"
+    RECEIPT_MISSING_SWAP = "receipt_missing_swap"
+    TARGET_PREDECESSOR_WORK_IN_PROGRESS = "target_predecessor_work_in_progress"
+
+
 def _aware_datetime(value: Any, field_name: str) -> datetime | None:
     if value is None:
         return None
@@ -206,6 +214,7 @@ class TransactionRecord:
     full_backup: bool
     previous_uuid: str | None = None
     recovery_note: str | None = None
+    recovery_reason: RecoveryReason = RecoveryReason.NONE
     operator_resume_phase: TransactionPhase | None = None
     writer_state: WriterState = WriterState.NOT_STARTED
     writer_pgid: int | None = None
@@ -232,6 +241,8 @@ class TransactionRecord:
             raise ModelError("incremental transactions require a previous generation UUID")
         if self.recovery_note is not None and not isinstance(self.recovery_note, str):
             raise ModelError("recovery_note must be text or null")
+        if not isinstance(self.recovery_reason, RecoveryReason):
+            raise ModelError("recovery_reason must be a RecoveryReason")
         if self.operator_resume_phase is not None and not isinstance(self.operator_resume_phase, TransactionPhase):
             raise ModelError("operator_resume_phase must be a TransactionPhase or null")
         if self.operator_resume_phase is not None and self.phase is not TransactionPhase.NEEDS_OPERATOR:
@@ -251,8 +262,8 @@ class TransactionRecord:
                  self.rejected_path, self.quarantine_path)
         if any(not isinstance(path, str) or not path.startswith("/") for path in paths):
             raise ModelError("all transaction paths must be absolute paths")
-        if len(set(paths)) != len(paths):
-            raise ModelError("transaction paths must be distinct")
+        if self.candidate_path != self.active_path and len(set(paths)) != len(paths):
+            raise ModelError("transaction paths must be distinct except for the in-place candidate/active path")
         if not isinstance(self.created_at, datetime) or self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
             raise ModelError("created_at must be a timezone-aware datetime")
 
@@ -271,6 +282,7 @@ class TransactionRecord:
             "full_backup": self.full_backup,
             "previous_uuid": str(UUID(self.previous_uuid)) if self.previous_uuid else None,
             "recovery_note": self.recovery_note,
+            "recovery_reason": self.recovery_reason.value,
             "operator_resume_phase": self.operator_resume_phase.value if self.operator_resume_phase else None,
             "writer_state": self.writer_state.value,
             "writer_pgid": self.writer_pgid,
@@ -285,7 +297,7 @@ class TransactionRecord:
         _keys(data, {"transaction_id", "slot", "phase", "candidate_path", "active_path",
                      "rollback_path", "rejected_path", "quarantine_path", "candidate_uuid",
                      "device_udid", "full_backup", "previous_uuid", "recovery_note",
-                     "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
+                     "recovery_reason", "operator_resume_phase", "writer_state", "writer_pgid", "writer_boot_id",
                      "durability", "created_at", "verification"}, "transaction")
         try:
             return cls(
@@ -302,6 +314,7 @@ class TransactionRecord:
                 full_backup=data["full_backup"],
                 previous_uuid=data.get("previous_uuid"),
                 recovery_note=data.get("recovery_note"),
+                recovery_reason=RecoveryReason(data.get("recovery_reason", RecoveryReason.NONE.value)),
                 operator_resume_phase=(
                     TransactionPhase(data["operator_resume_phase"])
                     if data.get("operator_resume_phase") is not None else None
