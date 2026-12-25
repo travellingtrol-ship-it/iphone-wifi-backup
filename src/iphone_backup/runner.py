@@ -333,7 +333,7 @@ class BackupRunner:
         for result in results:
             if not result.delivered:
                 self.logger.error("attempt deadline notification failed for %s: %s", result.channel, result.error)
-        return any(result.delivered for result in results)
+        return bool(results) and all(result.delivered for result in results)
 
     def _info_plist_signature(self, candidate_path: Path) -> tuple[int, int, int, int, int] | None:
         info_path = candidate_path / "Info.plist"
