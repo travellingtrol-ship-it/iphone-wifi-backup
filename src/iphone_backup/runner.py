@@ -915,13 +915,19 @@ class BackupRunner:
             zone = ZoneInfo(self.config.timezone_name)
             due_date = plan.due_at.astimezone(zone).date() if plan.due_at is not None else None
             scheduled_start = datetime.combine(due_date, time(2, 0), tzinfo=zone) if due_date is not None else None
-            full_scheduled = bool(
-                plan.full
-                or (
-                    scheduled_start is not None
-                    and full_refresh_due(state.scheduler, plan.slot, scheduled_start, self._scheduler_policy())
-                )
+            full_a_scheduled = bool(
+                scheduled_start is not None
+                and full_refresh_due(state.scheduler, Slot.A, scheduled_start, self._scheduler_policy())
             )
+            full_b_scheduled = bool(
+                scheduled_start is not None
+                and full_refresh_due(state.scheduler, Slot.B, scheduled_start, self._scheduler_policy())
+            )
+            full_scheduled = bool(plan.full or full_a_scheduled or full_b_scheduled)
+            if not plan.due and full_a_scheduled:
+                plan = replace(plan, slot=Slot.A, full=True)
+            elif not plan.due and full_b_scheduled:
+                plan = replace(plan, slot=Slot.B, full=True)
             prewarning_only = False
             if not plan.due:
                 if scheduled_start is None:
