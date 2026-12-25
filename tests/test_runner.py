@@ -193,16 +193,16 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
 
     runner.transaction_manager.clock = lambda: start
     first = runner.run_once(start)
-    runner.transaction_manager.clock = lambda: start + timedelta(days=5)
-    second = runner.run_once(start + timedelta(days=5))
+    runner.transaction_manager.clock = lambda: start
+    second = runner.run_once(start)
     active_a = config.backup_root / "Backup-A" / config.device_udid
     active_b = config.backup_root / "Backup-B" / config.device_udid
     non_target_before = {
         item.relative_to(active_b).as_posix(): item.read_bytes()
         for item in active_b.rglob("*") if item.is_file()
     }
-    runner.transaction_manager.clock = lambda: start + timedelta(days=10)
-    third = runner.run_once(start + timedelta(days=10))
+    runner.transaction_manager.clock = lambda: start + timedelta(days=5)
+    third = runner.run_once(start + timedelta(days=5))
 
     assert first.startswith("backup-complete:A:full")
     assert second.startswith("backup-complete:B:full")
@@ -218,8 +218,10 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     state = runner.state_store.load()
     assert state.scheduler.last_slot is Slot.A
     assert state.scheduler.last_full_a_at == start
-    assert state.scheduler.last_full_b_at == start + timedelta(days=5)
-    assert state.scheduler.last_success_at == start + timedelta(days=10)
+    assert state.scheduler.last_full_b_at == start
+    assert state.scheduler.full_a_anchor_at == start
+    assert state.scheduler.bootstrap_completed_at == start
+    assert state.scheduler.last_success_at == start + timedelta(days=5)
     assert state.transaction is None
 
     assert (active_a / ".iphone-backup-generation.json").is_file()
