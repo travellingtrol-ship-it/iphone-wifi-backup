@@ -14,7 +14,7 @@ from .durability import durable_candidate
 from .generation import GenerationError, GenerationMarker, MARKER_NAME, read_marker, update_marker, write_marker
 from .models import DurabilityEvidence, Slot, VerificationEvidence, VerificationLevel
 from .storage import path_under_root
-from .verification import has_payload_audit_evidence
+from .verification import has_payload_audit_evidence, receipt_size_limit
 
 
 class AdoptionError(RuntimeError):
@@ -36,7 +36,7 @@ class LegacyGenerationAdopter:
         self.tool_version = tool_version
 
     @staticmethod
-    def _receipt_finished_at(path: Path) -> datetime:
+    def _receipt_finished_at(path: Path, *, file_count: int) -> datetime:
         receipt = path / ".backup-complete.json"
         fd = -1
         try:
@@ -48,8 +48,9 @@ class LegacyGenerationAdopter:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise AdoptionError("completion receipt is not a regular single-link file")
-            if info.st_size > 2 * 1024 * 1024 * 1024:
-                raise AdoptionError("completion receipt exceeds the 2 GiB safety limit")
+            max_bytes = receipt_size_limit(file_count)
+            if info.st_size > max_bytes:
+                raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -61,8 +62,8 @@ class LegacyGenerationAdopter:
                     break
                 chunks.append(piece)
                 total += len(piece)
-                if total > 2 * 1024 * 1024 * 1024:
-                    raise AdoptionError("completion receipt exceeds the 2 GiB safety limit")
+                if total > max_bytes:
+                    raise AdoptionError("completion receipt exceeds its manifest-derived size limit")
             payload = json.loads(b"".join(chunks).decode("utf-8"))
             value = payload.get("finished_at") if isinstance(payload, dict) else None
             if not isinstance(value, str):
@@ -122,7 +123,7 @@ class LegacyGenerationAdopter:
         revalidate_path_identity()
         # Verify the receipt and payload before changing or creating a marker.
         evidence = self._verify(path, device_udid)
-        finished_at = self._receipt_finished_at(path)
+        finished_at = self._receipt_finished_at(path, file_count=evidence.file_count)
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
