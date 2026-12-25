@@ -37,6 +37,7 @@ def legacy_backup(root: Path, device_udid: str = "device-1") -> Path:
         "writer_exit": 0,
         "backup_udid": device_udid,
         "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+        "payload_hashes": {},
         "finished_at": datetime(2025, 1, 2, tzinfo=timezone.utc).isoformat(),
     }
     (path / ".backup-complete.json").write_text(json.dumps(receipt), encoding="utf-8")
@@ -274,3 +275,33 @@ def test_adoption_receipt_reader_rejects_over_64_mib(tmp_path: Path) -> None:
         stream.truncate(MAX_RECEIPT_BYTES + 1)
     with pytest.raises(AdoptionError, match="manifest-derived size limit"):
         LegacyGenerationAdopter._receipt_finished_at(path, file_count=1_000_000)
+
+def test_adoption_rejects_receipt_missing_payload_hashes(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    receipt_path = path / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    del receipt["payload_hashes"]
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    with pytest.raises(AdoptionError, match="no per-payload hash map"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
+
+def test_adoption_rejects_malformed_payload_hashes(tmp_path: Path) -> None:
+    root = tmp_path / "ssd"
+    root.mkdir()
+    path = legacy_backup(root)
+    receipt_path = path / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["payload_hashes"] = {"not-a-file-id": "0" * 64}
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    adopter = LegacyGenerationAdopter(root, FakeGuard(), lambda directory, udid: evidence())
+
+    with pytest.raises(AdoptionError, match="invalid per-payload hash map"):
+        adopter.adopt(path, slot=Slot.A, device_udid="device-1")
+    assert not (path / ".iphone-backup-generation.json").exists()
+
