@@ -189,7 +189,7 @@ class EncryptedBackupVerifier:
 
     def _require_completion_marker(
         self, backup_directory: Path, expected_udid: str, *, max_bytes: int
-    ) -> tuple[str, dict[str, str]]:
+    ) -> tuple[str, dict[str, str], int]:
         """Completion proof: receipt written only after clean writer exit.
         Returns the manifest digest and per-payload SHA-256 map."""
         import json
@@ -292,7 +292,7 @@ class EncryptedBackupVerifier:
                 or re.fullmatch(r"[0-9a-f]{64}", value) is None
             ):
                 raise VerificationError("backup completion receipt has an invalid per-payload hash map")
-        return digest, payload_hashes
+        return digest, payload_hashes, total
 
     @staticmethod
     def _read_manifest_bytes(backup_directory: Path) -> bytes:
@@ -457,7 +457,7 @@ class EncryptedBackupVerifier:
             raise VerificationError("requested device identity differs from verifier configuration")
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
-        expected_manifest_digest, _receipt_payload_hashes = self._require_completion_marker(
+        expected_manifest_digest, _receipt_payload_hashes, _receipt_size = self._require_completion_marker(
             backup_directory, expected_udid, max_bytes=MAX_RECEIPT_BYTES
         )
         manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
@@ -768,6 +768,9 @@ class EncryptedBackupVerifier:
         try:
             if not backup_directory.is_dir() or backup_directory.is_symlink():
                 raise VerificationError("backup directory is missing or is not a real directory")
+            expected_manifest_digest, receipt_payload_hashes, receipt_size = self._require_completion_marker(
+                backup_directory, expected_udid, max_bytes=MAX_RECEIPT_BYTES
+            )
             manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
@@ -775,9 +778,8 @@ class EncryptedBackupVerifier:
                 file_count, _total_size, details, actual_payload_hashes = self._audit_payload(
                     backup, backup_directory
                 )
-            expected_manifest_digest, receipt_payload_hashes = self._require_completion_marker(
-                backup_directory, expected_udid, max_bytes=receipt_size_limit(file_count)
-            )
+            if receipt_size > receipt_size_limit(file_count):
+                raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
             actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
             if actual_digest != expected_manifest_digest:
                 raise VerificationError("backup completion receipt does not match Manifest.db contents")
