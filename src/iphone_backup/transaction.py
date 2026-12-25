@@ -115,8 +115,15 @@ class TransactionManager:
         return path_under_root(self.root, Path(value), allow_missing=not must_exist)
 
     def _staging_root(self, tx: TransactionRecord) -> Path:
-        """Return this transaction's private staging directory and enforce its layout."""
+        """Validate either the in-place slot directory or legacy private staging path."""
         candidate = self._path(tx.candidate_path)
+        active = self._path(tx.active_path)
+        if candidate == active:
+            relative = candidate.relative_to(self.root)
+            parts = relative.parts
+            if len(parts) != 2 or parts[0] not in {"Backup-A", "Backup-B"}:
+                raise TransactionError("in-place candidate must be the configured slot's device directory")
+            return candidate
         relative = candidate.relative_to(self.root)
         parts = relative.parts
         if (
@@ -371,20 +378,31 @@ class TransactionManager:
             raise TransactionError("new transaction must begin in PREPARING")
         if tx.writer_state is not WriterState.NOT_STARTED or tx.writer_pgid is not None:
             raise TransactionError("new transactions must begin before the backup writer starts")
+        in_place = tx.candidate_path == tx.active_path
         self._staging_root(tx)
         if self.state_store.load().transaction is not None:
             raise TransactionError("another transaction is already active")
         for value in (tx.candidate_path, tx.active_path, tx.rollback_path,
                       tx.rejected_path, tx.quarantine_path):
             self._path(value)
-        if self._exists(tx.candidate_path):
-            raise TransactionError("candidate path already exists before PREPARING")
-        if self._exists(tx.active_path):
-            if tx.previous_uuid is None:
-                raise TransactionError("active generation exists but transaction has no previous UUID")
-            self._assert_previous(tx, tx.active_path)
-        elif tx.previous_uuid is not None:
-            raise TransactionError("previous generation UUID was supplied but active path is absent")
+        if in_place:
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    if not tx.full_backup:
+                        raise TransactionError("damaged target predecessor requires a full replacement")
+                else:
+                    self._assert_previous(tx, tx.active_path)
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
+        else:
+            if self._exists(tx.candidate_path):
+                raise TransactionError("candidate path already exists before PREPARING")
+            if self._exists(tx.active_path):
+                if tx.previous_uuid is None:
+                    raise TransactionError("active generation exists but transaction has no previous UUID")
+                self._assert_previous(tx, tx.active_path)
+            elif tx.previous_uuid is not None:
+                raise TransactionError("previous generation UUID was supplied but active path is absent")
         for value in (tx.rollback_path, tx.rejected_path, tx.quarantine_path):
             if self._exists(value):
                 raise TransactionError(f"transaction destination already exists: {value}")
