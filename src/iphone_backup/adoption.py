@@ -46,8 +46,10 @@ class LegacyGenerationAdopter:
                 | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
             )
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
-                raise AdoptionError("completion receipt is not a safe bounded regular file")
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AdoptionError("completion receipt is not a regular single-link file")
+            if info.st_size > 65536:
+                raise AdoptionError("completion receipt exceeds its size limit")
             raw = os.read(fd, 65537)
             if len(raw) > 65536:
                 raise AdoptionError("completion receipt exceeds its size limit")
@@ -104,6 +106,8 @@ class LegacyGenerationAdopter:
                 raise AdoptionError("legacy generation path identity changed during adoption")
 
         revalidate_path_identity()
+        # Verify the receipt and payload before changing or creating a marker.
+        evidence = self._verify(path, device_udid)
         finished_at = self._receipt_finished_at(path)
         marker_path = path / MARKER_NAME
         try:
@@ -124,11 +128,15 @@ class LegacyGenerationAdopter:
                 raise AdoptionError("existing generation marker belongs to another slot or device")
             if marker.created_at != finished_at:
                 marker = replace(marker, created_at=finished_at)
-                write_marker(path, marker)
+                update_marker(
+                    path,
+                    marker,
+                    expected_generation_uuid=marker.generation_uuid,
+                    expected_transaction_id=marker.transaction_id,
+                )
                 needs_barrier = True
             needs_barrier = needs_barrier or marker.durability is None or marker.durability.filesystem_type != filesystem_type
         else:
-            evidence = self._verify(path, device_udid)
             marker = GenerationMarker(
                 generation_uuid=str(uuid4()),
                 transaction_id=str(uuid4()),
