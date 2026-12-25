@@ -303,7 +303,7 @@ class SettingsAudit:
                 if match:
                     archives.append((int(match.group(1)), name))
             records: list[dict] = []
-            for _, name in sorted(archives):
+            for _, name in sorted(archives)[-3:]:
                 records.extend(self._read_log_file(parent_fd, name, repair_tail=False))
             records.extend(self._read_log_file(parent_fd, self.log_path.name, repair_tail=True))
             # Re-establish directory-entry durability as well: an earlier
