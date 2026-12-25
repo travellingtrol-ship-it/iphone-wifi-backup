@@ -291,6 +291,13 @@ def _legacy_test_backup(path: Path, *, encrypted: bool = True) -> Path:
     connection.execute("CREATE TABLE Files (fileID TEXT)")
     (path / "Manifest.db").write_bytes(connection.serialize()); connection.close()
     _write_completion_marker(path, udid="device-1")
+    receipt_path = path / ".backup-complete.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["payload_hashes"] = {
+        f"{index + 1:040x}": hashlib.sha256(f"payload-{index}".encode()).hexdigest()
+        for index in range(3)
+    }
+    receipt_path.write_text(json.dumps(receipt))
     return path
 
 def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,8 +375,9 @@ def test_manifest_sqlite_temp_store_is_memory_only() -> None:
 
 def test_verify_accepts_valid_receipt(tmp_path: Path) -> None:
     backup_dir = _make_fake_backup(tmp_path)
-    digest = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E")
+    digest, payload_hashes = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))._require_completion_marker(backup_dir, "00008110-001234567890001E")
     assert isinstance(digest, str) and len(digest) == 64
+    assert payload_hashes == {}
 
 def test_verify_candidate_passes_without_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backup_dir = _make_fake_backup(tmp_path); (backup_dir / ".backup-complete.json").unlink()
