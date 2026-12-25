@@ -104,6 +104,7 @@ class LegacyGenerationAdopter:
                 raise AdoptionError("legacy generation path identity changed during adoption")
 
         revalidate_path_identity()
+        finished_at = self._receipt_finished_at(path)
         marker_path = path / MARKER_NAME
         try:
             marker_path.lstat()
@@ -121,7 +122,11 @@ class LegacyGenerationAdopter:
                 raise AdoptionError(f"existing generation marker is invalid: {exc}") from exc
             if marker.slot is not slot or marker.device_udid.casefold() != device_udid.casefold():
                 raise AdoptionError("existing generation marker belongs to another slot or device")
-            needs_barrier = marker.durability is None or marker.durability.filesystem_type != filesystem_type
+            if marker.created_at != finished_at:
+                marker = replace(marker, created_at=finished_at)
+                write_marker(path, marker)
+                needs_barrier = True
+            needs_barrier = needs_barrier or marker.durability is None or marker.durability.filesystem_type != filesystem_type
         else:
             evidence = self._verify(path, device_udid)
             marker = GenerationMarker(
@@ -131,7 +136,7 @@ class LegacyGenerationAdopter:
                 device_udid=device_udid,
                 backup_format="mobilebackup2",
                 tool_version=self.tool_version,
-                created_at=self._receipt_finished_at(path),
+                created_at=finished_at,
                 full_backup=None,
                 parent_uuid=None,
                 verification=evidence,
