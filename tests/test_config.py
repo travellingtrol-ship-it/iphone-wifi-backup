@@ -212,3 +212,27 @@ def test_config_rejects_relative_paths_before_canonicalization(tmp_path: Path) -
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="mountpoint must be an absolute path"):
         BackupConfig.load(path)
+
+
+
+def test_config_accepts_custom_backup_and_full_intervals(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        '[schedule]\ntimezone = "Europe/Brussels"',
+        '[schedule]\ntimezone = "Europe/Brussels"\nbackup_interval_days = 1\nfull_interval_months = 6',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    config = BackupConfig.load(path)
+    assert config.backup_interval_days == 1
+    assert config.full_interval_months == 6
+
+
+def test_config_rejects_lock_path_collision_with_alert_quota_file(tmp_path: Path) -> None:
+    text = config_text(tmp_path).replace(
+        f'lock_path = "{tmp_path}/internal/state/runner.lock"',
+        f'lock_path = "{tmp_path}/internal/state/alert-quota.json"',
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigurationError, match="lock_path"):
+        BackupConfig.load(path)
