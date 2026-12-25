@@ -1104,7 +1104,7 @@ class BackupRunner:
                     device_udid=device_udid,
                 )
             except AdoptionError as exc:
-                self.logger.warning("target predecessor in slot %s is damaged; a full replacement will be staged: %s", plan.slot.value, exc)
+                self.logger.warning("target predecessor in slot %s is damaged; a full replacement will be written in place: %s", plan.slot.value, exc)
             else:
                 previous_uuid = previous_marker.generation_uuid
                 previous_full_backup = previous_marker.full_backup
@@ -1144,7 +1144,7 @@ class BackupRunner:
             previous_uuid=previous_uuid,
         )
         self.transaction_manager.begin_preparing(tx)
-        transaction_started = True
+        ctx.transaction_started = True
         # The other slot must be a fully accepted backup before this target
         # slot is modified. Bootstrap's first Full A is the sole empty-root
         # exception; the immediately following Full B must see accepted A.
@@ -1214,7 +1214,7 @@ class BackupRunner:
         now = ctx.now
         tool_config = BackupToolConfig(
             executable=self.config.pymobiledevice3,
-            prepared.device_udid=prepared.device_directory_name,
+            device_udid=prepared.device_directory_name,
             mobdev2_host=prepared.device.host,
             timeout_seconds=self.config.backup_timeout_seconds,
             space_check_interval_seconds=self.config.space_check_interval_seconds,
@@ -1238,11 +1238,11 @@ class BackupRunner:
         )
         info_signature_before = self._info_plist_signature(prepared.candidate_path)
         self.transaction_manager.mark_writer_starting(prepared.transaction_id)
-        writer_stopped = False
+        ctx.writer_stopped = False
         try:
             try:
                 self._writer_active = True
-                backup_tool.run(prepared.candidate_parent, prepared.full=prepared.full, storage_mount=self.config.storage_mountpoint)
+                backup_tool.run(prepared.candidate_parent, full=prepared.full, storage_mount=self.config.storage_mountpoint)
             finally:
                 self._writer_active = False
                 if self._pending_storage_alert:
@@ -1254,7 +1254,7 @@ class BackupRunner:
                             self.alerts.storage_alert(free_at_warning, now)
                     except Exception:
                         self.logger.exception("could not send deferred low-space warning")
-            writer_stopped = True
+            ctx.writer_stopped = True
             self.storage_guard.validate()
             info_signature_after = self._info_plist_signature(prepared.candidate_path)
             if info_signature_after is None or info_signature_after == info_signature_before:
@@ -1262,12 +1262,12 @@ class BackupRunner:
                     "pymobiledevice3 returned without updating Info.plist; no completed backup attempt was evidenced"
                 )
         except ShutdownIncompleteError:
-            writer_stopped = False
+            ctx.writer_stopped = False
             raise
         except BackupToolError:
             # Assumption: BackupToolError is raised by PymobiledeviceBackupTool.run only
             # after the writer process has exited (see backup_tool.py).
-            writer_stopped = True
+            ctx.writer_stopped = True
             raise
 
         if prepared.candidate_path.is_symlink() or not prepared.candidate_path.is_dir():
@@ -1329,9 +1329,9 @@ class BackupRunner:
             raise VerificationError("candidate did not retain PAYLOAD_AUDIT evidence after receipt publication")
         marker = GenerationMarker(
             generation_uuid=prepared.candidate_uuid,
-            prepared.transaction_id=prepared.transaction_id,
+            transaction_id=prepared.transaction_id,
             slot=prepared.plan.slot,
-            prepared.device_udid=prepared.device_udid,
+            device_udid=prepared.device_udid,
             backup_format="mobilebackup2",
             tool_version=self._tool_version(),
             created_at=now.astimezone(timezone.utc),
