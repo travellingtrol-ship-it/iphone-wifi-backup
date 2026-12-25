@@ -458,7 +458,9 @@ class EncryptedBackupVerifier:
             raise VerificationError("requested device identity differs from verifier configuration")
         if not backup_directory.is_dir() or backup_directory.is_symlink():
             raise VerificationError("backup directory is missing or is not a real directory")
-        expected_manifest_digest, _receipt_payload_hashes = self._require_completion_marker(backup_directory, expected_udid)
+        expected_manifest_digest, _receipt_payload_hashes = self._require_completion_marker(
+            backup_directory, expected_udid, max_bytes=MAX_RECEIPT_BYTES
+        )
         manifest_bytes_for_digest = self._read_manifest_bytes(backup_directory)
         actual_digest = hashlib.sha256(manifest_bytes_for_digest).hexdigest()
         if actual_digest != expected_manifest_digest:
