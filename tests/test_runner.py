@@ -329,6 +329,24 @@ def test_runner_aborts_preparing_and_preserves_active_generation_on_tool_failure
     assert not (target / ".iphone-backup-generation.json").exists()
 
 
+def test_storage_preflight_postpones_when_estimated_growth_would_consume_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    monkeypatch.setattr(
+        "iphone_backup.runner.shutil.disk_usage",
+        lambda _path: SimpleNamespace(total=60 * 1024**3, free=10 * 1024**3),
+    )
+
+    result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "postponed-low-space"
+    assert FakeBackupTool.calls == []
+    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+
+
 def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
