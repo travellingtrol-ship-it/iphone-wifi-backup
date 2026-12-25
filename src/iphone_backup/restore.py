@@ -230,7 +230,9 @@ class BackupRestorer:
             raise RestoreError("external backup SSD identity check failed") from exc
 
         source_udid = self.config.device_udid
-        available = available_slots if available_slots is not None else self._inspect_restore_slots(filesystem_type)
+        # The earlier CLI listing is informational only. Re-audit both slots
+        # while this method holds the exclusive operation lock.
+        available = self._inspect_restore_slots(filesystem_type)
         accepted_backups = [item for item in available if item.get("accepted") is True]
         if len(accepted_backups) == 1 and not confirm_only_backup:
             raise RestoreError("only one accepted backup is available; repeat restore with explicit single-backup confirmation")
