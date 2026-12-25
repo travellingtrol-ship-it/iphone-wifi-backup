@@ -1046,7 +1046,12 @@ class TransactionManager:
                     return PersistentState(
                         revision=state.revision,
                         scheduler=scheduler,
-                        transaction=replace(tx, phase=TransactionPhase.COMMITTED, recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None)),
+                        transaction=replace(
+                            tx,
+                            phase=TransactionPhase.COMMITTED,
+                            recovery_note=(tx.recovery_note if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else None),
+                            recovery_reason=(tx.recovery_reason if tx.recovery_reason is RecoveryReason.FALLBACK_ATTENTION else RecoveryReason.NONE),
+                        ),
                         last_storage_alert_at=state.last_storage_alert_at,
                         last_full_backup_alert_at=state.last_full_backup_alert_at,
                         pending_settings_audit=PendingSettingsAudit(
