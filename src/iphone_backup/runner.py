@@ -950,18 +950,16 @@ class BackupRunner:
             if full_scheduled:
                 plan = replace(plan, full=True)
 
+            # Decide the 02:00 gate before any attempt/deadline/backoff bookkeeping.
+            if not prewarning_only and scheduled_start is not None and not bootstrap and now.astimezone(zone) < scheduled_start:
+                return "not-due"
+
             if not prewarning_only and state.scheduler.attempt_next_retry_at is not None and now < state.scheduler.attempt_next_retry_at:
                 return "backoff"
             if not prewarning_only and not storage.proceed:
                 self.logger.warning("backup postponed: %s", storage.reason)
-                try:
-                    self._record_attempt_failure(state.scheduler.pending_slot or Slot.A, storage.reason)
-                except Exception:
-                    self.logger.exception("could not record low-storage postponement")
+                self._record_failure_safely(state.scheduler.pending_slot or Slot.A, storage.reason)
                 return "postponed-low-space"
-
-            if not prewarning_only and scheduled_start is not None and not bootstrap and now.astimezone(zone) < scheduled_start:
-                return "not-due"
 
             if not prewarning_only and state.scheduler.attempt_started_at is not None:
                 elapsed = now - state.scheduler.attempt_started_at
