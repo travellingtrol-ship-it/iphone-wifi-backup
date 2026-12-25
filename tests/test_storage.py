@@ -417,6 +417,23 @@ def test_resolve_device_backup_path_preserves_legacy_udid_directory_spelling(tmp
     assert resolved.name == legacy_name
 
 
+def test_resolve_device_backup_path_symlink_is_operator_required(tmp_path: Path) -> None:
+    from iphone_backup.errors import classify_error
+    from iphone_backup.storage import UnsafeBackupPathError
+
+    backup_root = tmp_path / "ssd"
+    slot_root = backup_root / "Backup-A"
+    slot_root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (slot_root / "device-1").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UnsafeBackupPathError, match="must not be a symlink") as raised:
+        storage_module.resolve_device_backup_path(backup_root, slot_root, "device-1")
+
+    assert classify_error(raised.value) == "needs_operator"
+
+
 def test_resolve_device_backup_path_rejects_multiple_or_unrelated_children(tmp_path: Path) -> None:
     backup_root = tmp_path / "ssd"
     slot_root = backup_root / "Backup-A"
