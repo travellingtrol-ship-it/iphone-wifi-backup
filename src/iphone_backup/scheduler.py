@@ -59,16 +59,33 @@ def next_slot(state: SchedulerState) -> Slot:
     return Slot.B if state.last_slot is Slot.A else Slot.A
 
 
+def _next_anchor_date(anchor: datetime, completed_at: datetime, months: int) -> datetime:
+    """Return the next fixed-grid date after the last completed Full A."""
+    step = 1
+    due = add_calendar_months(anchor, months * step)
+    while due <= completed_at:
+        step += 1
+        due = add_calendar_months(anchor, months * step)
+    return due
+
+
 def full_refresh_due(state: SchedulerState, slot: Slot, now: datetime, policy: SchedulerPolicy) -> bool:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("current time must be timezone-aware")
+    now = now.astimezone(timezone.utc)
     if slot is Slot.A:
-        return state.last_full_a_at is None or now >= add_calendar_months(
-            state.last_full_a_at, policy.full_interval_months
-        )
+        if state.last_full_a_at is None:
+            return True
+        anchor = state.full_a_anchor_at or state.last_full_a_at
+        return now >= _next_anchor_date(anchor, state.last_full_a_at, policy.full_interval_months)
     if state.last_full_a_at is None:
         return False
+    # A B refresh belongs to the most recently completed A refresh. The
+    # bootstrap B on Day 1 therefore satisfies that cycle and is not repeated
+    # five days later.
     b_due_at = state.last_full_a_at + policy.full_stagger
     return now >= b_due_at and (
-        state.last_full_b_at is None or state.last_full_b_at < b_due_at
+        state.last_full_b_at is None or state.last_full_b_at < state.last_full_a_at
     )
 
 
@@ -80,7 +97,6 @@ def plan_next_backup(
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("current time must be timezone-aware")
     now = now.astimezone(timezone.utc)
-    slot = next_slot(state)
     due_at = state.last_success_at + policy.backup_interval if state.last_success_at else None
     bootstrap_second_due = (
         state.bootstrap_completed_at is None
@@ -88,14 +104,20 @@ def plan_next_backup(
         and state.last_full_b_at is None
     )
     if due_at is not None and now < due_at and not bootstrap_second_due:
-        return BackupPlan(slot, False, False, due_at, "five-day interval has not elapsed")
-    full = full_refresh_due(state, slot, now, policy) or bootstrap_second_due
+        return BackupPlan(next_slot(state), False, False, due_at, "backup interval has not elapsed")
+    if bootstrap_second_due:
+        return BackupPlan(Slot.B, True, True, due_at, "immediate bootstrap Full B")
+    if full_refresh_due(state, Slot.A, now, policy):
+        return BackupPlan(Slot.A, True, True, due_at, "fixed-grid quarterly Full A due")
+    slot = next_slot(state)
+    if full_refresh_due(state, Slot.B, now, policy):
+        return BackupPlan(Slot.B, True, True, due_at, "Full B due five days after Full A")
     return BackupPlan(
         slot=slot,
         due=True,
-        full=full,
+        full=False,
         due_at=due_at,
-        reason="quarterly full refresh due" if full else "regular incremental backup due",
+        reason="regular incremental backup due",
     )
 
 
@@ -114,14 +136,11 @@ def full_backup_overdue(
     now = now.astimezone(timezone.utc)
     if state.last_full_a_at is None:
         return True
-    due_times = [add_calendar_months(state.last_full_a_at, policy.full_interval_months)]
-    if state.last_full_b_at is None:
+    anchor = state.full_a_anchor_at or state.last_full_a_at
+    next_a = _next_anchor_date(anchor, state.last_full_a_at, policy.full_interval_months)
+    due_times = [next_a]
+    if state.last_full_b_at is None or state.last_full_b_at < state.last_full_a_at:
         due_times.append(state.last_full_a_at + policy.full_stagger)
-    else:
-        b_due = state.last_full_a_at + policy.full_stagger
-        if state.last_full_b_at < b_due:
-            due_times.append(b_due)
-        due_times.append(add_calendar_months(state.last_full_b_at, policy.full_interval_months))
     return now >= min(due_times) + policy.full_backup_alert_after
 
 
