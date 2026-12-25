@@ -2063,7 +2063,12 @@ def test_scheduler_accepted_slots_use_persisted_evidence_without_full_verify(
         ),
         Slot.B: SimpleNamespace(
             slot=Slot.B, device_udid=runner.config.device_udid,
-            verification=replace(evidence, level=VerificationLevel.ENCRYPTED_MANIFEST),
+            verification=VerificationEvidence(
+                level=VerificationLevel.ENCRYPTED_MANIFEST,
+                verified_at=now,
+                file_count=2,
+                manifest_ok=True,
+            ),
             durability=object(),
         ),
     }
