@@ -311,18 +311,16 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
         f"{index + 1:040x}": hashlib.sha256(f"payload-{index}".encode()).hexdigest()
         for index in range(3)
     }
-    monkeypatch.setattr(
-        verifier,
-        "_audit_payload",
-        lambda _backup, _path, *, expected_payload_hashes=None: (
+    def audit(_backup, _path, *, expected_payload_hashes=None):
+        assert expected_payload_hashes == expected_hashes
+        return (
             3,
             sum(len(f"payload-{i}") for i in range(3)),
             "Full payload audit passed",
             None,
-        ) if expected_payload_hashes == expected_hashes else (_ for _ in ()).throw(
-            VerificationError("receipt hashes differ from test payload hashes")
-        ),
-    )
+        )
+
+    monkeypatch.setattr(verifier, "_audit_payload", audit)
     evidence = verifier.verify(backup_path)
     assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
     assert evidence.manifest_ok is True and evidence.file_count == 3
