@@ -65,6 +65,83 @@ class BackupConfig:
     backup_interval_days: int = 5
     full_interval_months: int = 3
 
+
+    @property
+    def slot_a_backup_directory(self) -> Path:
+        return self.backup_root / "A" / "Backup"
+
+    @property
+    def slot_a_state_directory(self) -> Path:
+        return self.backup_root / "A" / "State"
+
+    @property
+    def slot_a_logs_directory(self) -> Path:
+        return self.backup_root / "A" / "Logs"
+
+    @property
+    def slot_b_backup_directory(self) -> Path:
+        return self.backup_root / "B" / "Backup"
+
+    @property
+    def slot_b_state_directory(self) -> Path:
+        return self.backup_root / "B" / "State"
+
+    @property
+    def slot_b_logs_directory(self) -> Path:
+        return self.backup_root / "B" / "Logs"
+
+    @property
+    def coordinator_directory(self) -> Path:
+        return self.backup_root / "Coordinator"
+
+    @property
+    def coordinator_state_path(self) -> Path:
+        return self.coordinator_directory / "coordinator.json"
+
+    @property
+    def coordinator_lock_path(self) -> Path:
+        return self.coordinator_directory / "run.lock"
+
+    def slot_paths(self, slot: str) -> dict[str, Path]:
+        """Return the isolated paths for one slot without touching the filesystem."""
+        if slot not in {"A", "B"}:
+            raise ConfigurationError("slot must be A or B")
+        root = self.backup_root / slot
+        return {
+            "backup": root / "Backup",
+            "state": root / "State",
+            "logs": root / "Logs",
+        }
+
+    def validate_layout(self) -> None:
+        """Refuse legacy shared-state roots without changing any existing data."""
+        legacy_markers = (
+            self.backup_root / "Backup-A",
+            self.backup_root / "Backup-B",
+            self.state_directory / "state.json",
+        )
+        present = [
+            marker for marker in legacy_markers
+            if marker.exists() or marker.is_symlink()
+        ]
+        # Shared logs corroborate a legacy root when its old backup/state
+        # structure is present. A log created by the still-unrefactored
+        # runner alone is not enough to classify a fresh root as legacy.
+        if present:
+            for log_path in (
+                self.state_directory / "runner.log",
+                self.state_directory / "pymobiledevice3.log",
+            ):
+                if log_path.exists() or log_path.is_symlink():
+                    present.append(log_path)
+        if present:
+            names = ", ".join(str(marker) for marker in present)
+            raise ConfigurationError(
+                "legacy layout detected; the old root is untouched; use a fresh root "
+                "or an explicitly designed manual migration "
+                f"(legacy markers: {names})"
+            )
+
     @classmethod
     def load(cls, path: Path) -> "BackupConfig":
         try:
@@ -290,7 +367,7 @@ class BackupConfig:
         if not isinstance(stages, list) or not stages or any(isinstance(x, bool) or not isinstance(x, (int, float)) or float(x) not in {6.0, 3.0, 0.25} for x in stages) or len({float(x) for x in stages}) != len(stages):
             raise ConfigurationError("full_prewarning_stages_hours must contain unique values from 6, 3 and 0.25")
 
-        return cls(
+        config = cls(
             device_udid=udid,
             filesystem_uuid=fs_uuid.lower(),
             storage_mountpoint=mountpoint,
@@ -321,3 +398,5 @@ class BackupConfig:
             backup_interval_days=backup_interval_days,
             full_interval_months=full_interval_months,
         )
+        config.validate_layout()
+        return config
