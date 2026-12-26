@@ -75,6 +75,39 @@ def test_state_round_trip_preserves_transaction_and_scheduler() -> None:
     assert restored.scheduler.pending_slot is Slot.B
 
 
+def test_state_serializes_three_distinct_ownership_records() -> None:
+    state = sample_state()
+    data = state.to_dict()
+    assert set(data) == {"schema_version", "revision", "scheduler_record", "journal_record", "alert_record"}
+    assert set(data["scheduler_record"]) == {"scheduler"}
+    assert set(data["journal_record"]) == {"transaction", "pending_settings_audit"}
+    assert set(data["alert_record"]) == {
+        "last_storage_alert_at", "last_full_backup_alert_at", "last_fallback_warning"
+    }
+    restored = PersistentState.from_dict(data)
+    assert restored == state
+    assert restored.scheduler_record == state.scheduler_record
+    assert restored.journal_record == state.journal_record
+    assert restored.alert_record == state.alert_record
+
+
+def test_flat_schema_one_state_remains_readable_for_safe_upgrade() -> None:
+    state = sample_state()
+    now = state.scheduler.last_success_at
+    assert now is not None
+    legacy = {
+        "schema_version": 1,
+        "revision": state.revision,
+        "scheduler": state.scheduler.to_dict(),
+        "transaction": state.transaction.to_dict() if state.transaction else None,
+        "last_storage_alert_at": state.last_storage_alert_at.isoformat() if state.last_storage_alert_at else None,
+        "last_full_backup_alert_at": state.last_full_backup_alert_at.isoformat() if state.last_full_backup_alert_at else None,
+        "pending_settings_audit": state.pending_settings_audit.to_dict() if state.pending_settings_audit else None,
+        "last_fallback_warning": state.last_fallback_warning,
+    }
+    assert PersistentState.from_dict(legacy) == state
+
+
 def test_future_schema_version_fails_closed() -> None:
     data = sample_state().to_dict()
     data["schema_version"] = 999
@@ -91,7 +124,7 @@ def test_unknown_state_field_fails_closed() -> None:
 
 def test_naive_timestamp_is_rejected() -> None:
     data = sample_state().to_dict()
-    data["scheduler"]["last_success_at"] = "2026-12-16T20:00:00"
+    data["scheduler_record"]["scheduler"]["last_success_at"] = "2026-12-16T20:00:00"
     with pytest.raises(ModelError, match="must include a timezone"):
         PersistentState.from_dict(data)
 
