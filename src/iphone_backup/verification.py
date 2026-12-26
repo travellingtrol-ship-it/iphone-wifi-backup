@@ -614,15 +614,26 @@ class EncryptedBackupVerifier:
                 except OSError:
                     pass
 
-    def _audit_payload(self, backup: object, backup_directory: Path) -> tuple[int, int, str, dict[str, str]]:
-        """Decrypt every payload once, checking size and recording plaintext SHA-256."""
+    def _audit_payload(
+        self,
+        backup: object,
+        backup_directory: Path,
+        *,
+        expected_payload_hashes: dict[str, str] | None = None,
+    ) -> tuple[int, int, str, dict[str, str] | None]:
+        """Decrypt each payload once; optionally compare hashes without a second map."""
         root_info = backup_directory.lstat()
         if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
             raise VerificationError("backup directory is not a real directory")
         expected_paths: set[str] = set()
         file_count = 0
         total_plaintext = 0
-        payload_hashes: dict[str, str] = {}
+        # Candidate creation must return a hash map for its receipt. Verification
+        # already has the receipt map, so compare incrementally and avoid building
+        # a second equally large dictionary for tens of thousands of payloads.
+        payload_hashes: dict[str, str] | None = (
+            {} if expected_payload_hashes is None else None
+        )
         entries = getattr(backup, "iter_entries", None)
         if not callable(entries):
             raise VerificationError("decrypted manifest adapter cannot enumerate every entry")
@@ -648,7 +659,13 @@ class EncryptedBackupVerifier:
                 file_id = getattr(entry, "file_id", None)
                 if not isinstance(file_id, str):
                     raise VerificationError("[check=manifest_id] manifest entry has no file identifier")
-                payload_hashes[file_id] = digest
+                if expected_payload_hashes is None:
+                    assert payload_hashes is not None
+                    payload_hashes[file_id] = digest
+                elif expected_payload_hashes.get(file_id) != digest:
+                    raise VerificationError(
+                        "payload content changed since the receipt was written"
+                    )
                 total_plaintext += size
                 file_count += 1
         except VerificationError:
@@ -716,10 +733,12 @@ class EncryptedBackupVerifier:
             raise VerificationError(f"[check=payload_orphan] unreferenced payload file is present: {sorted(extra)[0]}")
         if file_count <= 0:
             raise VerificationError("[check=manifest_empty] decrypted backup manifest contains no files")
+        if expected_payload_hashes is not None and file_count != len(expected_payload_hashes):
+            raise VerificationError("completion receipt payload count differs from the audited manifest")
         details = (
             f"Full payload audit passed: {file_count} manifest files decrypted and size-checked; "
             f"{total_plaintext} plaintext bytes audited; no orphan payload files; "
-            "per-payload SHA-256 values recorded for post-receipt consistency checking."
+            "per-payload SHA-256 values computed and checked for receipt consistency."
         )
         return file_count, total_plaintext, details, payload_hashes
 
@@ -820,11 +839,15 @@ class EncryptedBackupVerifier:
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
                 file_count, _total_size, details, actual_payload_hashes = self._audit_payload(
-                    backup, backup_directory
+                    backup,
+                    backup_directory,
+                    expected_payload_hashes=receipt_payload_hashes,
                 )
             if receipt_size > receipt_size_limit(file_count):
                 raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
-            if receipt_payload_hashes != actual_payload_hashes:
+            # Compatibility for instrumented tests/adapters that return a map;
+            # the production audit compares each digest as it is computed.
+            if actual_payload_hashes is not None and receipt_payload_hashes != actual_payload_hashes:
                 raise VerificationError("payload content changed since the receipt was written")
         except VerificationError:
             raise
