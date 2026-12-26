@@ -314,7 +314,7 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
     monkeypatch.setattr(
         verifier,
         "_audit_payload",
-        lambda _backup, _path: (3, sum(len(f"payload-{i}") for i in range(3)), "Full payload audit passed", expected_hashes),
+        lambda _backup, _path, *, expected_payload_hashes=None: (3, sum(len(f"payload-{i}") for i in range(3)), "Full payload audit passed", expected_hashes),
     )
     evidence = verifier.verify(backup_path)
     assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
@@ -996,7 +996,7 @@ def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path
     verifier = EncryptedBackupVerifier(VerificationConfig(device_udid="00008110-001234567890001E"))
     @contextmanager
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None): yield object()
-    def audit(_backup, _path):
+    def audit(_backup, _path, *, expected_payload_hashes=None):
         if payload.stat().st_size != 5: raise VerificationError("payload plaintext size mismatch")
         return 1, 5, "ok", {"aa" + "1" * 38: hashlib.sha256(payload.read_bytes()).hexdigest()}
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
@@ -1038,7 +1038,7 @@ def test_verify_rejects_same_size_payload_mutation_after_receipt(tmp_path: Path,
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
         yield object()
 
-    def audit(_backup, _path):
+    def audit(_backup, _path, *, expected_payload_hashes=None):
         data = payload.read_bytes()
         return 1, len(data), "ok", {file_id: hashlib.sha256(data).hexdigest()}
 
@@ -1203,3 +1203,21 @@ def test_verify_rejects_manifest_digest_before_payload_audit(
     with pytest.raises(VerificationError, match="does not match Manifest.db"):
         verifier.verify(backup_dir)
 
+def test_payload_audit_compares_receipt_hashes_without_building_second_map(tmp_path: Path) -> None:
+    verifier, backup, fake = _payload_audit_fixture(tmp_path)
+    entry = next(fake.iter_entries())
+    expected = {entry.file_id: hashlib.sha256(b"payload").hexdigest()}
+
+    count, total, _details, returned_hashes = verifier._audit_payload(
+        fake, backup, expected_payload_hashes=expected
+    )
+
+    assert count == 1 and total == len(b"payload")
+    assert returned_hashes is None
+
+    with pytest.raises(VerificationError, match="payload content changed since the receipt"):
+        verifier._audit_payload(
+            fake,
+            backup,
+            expected_payload_hashes={entry.file_id: "0" * 64},
+        )
