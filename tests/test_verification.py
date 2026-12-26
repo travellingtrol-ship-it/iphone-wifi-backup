@@ -314,7 +314,14 @@ def test_verifier_uses_in_memory_manifest_and_closes_it(tmp_path: Path, monkeypa
     monkeypatch.setattr(
         verifier,
         "_audit_payload",
-        lambda _backup, _path, *, expected_payload_hashes=None: (3, sum(len(f"payload-{i}") for i in range(3)), "Full payload audit passed", expected_hashes),
+        lambda _backup, _path, *, expected_payload_hashes=None: (
+            3,
+            sum(len(f"payload-{i}") for i in range(3)),
+            "Full payload audit passed",
+            None,
+        ) if expected_payload_hashes == expected_hashes else (_ for _ in ()).throw(
+            VerificationError("receipt hashes differ from test payload hashes")
+        ),
     )
     evidence = verifier.verify(backup_path)
     assert evidence.level is VerificationLevel.PAYLOAD_AUDIT
@@ -998,7 +1005,10 @@ def test_payload_mutation_after_successful_verify_is_rejected_next_time(tmp_path
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None): yield object()
     def audit(_backup, _path, *, expected_payload_hashes=None):
         if payload.stat().st_size != 5: raise VerificationError("payload plaintext size mismatch")
-        return 1, 5, "ok", {"aa" + "1" * 38: hashlib.sha256(payload.read_bytes()).hexdigest()}
+        actual = {"aa" + "1" * 38: hashlib.sha256(payload.read_bytes()).hexdigest()}
+        if expected_payload_hashes is not None and actual != expected_payload_hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return 1, 5, "ok", None
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
     verifier.verify(backup)
@@ -1040,7 +1050,10 @@ def test_verify_rejects_same_size_payload_mutation_after_receipt(tmp_path: Path,
 
     def audit(_backup, _path, *, expected_payload_hashes=None):
         data = payload.read_bytes()
-        return 1, len(data), "ok", {file_id: hashlib.sha256(data).hexdigest()}
+        actual = {file_id: hashlib.sha256(data).hexdigest()}
+        if expected_payload_hashes is not None and actual != expected_payload_hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return 1, len(data), "ok", None
 
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
