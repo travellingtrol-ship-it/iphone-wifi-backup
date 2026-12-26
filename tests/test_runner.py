@@ -2147,3 +2147,33 @@ def test_bootstrap_full_a_reuses_existing_empty_target_directory(
     assert result.startswith("backup-complete:A:full")
     assert (target / ".backup-complete.json").is_file()
     assert runner.state_store.load().transaction is None
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("unsafe-path", "needs-operator"),
+        ("low-space", "postponed-storage"),
+        ("storage-operation", "postponed-storage"),
+    ],
+)
+def test_run_once_returns_exact_error_classification_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, expected: str
+) -> None:
+    from iphone_backup.backup_tool import LowSpaceError
+    from iphone_backup.storage import StorageOperationError, UnsafeBackupPathError
+
+    install_fakes(monkeypatch)
+    runner = make_runner(make_config(tmp_path))
+    runner.state_store.save(PersistentState(), expected_revision=None)
+    exceptions = {
+        "unsafe-path": UnsafeBackupPathError("unsafe backup path"),
+        "low-space": LowSpaceError("SSD reserve reached"),
+        "storage-operation": StorageOperationError("transient storage operation failed"),
+    }
+    failure = exceptions[error]
+
+    def fail_before_work(_ctx):
+        raise failure
+
+    monkeypatch.setattr(runner, "_check_state_and_alerts", fail_before_work)
+    assert runner.run_once(datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)) == expected
