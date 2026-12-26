@@ -838,17 +838,13 @@ class EncryptedBackupVerifier:
             with self._open_candidate(
                 backup_directory, expected_udid, manifest_bytes=manifest_bytes_for_digest
             ) as backup:
-                file_count, _total_size, details, actual_payload_hashes = self._audit_payload(
+                file_count, _total_size, details, _unused_hashes = self._audit_payload(
                     backup,
                     backup_directory,
                     expected_payload_hashes=receipt_payload_hashes,
                 )
             if receipt_size > receipt_size_limit(file_count):
                 raise VerificationError("backup completion receipt exceeds its manifest-derived size limit")
-            # Compatibility for instrumented tests/adapters that return a map;
-            # the production audit compares each digest as it is computed.
-            if actual_payload_hashes is not None and receipt_payload_hashes != actual_payload_hashes:
-                raise VerificationError("payload content changed since the receipt was written")
         except VerificationError:
             raise
         except Exception as exc:
