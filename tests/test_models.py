@@ -153,7 +153,7 @@ def test_transaction_path_must_be_absolute() -> None:
 
 def test_missing_transaction_timestamp_is_rejected_as_model_error() -> None:
     data = sample_state().to_dict()
-    data["transaction"]["created_at"] = None
+    data["journal_record"]["transaction"]["created_at"] = None
     with pytest.raises(ModelError, match="created_at must be a timezone-aware datetime"):
         PersistentState.from_dict(data)
 
