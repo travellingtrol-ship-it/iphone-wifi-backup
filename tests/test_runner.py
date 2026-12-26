@@ -1651,7 +1651,7 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     import plistlib
     import sqlite3
     from contextlib import contextmanager
-    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
