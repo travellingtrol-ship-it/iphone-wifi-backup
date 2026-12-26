@@ -2129,3 +2129,21 @@ def test_bootstrap_full_a_preserves_existing_target_when_no_verified_peer_exists
     assert FakeBackupTool.calls == []
     state = runner.state_store.load()
     assert state.transaction is None
+
+def test_bootstrap_full_a_reuses_existing_empty_target_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+
+    target = config.backup_root / "Backup-A" / config.device_udid
+    target.mkdir(parents=True)
+    assert list(target.iterdir()) == []
+
+    result = runner.run_once(datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert (target / ".backup-complete.json").is_file()
+    assert runner.state_store.load().transaction is None
