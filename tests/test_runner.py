@@ -1660,10 +1660,13 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     def open_candidate(path, device_udid=None, *, manifest_bytes=None):
         yield SimpleNamespace(iter_files=lambda: iter([object(), object()]))
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(
-        verifier, "_audit_payload",
-        lambda backup, backup_directory: (2, 20, "test payload audit", {"1" * 40: "a" * 64}),
-    )
+    def stub_audit(backup, backup_directory, *, expected_payload_hashes=None):
+        hashes = {"1" * 40: "a" * 64}
+        if expected_payload_hashes is not None and expected_payload_hashes != hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return 2, 20, "test payload audit", hashes if expected_payload_hashes is None else None
+
+    monkeypatch.setattr(verifier, "_audit_payload", stub_audit)
     runner.verifier = verifier
     def valid_writer(self, destination_parent, *, full, storage_mount):
         if self.on_started:
