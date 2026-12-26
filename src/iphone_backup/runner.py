@@ -1282,6 +1282,16 @@ class BackupRunner:
         self.transaction_manager.verify_other_slot_fallback_before_write(tx)
 
         if full and self._path_exists(active_path):
+            # Bootstrap Full A may run without an accepted peer. Never destroy
+            # an existing target tree in that one-peerless case: it may be the
+            # only remaining local copy. An empty target is safe to initialize.
+            if bootstrap and not (ctx.accepted_slots or set()):
+                self.transaction_manager.abort_preparing(writer_stopped=True)
+                ctx.transaction_started = False
+                raise NeedsOperatorError(
+                    "refusing to replace an existing bootstrap target without a verified peer; "
+                    "preserve or manually reconcile the existing data before retrying"
+                )
             safe_remove_tree(self.config.backup_root, active_path)
         ensure_directory(self.config.backup_root, active_path)
 
