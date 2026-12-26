@@ -39,7 +39,6 @@ from .models import (
     PersistentState,
     SchedulerState,
     Slot,
-    TransactionRecord,
 )
 from .retry_policy import (
     attempt_deadline_for_config,
@@ -93,7 +92,7 @@ class StateStore:
     _thread_locks: dict[str, threading.RLock] = {}
     _thread_local = threading.local()
 
-    def __init__(self, config):
+    def __init__(self, config, lock=None):
         self.config = config
         self.coordinator_directory = Path(config.coordinator_directory)
         self.coordinator_path = Path(config.coordinator_state_path)
@@ -107,6 +106,11 @@ class StateStore:
         self.full_a_schedule_path = self.coordinator_directory / "full-a-schedule.json"
         self.alerts_path = self.coordinator_directory / "alerts.json"
 
+        # When supplied, this is the one ExclusiveRunLock instance shared with
+        # BackupRunner. The runner must acquire it through StateStore.exclusive()
+        # so nested store operations use this same re-entrant context.
+        self._shared_lock = lock
+
     @classmethod
     def _lock_for_thread(cls, key: str) -> threading.RLock:
         with cls._thread_lock_guard:
@@ -118,9 +122,10 @@ class StateStore:
 
     @contextmanager
     def _lock(self, exclusive: bool) -> Iterator[None]:
-        """Acquire the one coordinator lock, re-entrantly within this thread."""
+        """Acquire the coordinator lock, re-entrantly within this thread."""
         key = str(self.lock_path)
         thread_lock = self._lock_for_thread(key)
+
         with thread_lock:
             depths = getattr(self._thread_local, "depths", None)
             if depths is None:
@@ -133,9 +138,34 @@ class StateStore:
                 try:
                     yield
                 finally:
-                    depths[key] -= 1
+                    remaining = depths[key] - 1
+                    if remaining:
+                        depths[key] = remaining
+                    else:
+                        depths.pop(key, None)
                 return
 
+            if self._shared_lock is not None:
+                # The shared ExclusiveRunLock is acquired only at depth zero.
+                # Nested calls on this thread are handled above. The RLock
+                # prevents another thread from treating this acquisition as
+                # its own while the outer context is active.
+                try:
+                    self._shared_lock.acquire()
+                except Exception as exc:
+                    raise StateStoreError(
+                        f"cannot acquire shared coordinator lock: {exc}"
+                    ) from exc
+
+                depths[key] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(key, None)
+                    self._shared_lock.release()
+                return
+
+            # Standalone mode retains the original direct-flock behavior.
             parent_fd = -1
             fd = -1
             flags = (
@@ -158,7 +188,9 @@ class StateStore:
             except StateStoreError:
                 raise
             except (OSError, DurabilityError) as exc:
-                raise StateStoreError(f"coordinator lock operation failed: {exc}") from exc
+                raise StateStoreError(
+                    f"coordinator lock operation failed: {exc}"
+                ) from exc
             finally:
                 depths.pop(key, None)
                 if fd >= 0:
@@ -168,6 +200,17 @@ class StateStore:
                         os.close(fd)
                 if parent_fd >= 0:
                     os.close(parent_fd)
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the global coordinator lock across a complete runner operation.
+
+        Use this for runner-level lock boundaries when a shared ExclusiveRunLock
+        was supplied. Nested load/save/update calls re-enter without another
+        flock or another acquire on the underlying lock object.
+        """
+        with self._lock(exclusive=True):
+            yield
 
     @staticmethod
     def _iso(value: datetime | None) -> str | None:
@@ -181,56 +224,89 @@ class StateStore:
         if value is None:
             return None
         if not isinstance(value, str):
-            raise StateCorruptError(f"{key} must be an ISO-8601 string or null")
+            raise StateCorruptError(
+                f"{key} must be an ISO-8601 string or null"
+            )
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError as exc:
-            raise StateCorruptError(f"{key} is not a valid ISO-8601 timestamp") from exc
+            raise StateCorruptError(
+                f"{key} is not a valid ISO-8601 timestamp"
+            ) from exc
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise StateCorruptError(f"{key} must include a timezone")
         return parsed.astimezone(timezone.utc)
 
     @staticmethod
-    def _read_json(path: Path, *, limit: int = MAX_COORDINATOR_FILE_BYTES) -> dict | None:
+    def _read_json(
+        path: Path,
+        *,
+        limit: int = MAX_COORDINATOR_FILE_BYTES,
+    ) -> dict | None:
         try:
             parent_fd = open_directory_nofollow(path.parent)
         except (OSError, DurabilityError) as exc:
-            raise StateStoreError(f"cannot safely open state directory {path.parent}: {exc}") from exc
+            raise StateStoreError(
+                f"cannot safely open state directory {path.parent}: {exc}"
+            ) from exc
 
         try:
             try:
-                info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                info = os.stat(
+                    path.name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
             except FileNotFoundError:
                 return None
             except OSError as exc:
-                raise StateStoreError(f"cannot inspect state file {path}: {exc}") from exc
+                raise StateStoreError(
+                    f"cannot inspect state file {path}: {exc}"
+                ) from exc
 
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise StateCorruptError(f"{path} must be a single-link regular file")
+                raise StateCorruptError(
+                    f"{path} must be a single-link regular file"
+                )
             if info.st_size > limit:
-                raise StateCorruptError(f"{path} exceeds its maximum permitted size")
+                raise StateCorruptError(
+                    f"{path} exceeds its maximum permitted size"
+                )
 
-            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
             try:
                 fd = os.open(path.name, flags, dir_fd=parent_fd)
                 with os.fdopen(fd, "rb") as stream:
                     opened = os.fstat(stream.fileno())
-                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    if (opened.st_dev, opened.st_ino) != (
+                        info.st_dev,
+                        info.st_ino,
+                    ):
                         raise StateCorruptError(f"{path} changed while opening")
                     raw = stream.read(limit + 1)
             except StateCorruptError:
                 raise
             except OSError as exc:
-                raise StateStoreError(f"cannot read state file {path}: {exc}") from exc
+                raise StateStoreError(
+                    f"cannot read state file {path}: {exc}"
+                ) from exc
         finally:
             os.close(parent_fd)
 
         if len(raw) > limit:
-            raise StateCorruptError(f"{path} exceeds its maximum permitted size")
+            raise StateCorruptError(
+                f"{path} exceeds its maximum permitted size"
+            )
         try:
             value = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise StateCorruptError(f"{path} is not valid JSON: {exc}") from exc
+            raise StateCorruptError(
+                f"{path} is not valid JSON: {exc}"
+            ) from exc
         if not isinstance(value, dict):
             raise StateCorruptError(f"{path} must contain a JSON object")
         return value
@@ -241,7 +317,8 @@ class StateStore:
             missing = sorted(expected - set(data))
             extra = sorted(set(data) - expected)
             raise StateCorruptError(
-                f"{label} has an invalid key set (missing={missing}, extra={extra})"
+                f"{label} has an invalid key set "
+                f"(missing={missing}, extra={extra})"
             )
 
     def _read_coordinator(self) -> dict:
@@ -264,17 +341,25 @@ class StateStore:
         self._validate_keys(data, COORDINATOR_KEYS, "coordinator.json")
         pending = data["pending_slot"]
         if pending is not None and pending not in {"A", "B"}:
-            raise StateCorruptError("coordinator pending_slot must be A, B or null")
+            raise StateCorruptError(
+                "coordinator pending_slot must be A, B or null"
+            )
 
         count = data["attempt_count"]
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise StateCorruptError("coordinator attempt_count must be a non-negative integer")
+            raise StateCorruptError(
+                "coordinator attempt_count must be a non-negative integer"
+            )
 
         backoff = data["retry_backoff_seconds"]
         if backoff is not None and (
-            isinstance(backoff, bool) or not isinstance(backoff, int) or backoff <= 0
+            isinstance(backoff, bool)
+            or not isinstance(backoff, int)
+            or backoff <= 0
         ):
-            raise StateCorruptError("coordinator retry_backoff_seconds is invalid")
+            raise StateCorruptError(
+                "coordinator retry_backoff_seconds is invalid"
+            )
 
         for key in (
             "attempt_started_at",
@@ -292,13 +377,18 @@ class StateStore:
     def _read_status(self) -> dict:
         data = self._read_json(self.status_path)
         if data is None:
-            return {"last_slot": "B", "last_attempt_failure_reason": None}
+            return {
+                "last_slot": "B",
+                "last_attempt_failure_reason": None,
+            }
         self._validate_keys(data, STATUS_KEYS, "status.json")
         if data["last_slot"] not in {"A", "B"}:
             raise StateCorruptError("status last_slot must be A or B")
         reason = data["last_attempt_failure_reason"]
         if reason is not None and not isinstance(reason, str):
-            raise StateCorruptError("status last_attempt_failure_reason must be text or null")
+            raise StateCorruptError(
+                "status last_attempt_failure_reason must be text or null"
+            )
         return data
 
     def _read_prewarnings(self) -> dict:
@@ -310,14 +400,20 @@ class StateStore:
         if not isinstance(stages, list) or any(
             stage not in {"6h", "3h", "15m"} for stage in stages
         ):
-            raise StateCorruptError("prewarnings full_prewarned_stages is invalid")
+            raise StateCorruptError(
+                "prewarnings full_prewarned_stages is invalid"
+            )
         return data
 
     def _read_full_a_schedule(self) -> dict:
         data = self._read_json(self.full_a_schedule_path)
         if data is None:
             return {"full_a_anchor_at": None}
-        self._validate_keys(data, FULL_A_SCHEDULE_KEYS, "full-a-schedule.json")
+        self._validate_keys(
+            data,
+            FULL_A_SCHEDULE_KEYS,
+            "full-a-schedule.json",
+        )
         self._parse_datetime(data, "full_a_anchor_at")
         return data
 
@@ -335,7 +431,9 @@ class StateStore:
         if data["last_fallback_warning"] is not None and not isinstance(
             data["last_fallback_warning"], str
         ):
-            raise StateCorruptError("alerts last_fallback_warning must be text or null")
+            raise StateCorruptError(
+                "alerts last_fallback_warning must be text or null"
+            )
         return data
 
     def _read_slot_journal(self, slot: Slot) -> JournalRecord:
@@ -345,8 +443,16 @@ class StateStore:
             return JournalRecord()
         try:
             return JournalRecord.from_dict(data)
-        except (ModelError, TypeError, ValueError, KeyError, AttributeError) as exc:
-            raise StateCorruptError(f"{slot.value} slot journal violates its schema: {exc}") from exc
+        except (
+            ModelError,
+            TypeError,
+            ValueError,
+            KeyError,
+            AttributeError,
+        ) as exc:
+            raise StateCorruptError(
+                f"{slot.value} slot journal violates its schema: {exc}"
+            ) from exc
 
     def _read_journals(self) -> tuple[Slot | None, JournalRecord]:
         journals = {
@@ -354,12 +460,15 @@ class StateStore:
             for slot in (Slot.A, Slot.B)
         }
         populated = [
-            slot for slot, journal in journals.items()
-            if journal.transaction is not None or journal.pending_settings_audit is not None
+            slot
+            for slot, journal in journals.items()
+            if journal.transaction is not None
+            or journal.pending_settings_audit is not None
         ]
         if len(populated) > 1:
             raise StateCorruptError(
-                "both slot journals contain active state; refusing cross-slot recovery"
+                "both slot journals contain active state; "
+                "refusing cross-slot recovery"
             )
         if not populated:
             return None, JournalRecord()
@@ -372,23 +481,51 @@ class StateStore:
         prewarnings = self._read_prewarnings()
         full_a_schedule = self._read_full_a_schedule()
         alerts = self._read_alerts()
-        owner, journal = self._read_journals()
+        _, journal = self._read_journals()
 
         pending = coordinator["pending_slot"]
         scheduler = SchedulerState(
-            last_success_at=self._parse_datetime(coordinator, "last_success_at"),
-            last_full_a_at=self._parse_datetime(coordinator, "last_full_a_at"),
-            last_full_b_at=self._parse_datetime(coordinator, "last_full_b_at"),
+            last_success_at=self._parse_datetime(
+                coordinator,
+                "last_success_at",
+            ),
+            last_full_a_at=self._parse_datetime(
+                coordinator,
+                "last_full_a_at",
+            ),
+            last_full_b_at=self._parse_datetime(
+                coordinator,
+                "last_full_b_at",
+            ),
             last_slot=Slot(status["last_slot"]),
             pending_slot=Slot(pending) if pending else None,
-            attempt_started_at=self._parse_datetime(coordinator, "attempt_started_at"),
-            attempt_deadline_warned_at=self._parse_datetime(coordinator, "deadline_warned_at"),
-            full_prewarned_stages=tuple(prewarnings["full_prewarned_stages"]),
-            bootstrap_completed_at=self._parse_datetime(coordinator, "bootstrap_completed_at"),
-            last_attempt_failure_reason=status["last_attempt_failure_reason"],
+            attempt_started_at=self._parse_datetime(
+                coordinator,
+                "attempt_started_at",
+            ),
+            attempt_deadline_warned_at=self._parse_datetime(
+                coordinator,
+                "deadline_warned_at",
+            ),
+            full_prewarned_stages=tuple(
+                prewarnings["full_prewarned_stages"]
+            ),
+            bootstrap_completed_at=self._parse_datetime(
+                coordinator,
+                "bootstrap_completed_at",
+            ),
+            last_attempt_failure_reason=status[
+                "last_attempt_failure_reason"
+            ],
             attempt_failure_count=coordinator["attempt_count"],
-            attempt_next_retry_at=self._parse_datetime(coordinator, "next_attempt_at"),
-            full_a_anchor_at=self._parse_datetime(full_a_schedule, "full_a_anchor_at"),
+            attempt_next_retry_at=self._parse_datetime(
+                coordinator,
+                "next_attempt_at",
+            ),
+            full_a_anchor_at=self._parse_datetime(
+                full_a_schedule,
+                "full_a_anchor_at",
+            ),
         )
         alert_record = AlertRecord.from_dict(alerts)
         return PersistentState(
@@ -420,35 +557,69 @@ class StateStore:
                     pass
         return current_owner
 
-    def _coordinator_payloads(self, state: PersistentState) -> dict[Path, dict]:
+    def _coordinator_payloads(
+        self,
+        state: PersistentState,
+    ) -> dict[Path, dict]:
         scheduler = state.scheduler
         coordinator = {
-            "pending_slot": scheduler.pending_slot.value if scheduler.pending_slot else None,
-            "attempt_started_at": self._iso(scheduler.attempt_started_at),
+            "pending_slot": (
+                scheduler.pending_slot.value
+                if scheduler.pending_slot
+                else None
+            ),
+            "attempt_started_at": self._iso(
+                scheduler.attempt_started_at
+            ),
             "attempt_deadline_at": self._iso(
-                attempt_deadline_for_config(scheduler.attempt_started_at, self.config)
+                attempt_deadline_for_config(
+                    scheduler.attempt_started_at,
+                    self.config,
+                )
             ),
             "attempt_count": scheduler.attempt_failure_count,
-            "next_attempt_at": self._iso(scheduler.attempt_next_retry_at),
-            "retry_backoff_seconds": (
-                retry_backoff_for_config(scheduler.attempt_failure_count, self.config)
-                if scheduler.attempt_failure_count > 0 else None
+            "next_attempt_at": self._iso(
+                scheduler.attempt_next_retry_at
             ),
-            "deadline_warned_at": self._iso(scheduler.attempt_deadline_warned_at),
-            "bootstrap_completed_at": self._iso(scheduler.bootstrap_completed_at),
-            "last_success_at": self._iso(scheduler.last_success_at),
-            "last_full_a_at": self._iso(scheduler.last_full_a_at),
-            "last_full_b_at": self._iso(scheduler.last_full_b_at),
+            "retry_backoff_seconds": (
+                retry_backoff_for_config(
+                    scheduler.attempt_failure_count,
+                    self.config,
+                )
+                if scheduler.attempt_failure_count > 0
+                else None
+            ),
+            "deadline_warned_at": self._iso(
+                scheduler.attempt_deadline_warned_at
+            ),
+            "bootstrap_completed_at": self._iso(
+                scheduler.bootstrap_completed_at
+            ),
+            "last_success_at": self._iso(
+                scheduler.last_success_at
+            ),
+            "last_full_a_at": self._iso(
+                scheduler.last_full_a_at
+            ),
+            "last_full_b_at": self._iso(
+                scheduler.last_full_b_at
+            ),
         }
         status = {
             "last_slot": scheduler.last_slot.value,
-            "last_attempt_failure_reason": scheduler.last_attempt_failure_reason,
+            "last_attempt_failure_reason": (
+                scheduler.last_attempt_failure_reason
+            ),
         }
         prewarnings = {
-            "full_prewarned_stages": list(scheduler.full_prewarned_stages),
+            "full_prewarned_stages": list(
+                scheduler.full_prewarned_stages
+            ),
         }
         full_a_schedule = {
-            "full_a_anchor_at": self._iso(scheduler.full_a_anchor_at),
+            "full_a_anchor_at": self._iso(
+                scheduler.full_a_anchor_at
+            ),
         }
         alerts = state.alert_record.to_dict()
 
@@ -461,15 +632,35 @@ class StateStore:
         }
         for path, payload in payloads.items():
             if path == self.coordinator_path:
-                self._validate_keys(payload, COORDINATOR_KEYS, "coordinator payload")
+                self._validate_keys(
+                    payload,
+                    COORDINATOR_KEYS,
+                    "coordinator payload",
+                )
             elif path == self.status_path:
-                self._validate_keys(payload, STATUS_KEYS, "status payload")
+                self._validate_keys(
+                    payload,
+                    STATUS_KEYS,
+                    "status payload",
+                )
             elif path == self.prewarnings_path:
-                self._validate_keys(payload, PREWARNING_KEYS, "prewarnings payload")
+                self._validate_keys(
+                    payload,
+                    PREWARNING_KEYS,
+                    "prewarnings payload",
+                )
             elif path == self.full_a_schedule_path:
-                self._validate_keys(payload, FULL_A_SCHEDULE_KEYS, "Full A schedule payload")
+                self._validate_keys(
+                    payload,
+                    FULL_A_SCHEDULE_KEYS,
+                    "Full A schedule payload",
+                )
             else:
-                self._validate_keys(payload, ALERT_KEYS, "alerts payload")
+                self._validate_keys(
+                    payload,
+                    ALERT_KEYS,
+                    "alerts payload",
+                )
         return payloads
 
     def _write_payloads(self, payloads: dict[Path, dict]) -> None:
@@ -477,9 +668,15 @@ class StateStore:
             try:
                 atomic_write_json(path, payload, mode=0o600)
             except (OSError, DurabilityError) as exc:
-                raise StateStoreError(f"durable state write failed for {path}: {exc}") from exc
+                raise StateStoreError(
+                    f"durable state write failed for {path}: {exc}"
+                ) from exc
 
-    def _write_journal(self, slot: Slot, journal: JournalRecord) -> None:
+    def _write_journal(
+        self,
+        slot: Slot,
+        journal: JournalRecord,
+    ) -> None:
         path = self.slot_state_directories[slot] / "journal.json"
         try:
             atomic_write_json(path, journal.to_dict(), mode=0o600)
@@ -493,7 +690,9 @@ class StateStore:
             json.dumps(
                 {
                     str(path): payload
-                    for path, payload in self._coordinator_payloads(state).items()
+                    for path, payload in (
+                        self._coordinator_payloads(state).items()
+                    )
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -528,9 +727,13 @@ class StateStore:
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
-                    raise StateStoreError(f"cannot inspect state path {path}: {exc}") from exc
+                    raise StateStoreError(
+                        f"cannot inspect state path {path}: {exc}"
+                    ) from exc
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise StateCorruptError(f"{path} must be a single-link regular file")
+                    raise StateCorruptError(
+                        f"{path} must be a single-link regular file"
+                    )
                 return True
             return False
 
@@ -557,13 +760,18 @@ class StateStore:
             if proposed_owner is not None:
                 self._write_journal(
                     proposed_owner,
-                    JournalRecord(state.transaction, state.pending_settings_audit),
+                    JournalRecord(
+                        state.transaction,
+                        state.pending_settings_audit,
+                    ),
                 )
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
 
             self._check_encoded_size(state)
-            self._write_payloads(self._coordinator_payloads(state))
+            self._write_payloads(
+                self._coordinator_payloads(state)
+            )
             return PersistentState(
                 revision=current.revision + 1,
                 scheduler=state.scheduler,
@@ -585,7 +793,9 @@ class StateStore:
             current = self._compose()
             proposed = transform(current)
             if not isinstance(proposed, PersistentState):
-                raise TypeError("state transform must return PersistentState")
+                raise TypeError(
+                    "state transform must return PersistentState"
+                )
 
             if clear_fallback_warning:
                 fallback_warning = proposed.last_fallback_warning
@@ -609,11 +819,16 @@ class StateStore:
             if proposed_owner is not None:
                 self._write_journal(
                     proposed_owner,
-                    JournalRecord(updated.transaction, updated.pending_settings_audit),
+                    JournalRecord(
+                        updated.transaction,
+                        updated.pending_settings_audit,
+                    ),
                 )
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
 
             self._check_encoded_size(updated)
-            self._write_payloads(self._coordinator_payloads(updated))
+            self._write_payloads(
+                self._coordinator_payloads(updated)
+            )
             return updated
