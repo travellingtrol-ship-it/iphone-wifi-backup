@@ -216,7 +216,7 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
         yield object()
 
-    def audit(_backup, path):
+    def audit(_backup, path, *, expected_payload_hashes=None):
         nonlocal audit_calls
         audit_calls += 1
         actual = {
@@ -226,7 +226,9 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
         }
         total = sum(item.stat().st_size for directory in path.iterdir() if directory.is_dir()
                     for item in directory.iterdir() if item.is_file())
-        return len(actual), total, "large receipt payload audit", actual
+        if expected_payload_hashes is not None and actual != expected_payload_hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return len(actual), total, "large receipt payload audit", None
 
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)

@@ -792,11 +792,16 @@ class TransactionManager:
             )
             self._persist(intent)
             target = self._path(intent.active_path, must_exist=True)
-            directory_fd = os.open(
-                target,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
+            try:
+                directory_fd = os.open(
+                    target,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+            except OSError as exc:
+                raise NeedsOperatorError(
+                    f"could not safely open in-place WIP directory for abandonment: {exc}"
+                ) from exc
             try:
                 for name in (MARKER_NAME, ".backup-complete.json"):
                     try:

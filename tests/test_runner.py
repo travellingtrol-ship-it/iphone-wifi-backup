@@ -1651,7 +1651,7 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     import plistlib
     import sqlite3
     from contextlib import contextmanager
-    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig
+    from iphone_backup.verification import EncryptedBackupVerifier, VerificationConfig, VerificationError
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = make_runner(config)
@@ -1660,10 +1660,13 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     def open_candidate(path, device_udid=None, *, manifest_bytes=None):
         yield SimpleNamespace(iter_files=lambda: iter([object(), object()]))
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
-    monkeypatch.setattr(
-        verifier, "_audit_payload",
-        lambda backup, backup_directory: (2, 20, "test payload audit", {"1" * 40: "a" * 64}),
-    )
+    def stub_audit(backup, backup_directory, *, expected_payload_hashes=None):
+        hashes = {"1" * 40: "a" * 64}
+        if expected_payload_hashes is not None and expected_payload_hashes != hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return 2, 20, "test payload audit", hashes if expected_payload_hashes is None else None
+
+    monkeypatch.setattr(verifier, "_audit_payload", stub_audit)
     runner.verifier = verifier
     def valid_writer(self, destination_parent, *, full, storage_mount):
         if self.on_started:
@@ -2106,3 +2109,71 @@ def test_attempt_failure_bookkeeping_exception_is_logged_with_traceback(
     assert "could not persist or deliver attempt-failure bookkeeping" in caplog.text
     assert "RuntimeError: simulated bookkeeping disk failure" in caplog.text
 
+def test_bootstrap_full_a_preserves_existing_target_when_no_verified_peer_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+
+    target = config.backup_root / "Backup-A" / config.device_udid
+    target.mkdir(parents=True)
+    sentinel = target / "only-local-copy.bin"
+    sentinel.write_bytes(b"must survive bootstrap refusal")
+
+    result = runner.run_once(datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc))
+
+    assert result == "needs-operator"
+    assert sentinel.read_bytes() == b"must survive bootstrap refusal"
+    assert FakeBackupTool.calls == []
+    state = runner.state_store.load()
+    assert state.transaction is None
+
+def test_bootstrap_full_a_reuses_existing_empty_target_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fakes(monkeypatch)
+    config = make_config(tmp_path)
+    runner = make_runner(config)
+    runner.state_store.save(PersistentState(), expected_revision=None)
+
+    target = config.backup_root / "Backup-A" / config.device_udid
+    target.mkdir(parents=True)
+    assert list(target.iterdir()) == []
+
+    result = runner.run_once(datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc))
+
+    assert result.startswith("backup-complete:A:full")
+    assert (target / ".backup-complete.json").is_file()
+    assert runner.state_store.load().transaction is None
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("unsafe-path", "needs-operator"),
+        ("low-space", "postponed-storage"),
+        ("storage-operation", "postponed-storage"),
+    ],
+)
+def test_run_once_returns_exact_error_classification_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, expected: str
+) -> None:
+    from iphone_backup.backup_tool import LowSpaceError
+    from iphone_backup.storage import StorageOperationError, UnsafeBackupPathError
+
+    install_fakes(monkeypatch)
+    runner = make_runner(make_config(tmp_path))
+    runner.state_store.save(PersistentState(), expected_revision=None)
+    exceptions = {
+        "unsafe-path": UnsafeBackupPathError("unsafe backup path"),
+        "low-space": LowSpaceError("SSD reserve reached"),
+        "storage-operation": StorageOperationError("transient storage operation failed"),
+    }
+    failure = exceptions[error]
+
+    def fail_before_work(_ctx):
+        raise failure
+
+    monkeypatch.setattr(runner, "_check_state_and_alerts", fail_before_work)
+    assert runner.run_once(datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)) == expected

@@ -513,6 +513,50 @@ class BackupRunner:
         except FileNotFoundError:
             return False
 
+    def _is_empty_real_directory(self, path: Path) -> bool:
+        """Prove a bootstrap target is an empty real directory without following links."""
+        directory_fd = -1
+        try:
+            root_info = self.config.backup_root.lstat()
+            before = path.lstat()
+            if (
+                not stat.S_ISDIR(before.st_mode)
+                or stat.S_ISLNK(before.st_mode)
+                or before.st_dev != root_info.st_dev
+                or os.path.ismount(path)
+            ):
+                raise NeedsOperatorError("bootstrap target is not a safe directory on the backup filesystem")
+            directory_fd = os.open(
+                path,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            opened = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                raise NeedsOperatorError("bootstrap target changed while checking whether it is empty")
+            with os.scandir(directory_fd) as entries:
+                empty = next(entries, None) is None
+            after = path.lstat()
+            if (
+                not stat.S_ISDIR(after.st_mode)
+                or stat.S_ISLNK(after.st_mode)
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise NeedsOperatorError("bootstrap target changed during empty-directory check")
+            return empty
+        except NeedsOperatorError:
+            raise
+        except OSError as exc:
+            raise NeedsOperatorError(
+                f"cannot safely determine whether bootstrap target is empty: {exc}"
+            ) from exc
+        finally:
+            if directory_fd >= 0:
+                os.close(directory_fd)
+
     def _refuse_missing_journal_with_existing_data(self) -> bool:
         """Detect lost host state before an empty journal can start a new transaction."""
         if self.state_store.has_persisted_state():
@@ -1282,7 +1326,25 @@ class BackupRunner:
         self.transaction_manager.verify_other_slot_fallback_before_write(tx)
 
         if full and self._path_exists(active_path):
-            safe_remove_tree(self.config.backup_root, active_path)
+            # Bootstrap Full A may run without an accepted peer. Preserve every
+            # existing target containing data; an empty real directory is safe
+            # to reuse as the initial writer destination.
+            if bootstrap and not (ctx.accepted_slots or set()):
+                try:
+                    empty_target = self._is_empty_real_directory(active_path)
+                except NeedsOperatorError:
+                    self.transaction_manager.abort_preparing(writer_stopped=True)
+                    ctx.transaction_started = False
+                    raise
+                if not empty_target:
+                    self.transaction_manager.abort_preparing(writer_stopped=True)
+                    ctx.transaction_started = False
+                    raise NeedsOperatorError(
+                        "refusing to replace an existing bootstrap target without a verified peer; "
+                        "preserve or manually reconcile the existing data before retrying"
+                    )
+            else:
+                safe_remove_tree(self.config.backup_root, active_path)
         ensure_directory(self.config.backup_root, active_path)
 
         if candidate_path.is_symlink():

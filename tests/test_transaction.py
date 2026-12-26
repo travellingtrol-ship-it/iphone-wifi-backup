@@ -1904,3 +1904,38 @@ def test_in_place_prewrite_gate_runs_fresh_peer_payload_verification(
     assert snapshot_tree(Path(tx.active_path)) == active_before
     assert store.load().transaction is not None
 
+def test_abandon_in_place_wip_open_failure_is_needs_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iphone_backup.transaction as transaction_module
+
+    manager, store, _root, tx = setup_transaction(tmp_path)
+    current = store.load().transaction
+    assert current is not None
+    needs_operator = replace(
+        current,
+        candidate_path=tx.active_path,
+        phase=TransactionPhase.NEEDS_OPERATOR,
+        operator_resume_phase=TransactionPhase.INSTALLED_VERIFIED,
+        recovery_note="in-place verification failed",
+        recovery_reason=RecoveryReason.IN_PLACE_VERIFICATION_FAILED,
+        previous_uuid=None,
+    )
+    manager._persist(needs_operator)
+
+    target = Path(tx.active_path)
+    real_open = transaction_module.os.open
+
+    def fail_target_open(path, flags, *args, **kwargs):
+        if Path(path) == target:
+            raise OSError("simulated directory open failure")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(transaction_module.os, "open", fail_target_open)
+    with pytest.raises(NeedsOperatorError, match="could not safely open in-place WIP directory"):
+        manager.resolve_operator_state(tx.transaction_id, "abandon-in-place-wip")
+
+    pending = store.load().transaction
+    assert pending is not None
+    assert pending.recovery_reason is RecoveryReason.ABANDONMENT_IN_PROGRESS
+    assert target.is_dir()
