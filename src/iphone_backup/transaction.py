@@ -126,7 +126,6 @@ class TransactionManager:
             if len(parts) == 3 and parts[0] in {"A", "B"} and parts[1] == "Backup":
                 return candidate
             raise TransactionError("in-place candidate must be the configured slot's device directory")
-            return candidate
         relative = candidate.relative_to(self.root)
         parts = relative.parts
         if (
