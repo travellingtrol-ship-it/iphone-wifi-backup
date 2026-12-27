@@ -10,6 +10,7 @@ from iphone_backup.monitor import assess_no_verified_backup
 from iphone_backup.notifications import ChannelResult, Notification
 from iphone_backup.runner import BackupRunner
 from iphone_backup.state_store import StateStore
+from tests.test_state_store import make_store_config
 
 
 class RecordingDispatcher:
@@ -77,7 +78,7 @@ def test_no_verified_backup_assessment_uses_last_success_time():
 
 
 def test_alert_quota_is_independent_for_each_alert_type(tmp_path):
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
     dispatcher = RecordingDispatcher()
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
@@ -94,7 +95,7 @@ def test_alert_quota_is_independent_for_each_alert_type(tmp_path):
 
 
 def test_attempt_failure_persists_exponential_retry_backoff(tmp_path):
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
     runner = object.__new__(BackupRunner)
     runner.state_store = store
@@ -121,11 +122,11 @@ def test_attempt_failure_persists_exponential_retry_backoff(tmp_path):
 
 
 def test_alert_quota_state_rejects_symlink(tmp_path):
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
-    outside = tmp_path / "outside.json"
+    outside = store.config.coordinator_directory / "outside.json"
     outside.write_text('{"schema_version": 1}', encoding="utf-8")
-    (tmp_path / "alert-quota.json").symlink_to(outside)
+    (store.config.coordinator_directory / "alert-quota.json").symlink_to(outside)
     alerts = AlertService(store, RecordingDispatcher(), timezone_name="Europe/Brussels")
     now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
 
@@ -133,5 +134,5 @@ def test_alert_quota_state_rejects_symlink(tmp_path):
         "needs_operator", Notification("test", "test", 3), now
     ) == []
     assert alerts.dispatcher.calls == []
-    assert (tmp_path / "alert-quota.json").is_symlink()
+    assert (store.config.coordinator_directory / "alert-quota.json").is_symlink()
     assert outside.read_text(encoding="utf-8") == '{"schema_version": 1}'
