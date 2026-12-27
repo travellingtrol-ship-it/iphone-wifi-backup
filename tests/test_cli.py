@@ -234,7 +234,7 @@ def test_verify_command_reports_receipt_io_failure_without_traceback(
             raise VerificationError("backup completion receipt cannot be read")
 
     monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
-    monkeypatch.setattr(cli_module, "resolve_device_backup_path", lambda *args: config.backup_root / "Backup-A" / config.device_udid)
+    monkeypatch.setattr(cli_module, "resolve_device_backup_path", lambda *args: config.slot_a_backup_directory / config.device_udid)
     monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FailingVerifier)
 
     result = cli_module.main([
