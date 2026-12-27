@@ -22,6 +22,7 @@ from iphone_backup.models import (
     WriterState,
 )
 from iphone_backup.state_store import StateStore
+from tests.test_state_store import make_store_config
 from iphone_backup.storage import durable_rename
 from iphone_backup.transaction import NeedsOperatorError, TransactionError, TransactionManager
 
@@ -128,7 +129,7 @@ def setup_transaction(
             slot=Slot.B,
             full_backup=True,
         )
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
         verification_runner=(
@@ -483,7 +484,7 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
         generation_uuid=previous_uuid,
         transaction_id=str(uuid4()),
     )
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
         verification_runner=lambda path, device_udid: read_marker(path).verification,
@@ -546,7 +547,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
 ) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
         verification_runner=lambda path, device_udid: read_marker(path).verification,
@@ -582,7 +583,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
 def test_recovery_registers_marked_in_place_target_before_registration(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
         verification_runner=lambda path, device_udid: read_marker(path).verification,
@@ -706,7 +707,7 @@ def test_operator_state_persistence_failure_is_reported_and_preserves_operator_e
 def test_recovery_aborts_unmarked_candidate_when_writer_never_started(tmp_path: Path) -> None:
     root = tmp_path / "ssd"
     root.mkdir()
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     manager = TransactionManager(
         root, store, FakeStorageGuard(root),
         verification_runner=lambda path, device_udid: read_marker(path).verification,
@@ -1273,7 +1274,7 @@ def test_registration_refuses_previous_generation_without_fresh_payload_audit(tm
         slot=Slot.B,
         full_backup=True,
     )
-    store = StateStore(tmp_path / "internal" / "state.json")
+    store = StateStore(make_store_config(tmp_path))
 
     def verifier(path: Path, _device_udid: str):
         if Path(path) == active_path:
