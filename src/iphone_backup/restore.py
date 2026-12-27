@@ -114,7 +114,11 @@ class BackupRestorer:
         accepted: list[tuple[object, dict[str, object]]] = []
         for slot in (Slot.A, Slot.B):
             try:
-                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                slot_root = (
+                    self.config.slot_a_backup_directory
+                    if slot is Slot.A
+                    else self.config.slot_b_backup_directory
+                )
                 backup_path = resolve_device_backup_path(
                     self.config.backup_root, slot_root, self.config.device_udid
                 )
@@ -240,7 +244,11 @@ class BackupRestorer:
         if selected is None or selected.get("accepted") is not True:
             reason = selected.get("reason", "selected slot is not an accepted backup") if selected else "selected slot is not available"
             raise RestoreError(f"selected backup is not offered for restore: {reason}")
-        slot_root = self.config.backup_root / f"Backup-{slot.value}"
+        slot_root = (
+            self.config.slot_a_backup_directory
+            if slot is Slot.A
+            else self.config.slot_b_backup_directory
+        )
         try:
             backup_path = resolve_device_backup_path(
                 self.config.backup_root, slot_root, source_udid
