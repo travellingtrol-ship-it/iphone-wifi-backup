@@ -27,7 +27,7 @@ def evidence(count=2):
 
 
 def legacy_backup(root: Path, device_udid: str = "device-1") -> Path:
-    path = root / "Backup-A" / device_udid
+    path = root / "A" / "Backup" / device_udid
     path.mkdir(parents=True)
     manifest = b"manifest"
     (path / "Manifest.db").write_bytes(manifest)
