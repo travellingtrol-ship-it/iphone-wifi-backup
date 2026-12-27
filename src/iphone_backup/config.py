@@ -145,8 +145,8 @@ class BackupConfig:
             names = ", ".join(str(marker) for marker in present)
             raise ConfigurationError(
                 "legacy layout detected; the old root is untouched; "
-                "automatic migration is refused; use a fresh root or a "
-                f"separately designed manual migration (legacy markers: {names})"
+                "use a fresh root or an explicitly designed manual migration "
+                f"(legacy markers: {names})
             )
 
     @classmethod
