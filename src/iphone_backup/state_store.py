@@ -578,12 +578,9 @@ class StateStore:
             return proposed.transaction.slot
         if proposed.pending_settings_audit is not None:
             audit_path = Path(proposed.pending_settings_audit.active_path)
-            root = Path(self.config.backup_root)
             for slot, backup_path in (
                 (Slot.A, Path(self.config.slot_a_backup_directory)),
                 (Slot.B, Path(self.config.slot_b_backup_directory)),
-                (Slot.A, root / "Backup-A"),
-                (Slot.B, root / "Backup-B"),
             ):
                 try:
                     audit_path.relative_to(backup_path)
