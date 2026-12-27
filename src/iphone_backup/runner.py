@@ -1464,7 +1464,6 @@ class BackupRunner:
             tx=tx,
         )
 
-    def _run_writer(
     def _attach_slot_file_handler(self, slot: Slot) -> None:
         logs_directory = (
             self.config.slot_a_logs_directory
@@ -1483,6 +1482,7 @@ class BackupRunner:
         self.logger.addHandler(handler)
         self._slot_file_handler = handler
 
+    def _run_writer(
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
     ) -> None:
         now = ctx.now
