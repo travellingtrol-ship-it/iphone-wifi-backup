@@ -84,7 +84,7 @@ def create_backup(
     verification_level: VerificationLevel = VerificationLevel.PAYLOAD_AUDIT,
     payload_audit_ok: bool = False,
 ) -> Path:
-    path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+    path = (config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / config.device_udid
     path.mkdir(parents=True)
     (path / "Manifest.plist").write_bytes(b"manifest")
     (path / "Manifest.db").write_bytes(f"manifest-db-{slot.value}".encode())
@@ -117,7 +117,7 @@ def create_backup(
 
 
 def generation_uuid(config: BackupConfig, slot: Slot) -> str:
-    return read_marker(config.backup_root / f"Backup-{slot.value}" / config.device_udid).generation_uuid
+    return read_marker((config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / config.device_udid).generation_uuid
 
 
 def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
@@ -779,7 +779,7 @@ def test_malformed_slot_a_marker_timestamp_does_not_hide_valid_slot_b(tmp_path: 
     config=make_config(tmp_path)
     create_backup(config,slot=Slot.A,created_at=datetime(2026,1,1,tzinfo=timezone.utc))
     create_backup(config,slot=Slot.B,created_at=datetime(2026,2,1,tzinfo=timezone.utc))
-    marker_path=config.backup_root/"Backup-A"/config.device_udid/".iphone-backup-generation.json"
+    marker_path=config.slot_a_backup_directory/config.device_udid/".iphone-backup-generation.json"
     payload=json.loads(marker_path.read_text(encoding="utf-8")); payload["created_at"]="not-a-timestamp"
     marker_path.write_text(json.dumps(payload),encoding="utf-8")
     restorer=BackupRestorer(config,FakeVerifier(),storage_guard=FakeGuard())
