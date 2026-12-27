@@ -50,7 +50,7 @@ class AlertService:
     def _alert_quota_path(self) -> Path:
         return self.coordinator_directory / "alert-quota.json"
 
-    def _read_json_file(self, path: Path, label: str) -> dict:
+    def _read_json_file(self, path: Path, label: str) -> dict | None:
         try:
             parent_fd = open_directory_nofollow(path.parent)
         except (OSError, RuntimeError) as exc:
@@ -66,7 +66,7 @@ class AlertService:
                     follow_symlinks=False,
                 )
             except FileNotFoundError:
-                return {}
+                return None
             except OSError as exc:
                 raise RuntimeError(
                     f"{label} state cannot be inspected safely"
@@ -118,7 +118,7 @@ class AlertService:
             self._channel_deliveries_path(),
             "alert delivery",
         )
-        if not raw:
+        if raw is None:
             return {}
         if raw.get("schema_version") != 1:
             raise RuntimeError(
@@ -195,7 +195,7 @@ class AlertService:
             self._alert_quota_path(),
             "alert quota",
         )
-        if not raw:
+        if raw is None:
             return {}
         if raw.get("schema_version") != 1:
             raise RuntimeError(
