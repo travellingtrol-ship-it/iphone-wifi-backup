@@ -305,12 +305,12 @@ def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
     )
     monkeypatch.setattr(
         runner_module, "resolve_device_backup_path",
-        lambda root, slot_root, udid: Path(root) / slot_root.name / udid,
+        lambda root, slot_root, udid: Path(slot_root) / udid,
     )
     monkeypatch.setattr(
         runner_module, "read_marker",
         lambda path: SimpleNamespace(
-            slot=Slot(path.parent.name[-1]),
+            slot=Slot(path.parent.parent.name),
             device_udid=runner.config.device_udid,
             verification=evidence,
             durability=object(),
@@ -319,7 +319,7 @@ def test_malformed_marker_in_one_slot_does_not_hide_intact_peer(
     class Verifier:
         def verify_persisted_acceptance(self, path, _udid, *, expected_file_count):
             assert expected_file_count == 1
-            if Path(path).parent.name == "Backup-A":
+            if Path(path).parent.name == "Backup" and Path(path).parent.parent.name == "A":
                 raise VerificationError("malformed receipt in A")
 
         def verify(self, *_args, **_kwargs):
@@ -401,7 +401,7 @@ def test_existing_completion_receipt_is_removed_before_writer_and_replaced_after
     monkeypatch.setattr(FakeBackupTool, "run", check_receipt_removed)
     runner.transaction_manager.clock = lambda: start + timedelta(days=5)
     third = runner.run_once(start + timedelta(days=5))
-    active_a = config.backup_root / "Backup-A" / config.device_udid
+    active_a = config.slot_a_backup_directory / config.device_udid
     assert third.startswith("backup-complete:A:incremental")
     assert observed == [True]
     assert (active_a / ".backup-complete.json").is_file()
@@ -431,8 +431,8 @@ def test_runner_executes_full_a_then_full_b_then_incremental_a(
     first = runner.run_once(start)
     runner.transaction_manager.clock = lambda: start
     second = runner.run_once(start)
-    active_a = config.backup_root / "Backup-A" / config.device_udid
-    active_b = config.backup_root / "Backup-B" / config.device_udid
+    active_a = config.slot_a_backup_directory / config.device_udid
+    active_b = config.slot_b_backup_directory / config.device_udid
     non_target_before = {
         item.relative_to(active_b).as_posix(): item.read_bytes()
         for item in active_b.rglob("*") if item.is_file()
@@ -480,7 +480,7 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
     first = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
     runner.transaction_manager.clock = lambda: first
     assert runner.run_once(first).startswith("backup-complete:A")
-    previous = config.backup_root / "Backup-A" / config.device_udid
+    previous = config.slot_a_backup_directory / config.device_udid
     before = {
         item.relative_to(previous).as_posix(): item.read_bytes()
         for item in previous.rglob("*") if item.is_file()
@@ -498,7 +498,7 @@ def test_payload_audit_failure_does_not_publish_receipt_or_touch_other_slot(
         for item in previous.rglob("*") if item.is_file()
     }
     assert after == before
-    target = config.backup_root / "Backup-B" / config.device_udid
+    target = config.slot_b_backup_directory / config.device_udid
     assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
     assert not (target / ".iphone-backup-generation.json").exists()
@@ -520,7 +520,7 @@ def test_unknown_laptop_battery_postpones_backup_start(
 
     assert runner.run_once(now) == "postponed-battery-low"
     assert FakeBackupTool.calls == []
-    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+    assert not (config.slot_a_backup_directory / config.device_udid).exists()
 
 
 def test_runner_keeps_slot_pending_when_phone_is_unavailable(
@@ -561,7 +561,7 @@ def test_runner_aborts_in_place_writer_failure_and_leaves_target_wip(
     state = runner.state_store.load()
     assert state.transaction is None
     assert state.scheduler.pending_slot is Slot.A
-    target = config.backup_root / "Backup-A" / config.device_udid
+    target = config.slot_a_backup_directory / config.device_udid
     assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
     assert not (target / ".iphone-backup-generation.json").exists()
@@ -582,7 +582,7 @@ def test_storage_preflight_postpones_when_estimated_growth_would_consume_reserve
 
     assert result == "postponed-low-space"
     assert FakeBackupTool.calls == []
-    assert not (config.backup_root / "Backup-A" / config.device_udid).exists()
+    assert not (config.slot_a_backup_directory / config.device_udid).exists()
 
 
 def test_runner_refuses_to_start_unattended_backups_without_both_alert_channels(
@@ -610,7 +610,7 @@ def test_runner_recovers_markerless_preparing_transaction_after_writer_exit(
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        active_path=str(config.slot_a_backup_directory / config.device_udid),
         rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
         rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
         quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
@@ -646,7 +646,7 @@ def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        active_path=str(config.slot_a_backup_directory / config.device_udid),
         rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
         rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
         quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
@@ -691,7 +691,7 @@ def test_runner_records_incomplete_settings_audit_without_blocking_due_check(
     runner = make_runner(config)
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     generation = str(uuid4())
-    active = config.backup_root / "Backup-A" / config.device_udid
+    active = config.slot_a_backup_directory / config.device_udid
     active.mkdir(parents=True)
     evidence = VerificationEvidence(
         level=VerificationLevel.PAYLOAD_AUDIT,
@@ -834,7 +834,7 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
         bootstrap_completed_at=now - timedelta(days=20),
     )), expected_revision=None)
 
-    active = config.backup_root / "Backup-A" / config.device_udid
+    active = config.slot_a_backup_directory / config.device_udid
     active.mkdir(parents=True)
     (active / "Manifest.plist").write_bytes(b"manifest")
     (active / "Manifest.db").write_bytes(b"database")
@@ -842,7 +842,7 @@ def test_transfer_failure_leaves_target_wip_and_preserves_other_accepted_slot(
     (active / "Status.plist").write_bytes(b"status")
     (active / "preserve.bin").write_bytes(b"target slot payload before in-place update")
     previous_uuid = str(uuid4())
-    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback = config.slot_b_backup_directory / config.device_udid
     fallback.mkdir(parents=True)
     for name, data in (
         ("Manifest.plist", b"fallback-manifest"),
@@ -955,7 +955,7 @@ def test_explicit_initialization_verifies_existing_ab_generations_and_schedules_
     payloads = {}
     for slot in (Slot.A, Slot.B):
         directory_name = config.device_udid.lower() if slot is Slot.A else config.device_udid
-        path = config.backup_root / f"Backup-{slot.value}" / directory_name
+        path = (config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / directory_name
         path.mkdir(parents=True)
         for name, data in (
             ("Manifest.plist", b"manifest"),
@@ -998,7 +998,7 @@ def test_explicit_initialization_equal_receipt_timestamps_preserves_full_a_order
     runner = make_runner(config)
     for slot in (Slot.A, Slot.B):
         directory_name = config.device_udid.lower() if slot is Slot.A else config.device_udid
-        path = config.backup_root / f"Backup-{slot.value}" / directory_name
+        path = (config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / directory_name
         path.mkdir(parents=True)
         for name, data in (
             ("Manifest.plist", b"manifest"),
@@ -1050,7 +1050,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
     runner = make_runner(config)
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
     last_success = now - timedelta(days=6)
-    active = config.backup_root / "Backup-A" / config.device_udid
+    active = config.slot_a_backup_directory / config.device_udid
     active.mkdir(parents=True)
     for name, data in (
         ("Manifest.plist", b"manifest"),
@@ -1089,7 +1089,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
             ),
         ),
     )
-    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback = config.slot_b_backup_directory / config.device_udid
     fallback.mkdir(parents=True)
     for name, data in (
         ("Manifest.plist", b"fallback-manifest"),
@@ -1217,7 +1217,7 @@ def test_marked_preparing_candidate_survives_registration_failure_and_recovers(
     result = runner.run_once(now + timedelta(minutes=1))
 
     assert result == "recovered:committed"
-    assert (config.backup_root / "Backup-A" / config.device_udid).is_dir()
+    assert (config.slot_a_backup_directory / config.device_udid).is_dir()
     assert runner.state_store.load().transaction is None
 
 
@@ -1229,7 +1229,7 @@ def test_unreadable_settings_artifact_is_logged_without_blocking_future_backup_r
     config = make_config(tmp_path)
     runner = make_runner(config)
     now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
-    active = config.backup_root / "Backup-A" / config.device_udid
+    active = config.slot_a_backup_directory / config.device_udid
     active.mkdir(parents=True)
     generation_uuid = str(uuid4())
     write_marker(
@@ -1300,7 +1300,7 @@ def test_recovery_confirms_persisted_process_group_is_gone_before_cleanup(
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        active_path=str(config.slot_a_backup_directory / config.device_udid),
         rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
         rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
         quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
@@ -1337,7 +1337,7 @@ def test_ambiguous_writer_start_is_preserved_until_operator_confirms_stop(
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        active_path=str(config.slot_a_backup_directory / config.device_udid),
         rollback_path=str(config.backup_root / ".rollback" / txid / config.device_udid),
         rejected_path=str(config.backup_root / ".rejected" / txid / config.device_udid),
         quarantine_path=str(config.backup_root / ".quarantine" / txid / config.device_udid),
@@ -1367,7 +1367,7 @@ def test_recovery_treats_confirmed_boot_change_as_writer_exit(
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(config.backup_root / ".staging" / transaction_id / config.device_udid),
-        active_path=str(config.backup_root / "Backup-A" / config.device_udid),
+        active_path=str(config.slot_a_backup_directory / config.device_udid),
         rollback_path=str(config.backup_root / ".rollback" / transaction_id / config.device_udid),
         rejected_path=str(config.backup_root / ".rejected" / transaction_id / config.device_udid),
         quarantine_path=str(config.backup_root / ".quarantine" / transaction_id / config.device_udid),
@@ -1418,7 +1418,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
 
     # Keep a verified non-target generation so replacing the legacy A slot
     # follows the A/B fallback rule while still exercising its legacy spelling.
-    fallback = config.backup_root / "Backup-B" / config.device_udid
+    fallback = config.slot_b_backup_directory / config.device_udid
     fallback.mkdir(parents=True)
     for name, data in (
         ("Manifest.plist", b"fallback-manifest"),
@@ -1473,7 +1473,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     assert result.startswith("backup-complete:A:full")
     assert FakeBackupTool.calls[0][0] == legacy_name
     assert (legacy_path / ".iphone-backup-generation.json").is_file()
-    assert not (config.backup_root / "Backup-A" / config.device_udid.upper()).exists()
+    assert not (config.slot_a_backup_directory / config.device_udid.upper()).exists()
 
 
 def test_initialize_refuses_automatic_migration_of_legacy_shared_state(
@@ -1565,7 +1565,7 @@ def test_candidate_symlink_is_rejected_without_publishing_receipt(
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
 
     assert result == "failed"
-    candidate = config.backup_root / "Backup-A" / config.device_udid
+    candidate = config.slot_a_backup_directory / config.device_udid
     assert candidate.is_symlink()
     assert target.is_dir()
     assert not (target / ".backup-complete.json").exists()
@@ -1668,7 +1668,7 @@ def test_runner_receipt_digest_integration_with_stubbed_candidate(tmp_path: Path
     monkeypatch.setattr(FakeBackupTool, "run", valid_writer)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result.startswith("backup-complete:A:full")
-    committed = config.backup_root / "Backup-A" / config.device_udid
+    committed = config.slot_a_backup_directory / config.device_udid
     evidence = verifier.verify(committed, config.device_udid)
     assert evidence.manifest_ok is True
     assert evidence.file_count == 2
@@ -1690,7 +1690,7 @@ def test_dangling_candidate_symlink_is_rejected(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(FakeBackupTool, "run", dangling_run)
     result = runner.run_once(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc))
     assert result == "failed"
-    assert (config.backup_root / "Backup-A" / config.device_udid).is_symlink()
+    assert (config.slot_a_backup_directory / config.device_udid).is_symlink()
     assert not list(config.backup_root.rglob(".backup-complete.json"))
 
 
@@ -1937,7 +1937,7 @@ def test_runner_manifest_receipt_digest_reads_in_bounded_chunks(
     assert manifest_reads
     assert max(manifest_reads) <= 1024 * 1024
     receipt = json.loads(
-        (config.backup_root / "Backup-A" / config.device_udid / ".backup-complete.json").read_text()
+        (config.slot_a_backup_directory / config.device_udid / ".backup-complete.json").read_text()
     )
     assert receipt["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
 
@@ -2059,22 +2059,22 @@ def test_scheduler_accepted_slots_use_persisted_evidence_without_full_verify(
     }
     monkeypatch.setattr(
         runner_module, "resolve_device_backup_path",
-        lambda root, slot_root, udid: Path(root) / slot_root.name / udid,
+        lambda root, slot_root, udid: Path(slot_root) / udid,
     )
     monkeypatch.setattr(
         runner_module, "read_marker",
-        lambda path: markers[Slot(Path(path).parent.name[-1])],
+        lambda path: markers[Slot(Path(path).parent.parent.name)],
     )
     persisted_checks = []
     class PersistedVerifier:
         def verify_persisted_acceptance(self, path, _udid, *, expected_file_count):
-            persisted_checks.append((Path(path).parent.name, expected_file_count))
+            persisted_checks.append((Path(path).parent.parent.name, expected_file_count))
         def verify(self, *_args, **_kwargs):
             raise AssertionError("full verify must be reserved for the write boundary")
     runner.verifier = PersistedVerifier()
 
     assert runner._accepted_slots() == {Slot.A}
-    assert persisted_checks == [("Backup-A", 2)]
+    assert persisted_checks == [("A", 2)]
 
 def test_attempt_failure_bookkeeping_exception_is_logged_with_traceback(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -2099,7 +2099,7 @@ def test_bootstrap_full_a_preserves_existing_target_when_no_verified_peer_exists
     runner = make_runner(config)
     runner.state_store.save(PersistentState(), expected_revision=None)
 
-    target = config.backup_root / "Backup-A" / config.device_udid
+    target = config.slot_a_backup_directory / config.device_udid
     target.mkdir(parents=True)
     sentinel = target / "only-local-copy.bin"
     sentinel.write_bytes(b"must survive bootstrap refusal")
@@ -2120,7 +2120,7 @@ def test_bootstrap_full_a_reuses_existing_empty_target_directory(
     runner = make_runner(config)
     runner.state_store.save(PersistentState(), expected_revision=None)
 
-    target = config.backup_root / "Backup-A" / config.device_udid
+    target = config.slot_a_backup_directory / config.device_udid
     target.mkdir(parents=True)
     assert list(target.iterdir()) == []
 
