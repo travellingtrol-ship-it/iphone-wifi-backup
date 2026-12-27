@@ -199,7 +199,7 @@ def test_status_stops_reporting_fallback_warning_after_explicit_clear(
 
     monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
     monkeypatch.setattr(cli_module, "available_bytes", lambda _path: 1024)
-    store = StateStore(config.state_directory / "state.json")
+    store = StateStore(config)
     warning = "non-target slot B needs attention: damaged"
     store.save(PersistentState(last_fallback_warning=warning), expected_revision=None)
 
