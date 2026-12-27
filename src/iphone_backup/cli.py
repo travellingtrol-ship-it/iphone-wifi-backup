@@ -225,7 +225,7 @@ def _verify(config: BackupConfig, slot: Slot) -> int:
     # Stage 2b-1 intentionally retains the current writer destination layout.
     backup_path = resolve_device_backup_path(
         config.backup_root,
-        config.backup_root / f"Backup-{slot.value}",
+        config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory,
         config.device_udid,
     )
 
