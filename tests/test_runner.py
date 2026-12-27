@@ -675,8 +675,8 @@ def test_runner_returns_error_for_unsafe_lock_path(
     runner = BackupRunner(config)
     target = tmp_path / "lock-target"
     target.write_text("")
-    config.lock_path.parent.mkdir(parents=True, exist_ok=True)
-    config.lock_path.symlink_to(target)
+    config.coordinator_directory.mkdir(parents=True, exist_ok=True)
+    config.coordinator_lock_path.symlink_to(target)
 
     result = runner.run_once(datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc))
 
@@ -1493,7 +1493,7 @@ def test_initialize_refuses_automatic_migration_of_legacy_shared_state(
     legacy_bytes = json.dumps(legacy).encode()
     legacy_path.write_bytes(legacy_bytes)
 
-    with pytest.raises(ConfigurationError, match="legacy layout detected"):
+    with pytest.raises(ConfigurationError, match="pre-2b shared state"):
         config.validate_layout()
 
     assert legacy_path.read_bytes() == legacy_bytes
