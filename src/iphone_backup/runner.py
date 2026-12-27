@@ -727,6 +727,16 @@ class BackupRunner:
             TransactionPhase.DONE,
         }
 
+    @staticmethod
+    def _slot_name_for_audit_path(active_path: str) -> str | None:
+        """Derive slot name from an audit active_path (new A/Backup or legacy Backup-A)."""
+        parent = Path(active_path).parent
+        if parent.name == "Backup":
+            candidate = parent.parent.name
+        else:
+            candidate = parent.name.removeprefix("Backup-")
+        return candidate if candidate in {"A", "B"} else None
+
     def _complete_pending_settings_audit(self) -> bool:
         """Complete a settings audit or durably record why its supplemental scan was incomplete."""
         pending = self.state_store.load().pending_settings_audit
@@ -736,7 +746,7 @@ class BackupRunner:
         # A settings audit belongs to the slot that owns the committed
         # generation. Never write its snapshot or audit log into shared state.
         if not self._settings_audit_is_injected:
-            slot_name = Path(pending.active_path).parent.name.removeprefix("Backup-")
+            slot_name = self._slot_name_for_audit_path(pending.active_path)
             if slot_name not in {"A", "B"}:
                 self.logger.error(
                     "cannot determine slot owner for pending settings audit: %s",
@@ -805,7 +815,7 @@ class BackupRunner:
                     generation_uuid=pending.generation_uuid,
                     slot=(
                         marker.slot.value if marker is not None
-                        else Path(pending.active_path).parent.name.removeprefix("Backup-")
+                        else self._slot_name_for_audit_path(pending.active_path)
                     ),
                     captured_at=pending.captured_at,
                     error_type=type(exc).__name__,
