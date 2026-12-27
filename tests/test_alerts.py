@@ -7,6 +7,7 @@ from iphone_backup.alerts import AlertService
 from iphone_backup.models import PersistentState, SchedulerState
 from iphone_backup.notifications import ChannelResult, Notification
 from iphone_backup.state_store import StateStore
+from tests.test_state_store import make_store_config
 
 
 class FakeDispatcher:
@@ -20,7 +21,7 @@ class FakeDispatcher:
 
 
 def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
     dispatcher = FakeDispatcher()
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
@@ -36,7 +37,7 @@ def test_storage_alert_is_throttled_once_per_local_day(tmp_path: Path) -> None:
 
 
 def test_full_backup_age_alert_uses_configured_full_interval(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     last_a = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
     last_b = last_a + timedelta(days=5)
     now = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
@@ -68,7 +69,7 @@ def test_no_verified_backup_uses_full_elapsed_duration_not_truncated_days(tmp_pa
 
 
 def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
     store.save(PersistentState(
@@ -89,7 +90,7 @@ def test_full_backup_alert_uses_shared_daily_throttle(tmp_path: Path) -> None:
 def test_storage_and_full_backup_conditions_share_one_daily_notification(
     tmp_path: Path,
 ) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     old = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
     now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
     store.save(PersistentState(
@@ -114,7 +115,7 @@ def test_storage_and_full_backup_conditions_share_one_daily_notification(
 
 
 def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
     now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
 
@@ -137,7 +138,7 @@ def test_all_channel_failures_do_not_consume_daily_alert_allowance(tmp_path: Pat
 
 
 def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
     now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
 
@@ -165,9 +166,9 @@ def test_alert_retries_only_the_channel_that_failed_today(tmp_path: Path) -> Non
 
 
 def test_malformed_alert_quota_state_does_not_raise_or_block_backup_retry(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
-    (tmp_path / "alert-quota.json").write_text("{}", encoding="utf-8")
+    (store.config.coordinator_directory / "alert-quota.json").write_text("{}", encoding="utf-8")
     dispatcher = FakeDispatcher()
     alerts = AlertService(store, dispatcher, timezone_name="Europe/Brussels")
 
@@ -180,11 +181,11 @@ def test_malformed_alert_quota_state_does_not_raise_or_block_backup_retry(tmp_pa
 
 
 def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(), expected_revision=None)
-    outside = tmp_path / "outside.json"
+    outside = store.config.coordinator_directory / "outside.json"
     outside.write_text('{"schema_version": 1, "email": null, "iphone": null}')
-    delivery_path = tmp_path / "alert-delivery.json"
+    delivery_path = store.config.coordinator_directory / "alert-delivery.json"
     delivery_path.symlink_to(outside)
     alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
 
@@ -194,7 +195,7 @@ def test_alert_delivery_state_rejects_symlink(tmp_path: Path) -> None:
 
 def test_alert_event_record_preserves_fallback_warning(tmp_path: Path) -> None:
     warning = "non-target slot B needs attention: damaged"
-    store = StateStore(tmp_path / "state.json")
+    store = StateStore(make_store_config(tmp_path))
     store.save(PersistentState(last_fallback_warning=warning), expected_revision=None)
     alerts = AlertService(store, FakeDispatcher(), timezone_name="Europe/Brussels")
 
@@ -207,7 +208,7 @@ def test_alert_event_record_preserves_fallback_warning(tmp_path: Path) -> None:
     assert store.load().last_fallback_warning == warning
 
 def test_fallback_alert_ignores_overdue_daily_throttle_and_does_not_consume_it(tmp_path: Path) -> None:
-    store=StateStore(tmp_path/"state.json"); old=datetime(2026,12,1,12,0,tzinfo=timezone.utc); now=datetime(2026,12,23,12,0,tzinfo=timezone.utc)
+    store=StateStore(make_store_config(tmp_path)); old=datetime(2026,12,1,12,0,tzinfo=timezone.utc); now=datetime(2026,12,23,12,0,tzinfo=timezone.utc)
     store.save(PersistentState(scheduler=SchedulerState(last_success_at=old,last_full_a_at=old)),expected_revision=None)
     dispatcher=FakeDispatcher(); alerts=AlertService(store,dispatcher,timezone_name="Europe/Brussels")
     assert len(alerts.daily_alert(75*1024**3,now))==2
@@ -217,7 +218,7 @@ def test_fallback_alert_ignores_overdue_daily_throttle_and_does_not_consume_it(t
 
 
 def test_delivered_fallback_alert_does_not_suppress_daily_storage_or_full_alert(tmp_path: Path) -> None:
-    store=StateStore(tmp_path/"state.json"); old=datetime(2026,12,1,12,0,tzinfo=timezone.utc); now=datetime(2026,12,23,12,0,tzinfo=timezone.utc)
+    store=StateStore(make_store_config(tmp_path)); old=datetime(2026,12,1,12,0,tzinfo=timezone.utc); now=datetime(2026,12,23,12,0,tzinfo=timezone.utc)
     store.save(PersistentState(scheduler=SchedulerState(last_success_at=old,last_full_a_at=old)),expected_revision=None)
     dispatcher=FakeDispatcher(); alerts=AlertService(store,dispatcher,timezone_name="Europe/Brussels")
     assert len(alerts.fallback_warning_alert("slot B needs attention",now))==2
