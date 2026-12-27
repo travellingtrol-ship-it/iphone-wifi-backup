@@ -285,10 +285,12 @@ def test_config_refuses_legacy_layout_without_modifying_it(
     legacy.write_text("legacy-data-must-remain-untouched")
     before = legacy.read_bytes()
 
-    with pytest.raises(
-        ConfigurationError,
-        match="legacy layout detected; the old root is untouched; use a fresh root or an explicitly designed manual migration",
-    ):
+    expected_message = (
+        "pre-2b shared state"
+        if legacy_relative_path == "../../internal/state/state.json"
+        else "legacy layout detected; the old root is untouched; use a fresh root or an explicitly designed manual migration"
+    )
+    with pytest.raises(ConfigurationError, match=expected_message):
         BackupConfig.load(path)
 
     assert legacy.read_bytes() == before
