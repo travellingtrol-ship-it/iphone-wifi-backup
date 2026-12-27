@@ -146,7 +146,7 @@ class BackupConfig:
             raise ConfigurationError(
                 "legacy layout detected; the old root is untouched; "
                 "use a fresh root or an explicitly designed manual migration "
-                f"(legacy markers: {names})
+                f"(legacy markers: {names})"
             )
 
     @classmethod
