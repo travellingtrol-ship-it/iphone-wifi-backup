@@ -105,6 +105,7 @@ class StateStore:
         self.prewarnings_path = self.coordinator_directory / "prewarnings.json"
         self.full_a_schedule_path = self.coordinator_directory / "full-a-schedule.json"
         self.alerts_path = self.coordinator_directory / "alerts.json"
+        self.revision_path = self.coordinator_directory / "revision.json"
 
         # When supplied, this is the one ExclusiveRunLock instance shared with
         # BackupRunner. The runner must acquire it through StateStore.exclusive()
@@ -549,6 +550,7 @@ class StateStore:
         )
         alert_record = AlertRecord.from_dict(alerts)
         return PersistentState(
+            revision=self._read_revision(),
             scheduler=scheduler,
             transaction=journal.transaction,
             pending_settings_audit=journal.pending_settings_audit,
@@ -556,6 +558,16 @@ class StateStore:
             last_full_backup_alert_at=alert_record.last_full_backup_alert_at,
             last_fallback_warning=alert_record.last_fallback_warning,
         )
+
+    def _read_revision(self) -> int:
+        data = self._read_json(self.revision_path)
+        if data is None:
+            return 0
+        self._validate_keys(data, {"revision"}, "revision.json")
+        value = data["revision"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise StateCorruptError("revision.json revision must be a non-negative integer")
+        return value
 
     def _owner_for_state(
         self,
@@ -774,6 +786,17 @@ class StateStore:
 
         with self._lock(exclusive=True):
             current = self._compose()
+            persisted_revision = self._read_revision()
+            if expected_revision is None:
+                if persisted_revision > 0:
+                    raise StateConflictError(
+                        "state revision mismatch: expected revision is required once state exists"
+                    )
+            elif expected_revision != persisted_revision:
+                raise StateConflictError(
+                    f"state revision mismatch: expected {expected_revision}, found {persisted_revision}"
+                )
+            new_revision = persisted_revision + 1
             owner, _ = self._read_journals()
             proposed_owner = self._owner_for_state(state, owner)
 
@@ -789,11 +812,11 @@ class StateStore:
                 self._write_journal(owner, JournalRecord())
 
             self._check_encoded_size(state)
-            self._write_payloads(
-                self._coordinator_payloads(state)
-            )
+            payloads = self._coordinator_payloads(state)
+            payloads[self.revision_path] = {"revision": new_revision}
+            self._write_payloads(payloads)
             return PersistentState(
-                revision=current.revision + 1,
+                revision=new_revision,
                 scheduler=state.scheduler,
                 transaction=state.transaction,
                 last_storage_alert_at=state.last_storage_alert_at,
@@ -824,8 +847,10 @@ class StateStore:
             else:
                 fallback_warning = current.last_fallback_warning
 
+            persisted_revision = self._read_revision()
+            new_revision = persisted_revision + 1
             updated = PersistentState(
-                revision=current.revision + 1,
+                revision=new_revision,
                 scheduler=proposed.scheduler,
                 transaction=proposed.transaction,
                 last_storage_alert_at=proposed.last_storage_alert_at,
@@ -848,7 +873,7 @@ class StateStore:
                 self._write_journal(owner, JournalRecord())
 
             self._check_encoded_size(updated)
-            self._write_payloads(
-                self._coordinator_payloads(updated)
-            )
+            payloads = self._coordinator_payloads(updated)
+            payloads[self.revision_path] = {"revision": new_revision}
+            self._write_payloads(payloads)
             return updated
