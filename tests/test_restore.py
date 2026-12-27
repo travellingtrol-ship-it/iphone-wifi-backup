@@ -284,7 +284,7 @@ def test_pending_slot_does_not_veto_other_accepted_generation_in_operator_state(
     config = make_config(tmp_path)
     create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
     create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
-    store = StateStore(config.state_directory / "state.json")
+    store = StateStore(config)
     tx = TransactionRecord(
         transaction_id=str(uuid4()),
         slot=Slot.B,
