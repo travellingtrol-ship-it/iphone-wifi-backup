@@ -71,7 +71,6 @@ ALERT_KEYS = {
     "last_storage_alert_at",
     "last_full_backup_alert_at",
     "last_fallback_warning",
-    "revision",
 }
 
 
@@ -464,7 +463,6 @@ class StateStore:
                 "last_storage_alert_at": None,
                 "last_full_backup_alert_at": None,
                 "last_fallback_warning": None,
-                "revision": 0,
             }
         self._validate_keys(data, ALERT_KEYS, "alerts.json")
         self._parse_datetime(data, "last_storage_alert_at")
@@ -525,7 +523,7 @@ class StateStore:
         revision = self._read_revision()
         if any(
             record["revision"] != revision
-            for record in (status, prewarnings, full_a_schedule, alerts)
+            for record in (status, prewarnings, full_a_schedule)
         ):
             raise StateCorruptError(
                 "coordinator state is inconsistent; partial write detected"
@@ -685,7 +683,6 @@ class StateStore:
             "revision": state.revision,
         }
         alerts = state.alert_record.to_dict()
-        alerts["revision"] = state.revision
 
         payloads = {
             self.coordinator_path: coordinator,
@@ -840,7 +837,6 @@ class StateStore:
             payloads[self.status_path]["revision"] = new_revision
             payloads[self.prewarnings_path]["revision"] = new_revision
             payloads[self.full_a_schedule_path]["revision"] = new_revision
-            payloads[self.alerts_path]["revision"] = new_revision
             payloads[self.revision_path] = {"revision": new_revision}
             self._write_payloads(payloads)
             if proposed_owner is not None:
@@ -904,7 +900,6 @@ class StateStore:
             payloads[self.status_path]["revision"] = new_revision
             payloads[self.prewarnings_path]["revision"] = new_revision
             payloads[self.full_a_schedule_path]["revision"] = new_revision
-            payloads[self.alerts_path]["revision"] = new_revision
             payloads[self.revision_path] = {"revision": new_revision}
             self._write_payloads(payloads)
             if proposed_owner is not None:
