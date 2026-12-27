@@ -81,20 +81,22 @@ def test_update_serializes_concurrent_writers(tmp_path: Path) -> None:
 
 def test_state_symlink_is_rejected(tmp_path: Path) -> None:
     target = tmp_path / "target.json"
-    target.write_text("{}")
     config = make_store_config(tmp_path)
+    store = StateStore(config)
+    target.write_text("{}")
     state = config.coordinator_state_path
     state.symlink_to(target)
     with pytest.raises(StateCorruptError, match="single-link regular file"):
-        StateStore(config).load()
+        store.load()
 
 
 def test_malformed_json_is_rejected_without_overwriting(tmp_path: Path) -> None:
     config = make_store_config(tmp_path)
     path = config.coordinator_state_path
+    store = StateStore(config)
     path.write_text("{broken")
     with pytest.raises(StateCorruptError, match="not valid JSON"):
-        StateStore(config).update(lambda state: state)
+        store.update(lambda state: state)
     assert path.read_text() == "{broken"
 
 
