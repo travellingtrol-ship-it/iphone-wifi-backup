@@ -1820,6 +1820,7 @@ def test_first_full_a_in_place_restart_commits_and_schedules_b(
     manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
     candidate = Path(tx.candidate_path)
     active = Path(tx.active_path)
+    active.parent.mkdir(parents=True, exist_ok=True)
     candidate.rename(active)
     current = store.load().transaction
     assert current is not None
