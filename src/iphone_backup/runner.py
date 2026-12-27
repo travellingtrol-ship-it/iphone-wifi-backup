@@ -243,8 +243,8 @@ class BackupRunner:
         try:
             usage = shutil.disk_usage(self.config.storage_mountpoint)
             sizes = {
-                Slot.A: self._directory_size(self.config.backup_root / "Backup-A"),
-                Slot.B: self._directory_size(self.config.backup_root / "Backup-B"),
+                Slot.A: self._directory_size(self.config.slot_a_backup_directory),
+                Slot.B: self._directory_size(self.config.slot_b_backup_directory),
             }
             largest = max(sizes.values(), default=0)
             full_estimate = full is not False
@@ -294,7 +294,7 @@ class BackupRunner:
             try:
                 path = resolve_device_backup_path(
                     self.config.backup_root,
-                    self.config.backup_root / f"Backup-{slot.value}",
+                    self.config.slot_a_backup_directory if slot is Slot.A else self.config.slot_b_backup_directory,
                     self.config.device_udid,
                 )
                 marker = read_marker(path)
@@ -891,7 +891,7 @@ class BackupRunner:
                 )
 
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
-            allowed_names = {"Backup-A", "Backup-B", "A", "B", "Coordinator"}
+            allowed_names = {"A", "B", "Coordinator"}
             with os.scandir(self.config.backup_root) as iterator:
                 names = {entry.name for entry in iterator}
             unexpected = names - allowed_names
@@ -902,7 +902,11 @@ class BackupRunner:
 
             adopted_markers = {}
             for slot in (Slot.A, Slot.B):
-                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                slot_root = (
+                    self.config.slot_a_backup_directory
+                    if slot is Slot.A
+                    else self.config.slot_b_backup_directory
+                )
                 try:
                     slot_info = slot_root.lstat()
                 except FileNotFoundError:
@@ -1295,7 +1299,11 @@ class BackupRunner:
         device_udid = ctx.device_udid
         if plan is None or device is None or device_udid is None:
             raise RuntimeError("run context is missing the plan or discovered device")
-        slot_root = self.config.backup_root / f"Backup-{plan.slot.value}"
+        slot_root = (
+            self.config.slot_a_backup_directory
+            if plan.slot is Slot.A
+            else self.config.slot_b_backup_directory
+        )
         ensure_directory(self.config.backup_root, slot_root)
         active_path = resolve_device_backup_path(
             self.config.backup_root, slot_root, device.udid
