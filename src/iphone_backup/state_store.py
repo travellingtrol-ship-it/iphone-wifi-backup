@@ -110,6 +110,26 @@ class StateStore:
         # BackupRunner. The runner must acquire it through StateStore.exclusive()
         # so nested store operations use this same re-entrant context.
         self._shared_lock = lock
+        self._ensure_state_directories()
+
+
+    def _ensure_state_directories(self) -> None:
+        """Create Coordinator and both slot State directories safely on first use."""
+        for directory in (
+            self.coordinator_directory,
+            self.slot_state_directories[Slot.A],
+            self.slot_state_directories[Slot.B],
+        ):
+            directory_fd = -1
+            try:
+                directory_fd = ensure_directory_path_nofollow(directory)
+            except (OSError, DurabilityError) as exc:
+                raise StateStoreError(
+                    f"cannot safely create state directory {directory}: {exc}"
+                ) from exc
+            finally:
+                if directory_fd >= 0:
+                    os.close(directory_fd)
 
     @classmethod
     def _lock_for_thread(cls, key: str) -> threading.RLock:
