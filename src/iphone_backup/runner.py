@@ -576,9 +576,10 @@ class BackupRunner:
         import stat
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise StorageOperationError("backup root must be a real directory")
+        allowed_layout_entries = {"A", "B", "Coordinator"}
         try:
             with os.scandir(root) as entries:
-                return next(entries, None) is not None
+                return any(entry.name not in allowed_layout_entries for entry in entries)
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect backup root contents before journal initialization: {exc}") from exc
 
