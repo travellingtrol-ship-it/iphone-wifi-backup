@@ -1405,7 +1405,7 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     config = make_config(tmp_path)
     runner = make_runner(config)
     legacy_name = config.device_udid.lower()
-    legacy_path = config.backup_root / "Backup-A" / legacy_name
+    legacy_path = config.slot_a_backup_directory / legacy_name
     legacy_path.mkdir(parents=True)
     for name, data in (
         ("Manifest.plist", b"legacy-manifest"),
