@@ -112,6 +112,14 @@ class BackupConfig:
             "logs": root / "Logs",
         }
 
+    def slot_backup_root(self, slot: str) -> Path:
+        """Return the isolated slot backup root (the directory holding <UDID>)."""
+        if slot == "A":
+            return self.slot_a_backup_directory
+        if slot == "B":
+            return self.slot_b_backup_directory
+        raise ConfigurationError("slot must be A or B")
+
     def validate_layout(self) -> None:
         """Refuse legacy roots without modifying any existing data."""
         shared_state = self.state_directory / "state.json"
