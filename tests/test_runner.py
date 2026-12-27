@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from iphone_backup.config import BackupConfig, NotificationConfig
+from iphone_backup.config import BackupConfig, NotificationConfig, ConfigurationError
 from iphone_backup.generation import GenerationMarker, read_marker, write_marker
 from iphone_backup.device_discovery import DiscoveredDevice
 from iphone_backup.models import DurabilityEvidence, VerificationEvidence, VerificationLevel, Slot, TransactionPhase, TransactionRecord, PersistentState, PendingSettingsAudit, SchedulerState, WriterState
@@ -774,7 +774,7 @@ def test_runner_refuses_to_initialize_missing_journal_over_existing_backup_data(
 
     assert result == "needs-operator:state-missing"
     assert sentinel.read_bytes() == b"existing backup data"
-    assert not (config.state_directory / "state.json").exists()
+    assert not runner.state_store.has_persisted_state()
     assert not (legacy / config.device_udid).exists()
 
 
@@ -1039,7 +1039,7 @@ def test_explicit_initialization_refuses_unrecognized_transaction_artifacts(
             confirm_writer_stopped=True,
         )
 
-    assert not (config.state_directory / "state.json").exists()
+    assert not runner.state_store.has_persisted_state()
 
 
 def test_incremental_noop_writer_does_not_receive_scheduler_credit(
@@ -1476,13 +1476,13 @@ def test_runner_reuses_legacy_directory_spelling_for_the_next_writer(
     assert not (config.backup_root / "Backup-A" / config.device_udid.upper()).exists()
 
 
-def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
+def test_initialize_refuses_automatic_migration_of_legacy_shared_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
     config = make_config(tmp_path)
-    runner = make_runner(config)
     config.state_directory.mkdir(parents=True)
+    legacy_path = config.state_directory / "state.json"
     legacy = {
         "schema": 1,
         "last_success": "2026-12-10T10:00:00+00:00",
@@ -1490,31 +1490,13 @@ def test_initialize_archives_and_imports_stopped_legacy_scheduler_state(
         "last_full_A": "2026-12-01T10:00:00+00:00",
         "last_full_B": "2026-12-06T10:00:00+00:00",
     }
-    runner.state_store.path.write_text(json.dumps(legacy))
+    legacy_bytes = json.dumps(legacy).encode()
+    legacy_path.write_bytes(legacy_bytes)
 
-    with pytest.raises(TransactionError, match="archive-legacy-state"):
-        runner.initialize_state(
-            confirm_device_udid=config.device_udid,
-            confirm_backup_root=str(config.backup_root),
-            confirm_writer_stopped=True,
-        )
+    with pytest.raises(ConfigurationError, match="legacy layout detected"):
+        config.validate_layout()
 
-    result = runner.initialize_state(
-        confirm_device_udid=config.device_udid,
-        confirm_backup_root=str(config.backup_root),
-        confirm_writer_stopped=True,
-        archive_legacy_state=True,
-    )
-
-    assert result == "initialized:legacy-state-imported"
-    archives = list(config.state_directory.glob("state.json.legacy.*"))
-    assert len(archives) == 1
-    assert json.loads(archives[0].read_text()) == legacy
-    scheduler = runner.state_store.load().scheduler
-    assert scheduler.last_success_at == datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
-    assert scheduler.last_full_a_at == datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
-    assert scheduler.last_full_b_at == datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
-    assert scheduler.pending_slot is Slot.B
+    assert legacy_path.read_bytes() == legacy_bytes
 
 
 def test_low_space_during_transfer_sends_throttled_storage_warning(
