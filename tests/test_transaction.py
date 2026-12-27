@@ -111,7 +111,7 @@ def setup_transaction(
     candidate_uuid = str(uuid4())
     previous_uuid = str(uuid4()) if with_previous else None
     candidate_path = root / ".staging" / txid
-    active_path = root / "Backup-A"
+    active_path = root / "A" / "Backup"
     rollback_path = root / ".rollback" / txid
     rejected_path = root / ".rejected" / txid
     quarantine_path = root / ".quarantine" / txid
@@ -123,7 +123,7 @@ def setup_transaction(
             full_backup=True,
         )
         make_generation(
-            root / "Backup-B" / "test-device",
+            root / "B" / "Backup" / "test-device",
             generation_uuid=str(uuid4()),
             transaction_id=str(uuid4()),
             slot=Slot.B,
@@ -173,17 +173,17 @@ def setup_transaction(
 
 def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    non_target_before = (root / "Backup-B" / "test-device" / "Manifest.db").read_bytes()
+    non_target_before = (root / "B" / "Backup" / "test-device" / "Manifest.db").read_bytes()
     registered = store.load().transaction
     assert registered is not None
     assert registered.durability is not None
     assert registered.durability.filesystem_type == "ext4"
     assert registered.verification.manifest_ok
     assert manager.promote() == "committed"
-    assert (root / "Backup-A").is_dir()
+    assert (root / "A" / "Backup").is_dir()
     assert not Path(tx.rollback_path).exists()
     assert not Path(tx.quarantine_path).exists()
-    assert (root / "Backup-B" / "test-device" / "Manifest.db").read_bytes() == non_target_before
+    assert (root / "B" / "Backup" / "test-device" / "Manifest.db").read_bytes() == non_target_before
     assert store.load().transaction is None
     pending_audit = store.load().pending_settings_audit
     assert pending_audit is not None
@@ -199,7 +199,7 @@ def test_promote_commits_candidate_and_retires_previous(tmp_path: Path) -> None:
 
 def test_promotion_refuses_unverified_non_target_fallback_before_parking(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    fallback = root / "Backup-B" / "test-device"
+    fallback = root / "B" / "Backup" / "test-device"
     fallback_marker = read_marker(fallback)
     update_marker(
         fallback,
@@ -226,7 +226,7 @@ def test_legacy_staged_promotion_uses_predecessor_not_peer_fallback(
     tmp_path: Path,
 ) -> None:
     manager, _store, root, tx = setup_transaction(tmp_path)
-    peer = root / "Backup-B" / "test-device"
+    peer = root / "B" / "Backup" / "test-device"
     calls: list[Path] = []
     original = manager.verification_runner
 
@@ -242,7 +242,7 @@ def test_legacy_staged_promotion_uses_predecessor_not_peer_fallback(
 def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path, with_previous=False)
     assert manager.promote() == "committed"
-    assert (root / "Backup-A").is_dir()
+    assert (root / "A" / "Backup").is_dir()
     assert store.load().transaction is None
     assert store.load().scheduler.last_full_a_at is not None
 
@@ -250,7 +250,7 @@ def test_first_generation_promotes_without_previous(tmp_path: Path) -> None:
 def test_rollback_preserves_previous_and_quarantines_candidate(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
     assert manager.rollback() == "rolled_back"
-    assert (root / "Backup-A").is_dir()
+    assert (root / "A" / "Backup").is_dir()
     assert Path(tx.rejected_path).is_dir()
     assert not Path(tx.rollback_path).exists()
     assert store.load().transaction is None
@@ -289,7 +289,7 @@ def test_recovery_after_old_generation_rename_before_phase_write(tmp_path: Path)
     Path(tx.rollback_path).parent.mkdir(parents=True)
     durable_rename(root, Path(tx.active_path), Path(tx.rollback_path))
     assert manager.recover() == "committed"
-    assert (root / "Backup-A").is_dir()
+    assert (root / "A" / "Backup").is_dir()
     assert store.load().transaction is None
 
 
@@ -478,7 +478,7 @@ def test_incremental_candidate_with_wrong_parent_is_rejected(tmp_path: Path) -> 
     previous_uuid = str(uuid4())
     candidate_uuid = str(uuid4())
     candidate_path = root / ".staging" / txid
-    active_path = root / "Backup-A"
+    active_path = root / "A" / "Backup"
     make_generation(
         active_path,
         generation_uuid=previous_uuid,
@@ -558,7 +558,7 @@ def test_abort_preparing_requires_confirmed_writer_exit_and_cleans_only_candidat
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(root / ".staging" / txid / "device-1"),
-        active_path=str(root / "Backup-A" / "device-1"),
+        active_path=str(root / "A" / "Backup" / "device-1"),
         rollback_path=str(root / ".rollback" / txid / "device-1"),
         rejected_path=str(root / ".rejected" / txid / "device-1"),
         quarantine_path=str(root / ".quarantine" / txid / "device-1"),
@@ -590,7 +590,7 @@ def test_recovery_registers_marked_in_place_target_before_registration(tmp_path:
     )
     txid = str(uuid4())
     candidate_uuid = str(uuid4())
-    candidate = root / "Backup-A" / "test-device"
+    candidate = root / "A" / "Backup" / "test-device"
     tx = TransactionRecord(
         transaction_id=txid,
         slot=Slot.A,
@@ -642,14 +642,14 @@ def test_first_full_a_bootstrap_recovers_after_registration_in_each_precommit_ph
     assert Path(tx.active_path).is_dir()
     assert store.load().transaction is None
     assert store.load().scheduler.last_full_a_at is not None
-    assert not (root / "Backup-B").exists()
+    assert not (root / "B" / "Backup").exists()
 
 
 def test_installed_verified_in_place_candidate_can_be_abandoned_as_wip_without_touching_peer(
     tmp_path: Path,
 ) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    peer = root / "Backup-B" / "test-device"
+    peer = root / "B" / "Backup" / "test-device"
     peer_before = snapshot_tree(peer)
     # Model the in-place writer's completed target: replace the old A contents
     # with the registered candidate, while retaining the independent B peer.
@@ -719,7 +719,7 @@ def test_recovery_aborts_unmarked_candidate_when_writer_never_started(tmp_path: 
         slot=Slot.A,
         phase=TransactionPhase.PREPARING,
         candidate_path=str(candidate),
-        active_path=str(root / "Backup-A"),
+        active_path=str(root / "A" / "Backup"),
         rollback_path=str(root / ".rollback" / txid),
         rejected_path=str(root / ".rejected" / txid),
         quarantine_path=str(root / ".quarantine" / txid),
@@ -920,7 +920,7 @@ def test_begin_preparing_rejects_candidate_outside_private_staging_layout(
     tmp_path: Path,
 ) -> None:
     manager, _store, root, tx = setup_transaction(tmp_path)
-    malicious = replace(tx, candidate_path=str(root / "Backup-A" / "other-device"))
+    malicious = replace(tx, candidate_path=str(root / "A" / "Backup" / "other-device"))
 
     with pytest.raises(TransactionError, match="transaction-private"):
         manager._staging_root(malicious)
@@ -1257,7 +1257,7 @@ def test_registration_refuses_previous_generation_without_fresh_payload_audit(tm
     candidate_uuid = str(uuid4())
     previous_uuid = str(uuid4())
     candidate_path = root / ".staging" / txid
-    active_path = root / "Backup-A"
+    active_path = root / "A" / "Backup"
     rollback_path = root / ".rollback" / txid
     rejected_path = root / ".rejected" / txid
     quarantine_path = root / ".quarantine" / txid
@@ -1268,7 +1268,7 @@ def test_registration_refuses_previous_generation_without_fresh_payload_audit(tm
         full_backup=True,
     )
     make_generation(
-        root / "Backup-B" / "test-device",
+        root / "B" / "Backup" / "test-device",
         generation_uuid=str(uuid4()),
         transaction_id=str(uuid4()),
         slot=Slot.B,
@@ -1408,7 +1408,7 @@ def test_fresh_candidate_encrypted_manifest_only_evidence_is_rejected(tmp_path: 
 
 def test_non_target_fallback_rejects_encrypted_manifest_only_marker(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
-    fallback_root = root / "Backup-B"
+    fallback_root = root / "B" / "Backup"
     fallback = fallback_root / "test-device"
     marker = read_marker(fallback)
     update_marker(
@@ -1500,8 +1500,8 @@ def test_abandon_unapplied_swap_rejects_encrypted_manifest_only_previous_generat
 
 def test_fallback_resolution_preserves_case_insensitive_device_directory(tmp_path: Path) -> None:
     manager, _store, root, tx = setup_transaction(tmp_path)
-    fallback = root / "Backup-B" / "test-device"
-    renamed = root / "Backup-B" / "TEST-DEVICE"
+    fallback = root / "B" / "Backup" / "test-device"
+    renamed = root / "B" / "Backup" / "TEST-DEVICE"
     fallback.rename(renamed)
     manager._verify_other_slot_fallback(tx)
     assert renamed.is_dir()
@@ -1545,7 +1545,7 @@ def test_abandon_unapplied_swap_retry_finishes_after_candidate_was_deleted(
 def test_legacy_staged_promotion_uses_predecessor_when_peer_fallback_is_unavailable(tmp_path: Path) -> None:
     manager, store, root, tx = setup_transaction(tmp_path)
     # A second sibling makes the slot layout ambiguous for the configured device.
-    (root / "Backup-B" / "other-device").mkdir()
+    (root / "B" / "Backup" / "other-device").mkdir()
     current = store.load().transaction
     assert current is not None
     manager._fallback_audit_memo.discard(current.transaction_id)
@@ -1553,7 +1553,7 @@ def test_legacy_staged_promotion_uses_predecessor_when_peer_fallback_is_unavaila
     manager.alert_on_fallback_warning = warnings.append
     active_before = snapshot_tree(Path(tx.active_path))
     candidate_before = snapshot_tree(Path(tx.candidate_path))
-    other_slot_before = snapshot_tree(root / "Backup-B")
+    other_slot_before = snapshot_tree(root / "B" / "Backup")
 
     with pytest.raises(TransactionError, match="other slot B is not a verified accepted backup") as raised:
         manager._verify_other_slot_fallback(current)
@@ -1569,7 +1569,7 @@ def test_legacy_staged_promotion_uses_predecessor_when_peer_fallback_is_unavaila
     # validation is reserved for in-place writes only.
     assert manager.promote() == "committed"
     assert read_marker(Path(tx.active_path)).generation_uuid == tx.candidate_uuid
-    assert snapshot_tree(root / "Backup-B") == other_slot_before
+    assert snapshot_tree(root / "B" / "Backup") == other_slot_before
     assert store.load().transaction is None
     assert store.load().last_fallback_warning == after.recovery_note
 
@@ -1734,7 +1734,7 @@ def test_damaged_fallback_alerts_once_and_clean_recheck_clears_warning(
     tmp_path: Path,
 ) -> None:
     manager, store, root, _tx = setup_transaction(tmp_path)
-    fallback = root / "Backup-B" / "test-device"
+    fallback = root / "B" / "Backup" / "test-device"
     original_marker = read_marker(fallback)
     (fallback / ".iphone-backup-generation.json").unlink()
     sent: list[str] = []
@@ -1761,10 +1761,10 @@ def test_adopted_non_target_slot_problem_is_reported_without_previous_uuid(tmp_p
     manager,store,root,tx=setup_transaction(tmp_path,with_previous=False)
     manager.bootstrap_in_progress = False
     if failure=="unresolvable":
-        (root/"Backup-B"/"test-device").mkdir(parents=True)
-        (root/"Backup-B"/"other-device").mkdir()
+        (root/"B"/"Backup"/"test-device").mkdir(parents=True)
+        (root/"B"/"Backup"/"other-device").mkdir()
     else:
-        assert not (root/"Backup-B").exists()
+        assert not (root/"B"/"Backup").exists()
     current=store.load().transaction
     assert current is not None and current.previous_uuid is None
     manager._fallback_audit_memo.discard(current.transaction_id)
@@ -1897,7 +1897,7 @@ def test_in_place_prewrite_gate_runs_fresh_peer_payload_verification(
 
     manager.verification_runner = fresh_verify
     active_before = snapshot_tree(Path(tx.active_path))
-    peer = root / "Backup-B" / "test-device"
+    peer = root / "B" / "Backup" / "test-device"
 
     manager.verify_other_slot_fallback_before_write(in_place)
 
