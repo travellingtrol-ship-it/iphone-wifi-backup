@@ -183,7 +183,7 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = make_config(tmp_path)
-    backup = config.backup_root / "Backup-A" / config.device_udid
+    backup = config.slot_a_backup_directory / config.device_udid
     backup.mkdir(parents=True)
     manifest = b"large-map-manifest"
     (backup / "Manifest.db").write_bytes(manifest)
@@ -290,7 +290,7 @@ def test_pending_slot_does_not_veto_other_accepted_generation_in_operator_state(
         slot=Slot.B,
         phase=TransactionPhase.NEEDS_OPERATOR,
         candidate_path=str(config.backup_root / ".staging" / "tx" / "source-device"),
-        active_path=str(config.backup_root / "Backup-B" / "source-device"),
+        active_path=str(config.slot_b_backup_directory / "source-device"),
         rollback_path=str(config.backup_root / ".rollback" / "tx" / "source-device"),
         rejected_path=str(config.backup_root / ".rejected" / "tx" / "source-device"),
         quarantine_path=str(config.backup_root / ".quarantine" / "tx" / "source-device"),
@@ -384,7 +384,7 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
     assert verifier.password_reads == 1
     assert calls["host"] == "192.0.2.22"
     snapshot_parent = calls["restore_args"]["backup_directory"]
-    assert snapshot_parent != config.backup_root / "Backup-A"
+    assert snapshot_parent != config.slot_a_backup_directory
     assert calls["snapshot_manifest"] == b"manifest-db-A"
     assert calls["snapshot_mode"] & 0o222 == 0
     assert not Path(snapshot_parent).exists()
@@ -513,8 +513,8 @@ def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path)
             ),
         ),
     )
-    slot_root = config.backup_root / "Backup-A"
-    parked = config.backup_root / "Backup-A-real"
+    slot_root = config.slot_a_backup_directory
+    parked = config.slot_a_backup_directory.with_name("Backup-real")
     slot_root.rename(parked)
     slot_root.symlink_to(outside, target_is_directory=True)
     verifier = FakeVerifier()
@@ -761,7 +761,7 @@ def test_restore_slot_a_oversized_json_integer_does_not_hide_valid_slot_b(tmp_pa
     config = make_config(tmp_path)
     create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
     create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
-    marker_path = config.backup_root / "Backup-A" / config.device_udid / ".iphone-backup-generation.json"
+    marker_path = config.slot_a_backup_directory / config.device_udid / ".iphone-backup-generation.json"
     marker_path.write_text(
         '{"schema_version":1,"oversized":' + ("9" * 4301) + '}',
         encoding="utf-8",
