@@ -287,7 +287,6 @@ def _run_exit_code(result: str) -> int:
 
     if result in {
         "idle",
-        "busy",
         "not-due",
         "device-unavailable",
         "postponed-low-space",
@@ -346,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         print(f"Initialization result: {result}")
-        return 0
+        return 2 if result in {"busy", "error"} else 0
 
     if args.command == "resolve":
         if args.transaction_id != args.confirm_transaction_id:
@@ -376,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         print(f"Transaction resolution result: {result}")
-        return 0
+        return 2 if result in {"busy", "error"} else 0
 
     if args.command == "verify":
         try:

@@ -113,6 +113,7 @@ class BackupRunner:
         self._pending_storage_free: int | None = None
         self._writer_active = False
         if dependencies is None:
+        self._slot_file_handler = None
             # Keep construction at module scope so existing tests and callers
             # can replace collaborators through the established monkeypatches.
             self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
@@ -579,7 +580,19 @@ class BackupRunner:
         allowed_layout_entries = {"A", "B", "Coordinator"}
         try:
             with os.scandir(root) as entries:
-                return any(entry.name not in allowed_layout_entries for entry in entries)
+                for entry in entries:
+                    if entry.name not in allowed_layout_entries:
+                        return True
+                    if entry.name in {"A", "B"}:
+                        backup_dir = Path(entry.path) / "Backup"
+                        try:
+                            if backup_dir.is_dir() and any(backup_dir.iterdir()):
+                                return True
+                        except OSError as exc:
+                            raise StorageOperationError(
+                                f"cannot inspect slot backup directory before journal initialization: {exc}"
+                            ) from exc
+                return False
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect backup root contents before journal initialization: {exc}") from exc
 
@@ -1452,9 +1465,32 @@ class BackupRunner:
         )
 
     def _run_writer(
+    def _attach_slot_file_handler(self, slot: Slot) -> None:
+        logs_directory = (
+            self.config.slot_a_logs_directory
+            if slot is Slot.A
+            else self.config.slot_b_logs_directory
+        )
+        ensure_directory(self.config.backup_root, logs_directory)
+        handler = logging.FileHandler(
+            logs_directory / "runner.log",
+            encoding="utf-8",
+            delay=True,
+        )
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"
+        ))
+        self.logger.addHandler(handler)
+        self._slot_file_handler = handler
+
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
     ) -> None:
         now = ctx.now
+
+        ensure_directory(
+            self.config.backup_root,
+            self.config.slot_a_logs_directory if prepared.plan.slot is Slot.A else self.config.slot_b_logs_directory,
+        )
         tool_config = BackupToolConfig(
             executable=self.config.pymobiledevice3,
             device_udid=prepared.device_directory_name,
@@ -1667,6 +1703,8 @@ class BackupRunner:
             outcome = self._plan_due_and_gate(ctx)
             if outcome is not None:
                 return outcome
+            if ctx.plan is not None:
+                self._attach_slot_file_handler(ctx.plan.slot)
             outcome = self._discover_and_battery_gate(ctx)
             if outcome is not None:
                 return outcome
@@ -1747,3 +1785,7 @@ class BackupRunner:
                 self._storage_report("after")
             except Exception:
                 self.logger.exception("could not write final storage accounting report")
+            if self._slot_file_handler is not None:
+                self.logger.removeHandler(self._slot_file_handler)
+                self._slot_file_handler.close()
+                self._slot_file_handler = None

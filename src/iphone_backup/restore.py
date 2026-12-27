@@ -106,7 +106,7 @@ class BackupRestorer:
                 udid, timeout_seconds=config.discovery_timeout_seconds
             )
         )
-        self.lock = ExclusiveRunLock(config.lock_path)
+        self.lock = ExclusiveRunLock(config.coordinator_lock_path)
 
     def _inspect_restore_slots(self, filesystem_type: str) -> list[dict[str, object]]:
         """Return only accepted, freshly PAYLOAD_AUDIT-verified generations."""

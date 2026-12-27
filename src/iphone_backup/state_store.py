@@ -32,6 +32,7 @@ from .durability import (
     ensure_directory_path_nofollow,
     open_directory_nofollow,
 )
+from .locking import LockBusyError
 from .models import (
     AlertRecord,
     JournalRecord,
@@ -63,13 +64,14 @@ COORDINATOR_KEYS = {
     "last_full_b_at",
 }
 
-STATUS_KEYS = {"last_slot", "last_attempt_failure_reason"}
-PREWARNING_KEYS = {"full_prewarned_stages"}
-FULL_A_SCHEDULE_KEYS = {"full_a_anchor_at"}
+STATUS_KEYS = {"last_slot", "last_attempt_failure_reason", "revision"}
+PREWARNING_KEYS = {"full_prewarned_stages", "revision"}
+FULL_A_SCHEDULE_KEYS = {"full_a_anchor_at", "revision"}
 ALERT_KEYS = {
     "last_storage_alert_at",
     "last_full_backup_alert_at",
     "last_fallback_warning",
+    "revision",
 }
 
 
@@ -143,11 +145,14 @@ class StateStore:
 
     @contextmanager
     def _lock(self, exclusive: bool) -> Iterator[None]:
-        """Acquire the coordinator lock, re-entrantly within this thread."""
+        """Acquire the coordinator lock; busy reads use an unlocked atomic snapshot."""
         key = str(self.lock_path)
         thread_lock = self._lock_for_thread(key)
+        if not thread_lock.acquire(blocking=exclusive):
+            yield
+            return
 
-        with thread_lock:
+        try:
             depths = getattr(self._thread_local, "depths", None)
             if depths is None:
                 depths = {}
@@ -167,12 +172,13 @@ class StateStore:
                 return
 
             if self._shared_lock is not None:
-                # The shared ExclusiveRunLock is acquired only at depth zero.
-                # Nested calls on this thread are handled above. The RLock
-                # prevents another thread from treating this acquisition as
-                # its own while the outer context is active.
                 try:
                     self._shared_lock.acquire()
+                except LockBusyError:
+                    if not exclusive:
+                        yield
+                        return
+                    raise
                 except Exception as exc:
                     raise StateStoreError(
                         f"cannot acquire shared coordinator lock: {exc}"
@@ -186,7 +192,6 @@ class StateStore:
                     self._shared_lock.release()
                 return
 
-            # Standalone mode retains the original direct-flock behavior.
             parent_fd = -1
             fd = -1
             flags = (
@@ -200,10 +205,21 @@ class StateStore:
                 fd = os.open(self.lock_path.name, flags, 0o600, dir_fd=parent_fd)
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise StateStoreError(
+                    raise StateCorruptError(
                         "coordinator run.lock must be a single-link regular file"
                     )
-                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                lock_flags = fcntl.LOCK_EX if exclusive else (fcntl.LOCK_SH | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(fd, lock_flags)
+                except BlockingIOError:
+                    if exclusive:
+                        raise
+                    os.close(fd)
+                    fd = -1
+                    os.close(parent_fd)
+                    parent_fd = -1
+                    yield
+                    return
                 depths[key] = 1
                 yield
             except StateStoreError:
@@ -221,6 +237,8 @@ class StateStore:
                         os.close(fd)
                 if parent_fd >= 0:
                     os.close(parent_fd)
+        finally:
+            thread_lock.release()
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
@@ -401,6 +419,7 @@ class StateStore:
             return {
                 "last_slot": "B",
                 "last_attempt_failure_reason": None,
+                "revision": 0,
             }
         self._validate_keys(data, STATUS_KEYS, "status.json")
         if data["last_slot"] not in {"A", "B"}:
@@ -415,7 +434,7 @@ class StateStore:
     def _read_prewarnings(self) -> dict:
         data = self._read_json(self.prewarnings_path)
         if data is None:
-            return {"full_prewarned_stages": []}
+            return {"full_prewarned_stages": [], "revision": 0}
         self._validate_keys(data, PREWARNING_KEYS, "prewarnings.json")
         stages = data["full_prewarned_stages"]
         if not isinstance(stages, list) or any(
@@ -429,7 +448,7 @@ class StateStore:
     def _read_full_a_schedule(self) -> dict:
         data = self._read_json(self.full_a_schedule_path)
         if data is None:
-            return {"full_a_anchor_at": None}
+            return {"full_a_anchor_at": None, "revision": 0}
         self._validate_keys(
             data,
             FULL_A_SCHEDULE_KEYS,
@@ -445,6 +464,7 @@ class StateStore:
                 "last_storage_alert_at": None,
                 "last_full_backup_alert_at": None,
                 "last_fallback_warning": None,
+                "revision": 0,
             }
         self._validate_keys(data, ALERT_KEYS, "alerts.json")
         self._parse_datetime(data, "last_storage_alert_at")
@@ -502,6 +522,14 @@ class StateStore:
         prewarnings = self._read_prewarnings()
         full_a_schedule = self._read_full_a_schedule()
         alerts = self._read_alerts()
+        revision = self._read_revision()
+        if any(
+            record["revision"] != revision
+            for record in (status, prewarnings, full_a_schedule, alerts)
+        ):
+            raise StateCorruptError(
+                "coordinator state is inconsistent; partial write detected"
+            )
         _, journal = self._read_journals()
 
         pending = coordinator["pending_slot"]
@@ -550,7 +578,7 @@ class StateStore:
         )
         alert_record = AlertRecord.from_dict(alerts)
         return PersistentState(
-            revision=self._read_revision(),
+            revision=revision,
             scheduler=scheduler,
             transaction=journal.transaction,
             pending_settings_audit=journal.pending_settings_audit,
@@ -642,18 +670,22 @@ class StateStore:
             "last_attempt_failure_reason": (
                 scheduler.last_attempt_failure_reason
             ),
+            "revision": state.revision,
         }
         prewarnings = {
             "full_prewarned_stages": list(
                 scheduler.full_prewarned_stages
             ),
+            "revision": state.revision,
         }
         full_a_schedule = {
             "full_a_anchor_at": self._iso(
                 scheduler.full_a_anchor_at
             ),
+            "revision": state.revision,
         }
         alerts = state.alert_record.to_dict()
+        alerts["revision"] = state.revision
 
         payloads = {
             self.coordinator_path: coordinator,
@@ -697,6 +729,9 @@ class StateStore:
 
     def _write_payloads(self, payloads: dict[Path, dict]) -> None:
         for path, payload in payloads.items():
+            encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            if len(encoded) > MAX_COORDINATOR_FILE_BYTES:
+                raise StateStoreError(f"state payload for {path} exceeds {MAX_COORDINATOR_FILE_BYTES} bytes")
             try:
                 atomic_write_json(path, payload, mode=0o600)
             except (OSError, DurabilityError) as exc:
@@ -800,6 +835,14 @@ class StateStore:
             owner, _ = self._read_journals()
             proposed_owner = self._owner_for_state(state, owner)
 
+            self._check_encoded_size(state)
+            payloads = self._coordinator_payloads(state)
+            payloads[self.status_path]["revision"] = new_revision
+            payloads[self.prewarnings_path]["revision"] = new_revision
+            payloads[self.full_a_schedule_path]["revision"] = new_revision
+            payloads[self.alerts_path]["revision"] = new_revision
+            payloads[self.revision_path] = {"revision": new_revision}
+            self._write_payloads(payloads)
             if proposed_owner is not None:
                 self._write_journal(
                     proposed_owner,
@@ -810,11 +853,6 @@ class StateStore:
                 )
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
-
-            self._check_encoded_size(state)
-            payloads = self._coordinator_payloads(state)
-            payloads[self.revision_path] = {"revision": new_revision}
-            self._write_payloads(payloads)
             return PersistentState(
                 revision=new_revision,
                 scheduler=state.scheduler,
@@ -861,6 +899,14 @@ class StateStore:
 
             owner, _ = self._read_journals()
             proposed_owner = self._owner_for_state(updated, owner)
+            self._check_encoded_size(updated)
+            payloads = self._coordinator_payloads(updated)
+            payloads[self.status_path]["revision"] = new_revision
+            payloads[self.prewarnings_path]["revision"] = new_revision
+            payloads[self.full_a_schedule_path]["revision"] = new_revision
+            payloads[self.alerts_path]["revision"] = new_revision
+            payloads[self.revision_path] = {"revision": new_revision}
+            self._write_payloads(payloads)
             if proposed_owner is not None:
                 self._write_journal(
                     proposed_owner,
@@ -871,9 +917,4 @@ class StateStore:
                 )
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
-
-            self._check_encoded_size(updated)
-            payloads = self._coordinator_payloads(updated)
-            payloads[self.revision_path] = {"revision": new_revision}
-            self._write_payloads(payloads)
             return updated

@@ -56,6 +56,11 @@ Restore is manual and never starts automatically after a backup. Running `iphone
 
 Before restore, the chosen generation is freshly verified to PAYLOAD_AUDIT level, copied to a private temporary directory on the internal disk, and verified again from that read-only snapshot. Later changes to the external generation cannot alter the restore source. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. A failed/incomplete backup transaction does not itself block restoring the other accepted slot; the shared operation lock and full audit still apply. **No physical restore has yet been performed.**
 
+### Known limitations
+
+- Backup-age alert evaluation needs the backup SSD mounted: state lives on the SSD per Issue #33, so an overdue-backup warning cannot be evaluated while the SSD is disconnected; it is evaluated when the SSD is reconnected.
+
+
 ## Configuration
 
 Copy `backup.toml.example` to:
@@ -83,17 +88,7 @@ iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
   --confirm-writer-stopped
 ```
 
-If the old runner's schema-1 `state.json` still exists at the configured state location, add
-`--archive-legacy-state` to that command. The new runner validates the old scheduler timestamps,
-preserves the original file as `state.json.legacy.<id>`, and imports the last-success/full-backup
-history. It refuses to archive an unrecognized or corrupt journal. Before initialization, stop and disable the legacy systemd timer and service, then independently
-confirm that no legacy backup writer process remains. The replacement does not stop or disable the
-old scheduler for you; `--confirm-writer-stopped` is an operator attestation, not an automatic
-process check of the legacy service.
-
-This option is only for a confirmed-stopped legacy runner.
-
-Initialization validates the SSD identity and the A/B directory layout, and verifies any existing A/B generations. Backups created before the completion-receipt requirement cannot be adopted because they have no `.backup-complete.json`. Receipts created before the per-payload-hash requirement are also rejected because they have no `payload_hashes` map. To migrate from either older format: choose a new backup root (for example a new folder on the SSD). You must also point the configuration at a NEW internal state directory (a fresh state_directory path, and its own lock file), not the one used by the previous implementation. If the old state directory is reused, initialization refuses because the existing transaction journal from the old implementation still governs that directory. Keep the previous configuration and state files together for reference, and use a fresh state_directory + lock_path for the new instance. Initialize the journal pointing at the new root, run one full backup, confirm it succeeds, and only then retire the old backup root. Initialization never deletes backup payload data.
+Initialization refuses a legacy layout: if the backup root contains `Backup-A`/`Backup-B` or the state directory contains a pre-2b shared `state.json`, the runner refuses without modifying anything and asks for a fresh backup root. Automatic migration of old shared state is refused; there is no archive or import path.
 
 For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:
 
