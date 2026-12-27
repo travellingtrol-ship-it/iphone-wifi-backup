@@ -42,6 +42,7 @@ from .scheduler import SchedulerPolicy, full_refresh_due, plan_next_backup, set_
 from .settings_audit import SettingsAudit, SettingsAuditError
 from .settings_inventory import PyiosbackupSettingsInventory, SettingsInventoryError
 from .state_store import StateStore, StateStoreError
+from .retry_policy import retry_backoff_for_config
 from .storage import (
     StorageGuard, StorageIdentityError, StorageOperationError, available_bytes,
     durable_rename, ensure_directory, resolve_device_backup_path, safe_remove_tree,
@@ -115,15 +116,18 @@ class BackupRunner:
             # Keep construction at module scope so existing tests and callers
             # can replace collaborators through the established monkeypatches.
             self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
-            self.state_store = StateStore(config.state_directory / "state.json")
-            self.lock = ExclusiveRunLock(config.lock_path)
+            self.lock = ExclusiveRunLock(config.coordinator_lock_path)
+            self.state_store = StateStore(config, lock=self.lock)
             self.verifier = EncryptedBackupVerifier(VerificationConfig(
                 device_udid=config.device_udid,
                 keyring_service=config.keyring_service,
                 secret_tool=config.secret_tool,
             ))
             self.settings_inventory = PyiosbackupSettingsInventory(self.verifier)
-            self.settings_audit = SettingsAudit(config.state_directory / "settings-audit")
+            self.settings_audit = SettingsAudit(
+                config.slot_a_state_directory / "settings-audit"
+            )
+            self._settings_audit_is_injected = False
             self.discovery = BonjourDeviceDiscovery(
                 config.device_udid,
                 timeout_seconds=config.discovery_timeout_seconds,
@@ -175,6 +179,7 @@ class BackupRunner:
             self.verifier = dependencies.verifier
             self.settings_inventory = dependencies.settings_inventory
             self.settings_audit = dependencies.settings_audit
+            self._settings_audit_is_injected = True
             self.discovery = dependencies.discovery
             self.adopter = dependencies.adopter
             self.dispatcher = dependencies.dispatcher
@@ -360,7 +365,7 @@ class BackupRunner:
     def _record_attempt_failure(self, slot: Slot, reason: str) -> None:
         scheduler = self.state_store.load().scheduler
         count = scheduler.attempt_failure_count + 1
-        delay = min(self.config.retry_backoff_base_seconds * (2 ** min(count - 1, 30)), self.config.retry_backoff_max_seconds)
+        delay = retry_backoff_for_config(count, self.config)
         self._update_scheduler(last_attempt_failure_reason=reason, attempt_failure_count=count, attempt_next_retry_at=datetime.now(timezone.utc) + timedelta(seconds=delay))
         if count >= self.config.retry_backoff_alert_after:
             self.alerts.send_typed_alert("repeated_failure", Notification("Repeated iPhone backup attempts need attention", f"Slot {slot.value} has had {count} consecutive postponed or unsuccessful attempts. Last reason: {reason}. The accepted backup in the other slot remains untouched.", 4), datetime.now(timezone.utc))
@@ -727,6 +732,23 @@ class BackupRunner:
         if pending is None:
             return True
 
+        # A settings audit belongs to the slot that owns the committed
+        # generation. Never write its snapshot or audit log into shared state.
+        if not self._settings_audit_is_injected:
+            slot_name = Path(pending.active_path).parent.name.removeprefix("Backup-")
+            if slot_name not in {"A", "B"}:
+                self.logger.error(
+                    "cannot determine slot owner for pending settings audit: %s",
+                    pending.active_path,
+                )
+                return False
+            slot_state = (
+                self.config.slot_a_state_directory
+                if slot_name == "A"
+                else self.config.slot_b_state_directory
+            )
+            self.settings_audit = SettingsAudit(slot_state / "settings-audit")
+
         def clear(state: PersistentState) -> PersistentState:
             current = state.pending_settings_audit
             if current is None:
@@ -828,10 +850,30 @@ class BackupRunner:
 
     def initialize_state(
         self, *, confirm_device_udid: str, confirm_backup_root: str,
-        confirm_writer_stopped: bool, archive_legacy_state: bool = False,
+        confirm_writer_stopped: bool,
     ) -> str:
         """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
-        self.lock.acquire()
+        try:
+            with self.state_store.exclusive():
+                return self._initialize_state_locked(
+                    confirm_device_udid=confirm_device_udid,
+                    confirm_backup_root=confirm_backup_root,
+                    confirm_writer_stopped=confirm_writer_stopped,
+                )
+        except StateStoreError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, LockBusyError):
+                return "busy"
+            if isinstance(cause, LockError):
+                self.logger.error("cannot acquire runner lock: %s", cause)
+                return "error"
+            raise
+
+    def _initialize_state_locked(
+        self, *, confirm_device_udid: str, confirm_backup_root: str,
+        confirm_writer_stopped: bool,
+    ) -> str:
+        """Initialization body; caller already holds the shared coordinator lock."""
         try:
             self.storage_guard.validate()
             if not confirm_writer_stopped:
@@ -842,14 +884,13 @@ class BackupRunner:
                 raise TransactionError("device UDID confirmation does not match configuration")
             if confirm_backup_root != str(self.config.backup_root):
                 raise TransactionError("backup-root confirmation does not match the canonical configured path")
-            has_legacy_state = self.state_store.has_persisted_state()
-            if has_legacy_state and not archive_legacy_state:
+            if self.state_store.has_persisted_state():
                 raise TransactionError(
-                    "state journal already exists; use --archive-legacy-state only for the stopped legacy schema-1 runner"
+                    "persisted state already exists; automatic legacy-state migration is refused"
                 )
 
             ensure_directory(self.config.storage_mountpoint, self.config.backup_root)
-            allowed_names = {"Backup-A", "Backup-B"}
+            allowed_names = {"Backup-A", "Backup-B", "A", "B", "Coordinator"}
             with os.scandir(self.config.backup_root) as iterator:
                 names = {entry.name for entry in iterator}
             unexpected = names - allowed_names
@@ -865,7 +906,6 @@ class BackupRunner:
                     slot_info = slot_root.lstat()
                 except FileNotFoundError:
                     continue
-                import stat
                 if stat.S_ISLNK(slot_info.st_mode) or not stat.S_ISDIR(slot_info.st_mode):
                     raise TransactionError(f"{slot_root.name} must be a real directory")
                 device_path = resolve_device_backup_path(
@@ -879,88 +919,80 @@ class BackupRunner:
                     device_udid=self.config.device_udid,
                 )
 
-            legacy_state = self.state_store.archive_legacy_state() if has_legacy_state else None
-            if legacy_state is None:
-                if adopted_markers:
-                    # On equal adopted timestamps, treat B as most recent so A
-                    # remains next: preserve the Full A -> Full B bootstrap order.
-                    latest_slot = max(
-                        adopted_markers,
-                        key=lambda item: (
-                            adopted_markers[item].created_at,
-                            item is Slot.B,
-                        ),
-                    )
-                    next_slot = Slot.B if latest_slot is Slot.A else Slot.A
-                    marker_a = adopted_markers.get(Slot.A)
-                    marker_b = adopted_markers.get(Slot.B)
-                    scheduler = SchedulerState(
-                        last_success_at=max(marker.created_at for marker in adopted_markers.values()),
-                        last_slot=latest_slot,
-                        last_full_a_at=(
-                            marker_a.created_at
-                            if marker_a is not None and marker_a.full_backup is True
-                            else None
-                        ),
-                        last_full_b_at=(
-                            marker_b.created_at
-                            if marker_b is not None and marker_b.full_backup is True
-                            else None
-                        ),
-                        full_a_anchor_at=(
-                            marker_a.created_at
-                            if marker_a is not None and marker_a.full_backup is True
-                            else None
-                        ),
-                        pending_slot=next_slot,
-                    )
-                else:
-                    scheduler = SchedulerState(pending_slot=Slot.A)
-            else:
-                def legacy_time(value: str | None) -> datetime | None:
-                    return datetime.fromisoformat(value).astimezone(timezone.utc) if value else None
-
-                last_slot = Slot(legacy_state["last_slot"])
-                scheduler = SchedulerState(
-                    last_success_at=legacy_time(legacy_state["last_success"]),
-                    last_full_a_at=legacy_time(legacy_state["last_full_A"]),
-                    last_full_b_at=legacy_time(legacy_state["last_full_B"]),
-                    full_a_anchor_at=legacy_time(legacy_state["last_full_A"]),
-                    last_slot=last_slot,
-                    pending_slot=Slot.B if last_slot is Slot.A else Slot.A,
+            if adopted_markers:
+                # On equal adopted timestamps, treat B as most recent so A
+                # remains next: preserve the Full A -> Full B bootstrap order.
+                latest_slot = max(
+                    adopted_markers,
+                    key=lambda item: (
+                        adopted_markers[item].created_at,
+                        item is Slot.B,
+                    ),
                 )
+                next_slot = Slot.B if latest_slot is Slot.A else Slot.A
+                marker_a = adopted_markers.get(Slot.A)
+                marker_b = adopted_markers.get(Slot.B)
+                scheduler = SchedulerState(
+                    last_success_at=max(marker.created_at for marker in adopted_markers.values()),
+                    last_slot=latest_slot,
+                    last_full_a_at=(
+                        marker_a.created_at
+                        if marker_a is not None and marker_a.full_backup is True
+                        else None
+                    ),
+                    last_full_b_at=(
+                        marker_b.created_at
+                        if marker_b is not None and marker_b.full_backup is True
+                        else None
+                    ),
+                    full_a_anchor_at=(
+                        marker_a.created_at
+                        if marker_a is not None and marker_a.full_backup is True
+                        else None
+                    ),
+                    pending_slot=next_slot,
+                )
+            else:
+                scheduler = SchedulerState(pending_slot=Slot.A)
             initial = PersistentState(scheduler=scheduler)
             self.state_store.save(initial, expected_revision=None)
             self.logger.info(
                 "initialized journal after verifying existing generations; next scheduled slot is %s",
                 scheduler.pending_slot.value if scheduler.pending_slot else "unspecified"
             )
-            if legacy_state is not None:
-                return "initialized:legacy-state-imported"
             return "initialized:full-A-pending" if not adopted_markers else f"initialized:next-slot-{scheduler.pending_slot.value}-pending"
         finally:
             try:
                 self._storage_report("after")
             except Exception:
                 self.logger.exception("could not write final storage accounting report")
-            self.lock.release()
 
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
         """Run an explicitly confirmed operator resolution under the normal lock."""
-        self.lock.acquire()
         try:
-            self.storage_guard.validate()
-            current = self.state_store.load().transaction
-            if current is None or current.transaction_id != transaction_id:
-                raise TransactionError("transaction ID does not match persisted state")
-            if action == "confirm-writer-stopped":
-                self.transaction_manager.confirm_writer_stopped(transaction_id)
-                return "writer-stopped-confirmed"
-            if not self._writer_exit_confirmed(current):
-                raise TransactionError("backup writer process group is still active or its exit is unknown")
-            return self.transaction_manager.resolve_operator_state(transaction_id, action)
-        finally:
-            self.lock.release()
+            with self.state_store.exclusive():
+                return self._resolve_transaction_locked(transaction_id, action)
+        except StateStoreError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, LockBusyError):
+                return "busy"
+            if isinstance(cause, LockError):
+                self.logger.error("cannot acquire runner lock: %s", cause)
+                return "error"
+            raise
+
+    def _resolve_transaction_locked(self, transaction_id: str, action: str) -> str:
+        """Transaction-resolution body; caller holds the shared coordinator lock."""
+        self.storage_guard.validate()
+        current = self.state_store.load().transaction
+        if current is None or current.transaction_id != transaction_id:
+            raise TransactionError("transaction ID does not match persisted state")
+        if action == "confirm-writer-stopped":
+            self.transaction_manager.confirm_writer_stopped(transaction_id)
+            return "writer-stopped-confirmed"
+        if not self._writer_exit_confirmed(current):
+            raise TransactionError("backup writer process group is still active or its exit is unknown")
+        return self.transaction_manager.resolve_operator_state(transaction_id, action)
 
     def _check_state_and_alerts(self, ctx: _RunContext) -> str | None:
         now = ctx.now
@@ -1417,7 +1449,11 @@ class BackupRunner:
             battery_check_interval_seconds=float(self.config.battery_check_interval_seconds),
             laptop_battery_during_floor_percent=self.config.laptop_battery_floor_during_percent,
             phone_battery_during_floor_percent=self.config.phone_battery_floor_during_percent,
-            log_file=self.config.state_directory / "pymobiledevice3.log",
+            log_file=(
+                self.config.slot_a_logs_directory
+                if prepared.plan.slot is Slot.A
+                else self.config.slot_b_logs_directory
+            ) / "pymobiledevice3.log"
         )
         backup_tool = PymobiledeviceBackupTool(
             tool_config,
@@ -1591,13 +1627,19 @@ class BackupRunner:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("run time must be timezone-aware")
         try:
-            self.lock.acquire()
-        except LockBusyError:
-            return "busy"
-        except LockError as exc:
-            self.logger.error("cannot acquire runner lock: %s", exc)
-            return "error"
+            with self.state_store.exclusive():
+                return self._run_once_locked(now)
+        except StateStoreError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, LockBusyError):
+                return "busy"
+            if isinstance(cause, LockError):
+                self.logger.error("cannot acquire runner lock: %s", cause)
+                return "error"
+            raise
 
+    def _run_once_locked(self, now: datetime) -> str:
+        """Run body; caller holds the shared coordinator lock."""
         ctx = _RunContext(now)
         try:
             outcome = self._check_state_and_alerts(ctx)
@@ -1686,4 +1728,3 @@ class BackupRunner:
                 self._storage_report("after")
             except Exception:
                 self.logger.exception("could not write final storage accounting report")
-            self.lock.release()
