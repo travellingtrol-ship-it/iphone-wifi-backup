@@ -112,8 +112,8 @@ class BackupRunner:
         self._pending_storage_alert = False
         self._pending_storage_free: int | None = None
         self._writer_active = False
-        if dependencies is None:
         self._slot_file_handler = None
+        if dependencies is None:
             # Keep construction at module scope so existing tests and callers
             # can replace collaborators through the established monkeypatches.
             self.storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
