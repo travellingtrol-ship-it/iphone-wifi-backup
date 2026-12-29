@@ -108,7 +108,7 @@ def test_state_store_rejects_symlinked_state_directory(tmp_path: Path) -> None:
     config = make_store_config(tmp_path)
     config.coordinator_directory.parent.mkdir(parents=True, exist_ok=True)
     config.coordinator_directory.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(StateStoreError, match="safely create state directory"):
+    with pytest.raises(StateStoreError, match="coordinator lock operation failed"):
         StateStore(config).load()
     assert list(outside.iterdir()) == []
 
