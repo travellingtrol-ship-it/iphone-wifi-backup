@@ -183,9 +183,9 @@ def enumerate_mounted_filesystems(
     return candidates
 
 
-def _prompt(prompt: str, default: str | None = None) -> str:
+def _prompt(prompt: str, default: str | None = None, input_func=input) -> str:
     suffix = f" [{default}]" if default else ""
-    answer = input(f"{prompt}{suffix}: ").strip()
+    answer = input_func(f"{prompt}{suffix}: ").strip()
     if not answer and default is not None:
         return default
     return answer
@@ -322,7 +322,7 @@ def run_setup(
 
     phone_folder = sanitize_phone_name(selected_phone.name, selected_phone.udid)
     default_root = selected_mount.mountpoint / "iphone_backup" / "wifi" / phone_folder
-    backup_root_text = _prompt("Backup root", str(default_root))
+    backup_root_text = _prompt("Backup root", str(default_root, input_func=input_func))
     backup_root = Path(backup_root_text).expanduser()
     try:
         backup_root.relative_to(selected_mount.mountpoint)
@@ -334,7 +334,7 @@ def run_setup(
         )
 
     default_state = Path.home() / ".local" / "state" / "iphone-backup" / phone_folder
-    state_text = _prompt("State directory", str(default_state))
+    state_text = _prompt("State directory", str(default_state, input_func=input_func))
     state_directory = Path(state_text).expanduser()
     try:
         state_directory.relative_to(selected_mount.mountpoint)
@@ -344,11 +344,11 @@ def run_setup(
         raise SetupWizardError("state directory must be on the internal disk, outside the backup drive")
     lock_path = state_directory / "runner.lock"
 
-    pymobiledevice3 = _prompt("pymobiledevice3 path", "~/iphone-verify-env/bin/pymobiledevice3")
-    secret_tool = _prompt("secret-tool path", "/usr/bin/secret-tool")
-    timezone_name = _prompt("Timezone", "Europe/Brussels")
-    backup_interval_days_text = _prompt("Backup interval (days)", "5")
-    full_interval_months_text = _prompt("Full interval (months)", "3")
+    pymobiledevice3 = _prompt("pymobiledevice3 path", "~/iphone-verify-env/bin/pymobiledevice3", input_func=input_func)
+    secret_tool = _prompt("secret-tool path", "/usr/bin/secret-tool", input_func=input_func)
+    timezone_name = _prompt("Timezone", "Europe/Brussels", input_func=input_func)
+    backup_interval_days_text = _prompt("Backup interval (days)", "5", input_func=input_func)
+    full_interval_months_text = _prompt("Full interval (months)", "3", input_func=input_func)
     try:
         backup_interval_days = int(backup_interval_days_text)
         full_interval_months = int(full_interval_months_text)
