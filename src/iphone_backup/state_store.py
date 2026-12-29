@@ -112,7 +112,6 @@ class StateStore:
         # BackupRunner. The runner must acquire it through StateStore.exclusive()
         # so nested store operations use this same re-entrant context.
         self._shared_lock = lock
-        self._ensure_state_directories()
 
 
     def _ensure_state_directories(self) -> None:
@@ -520,7 +519,7 @@ class StateStore:
         prewarnings = self._read_prewarnings()
         full_a_schedule = self._read_full_a_schedule()
         alerts = self._read_alerts()
-        revision = self._read_revision()
+        revision, coordinator_digest = self._read_revision_record()
         if any(
             record["revision"] != revision
             for record in (status, prewarnings, full_a_schedule)
@@ -528,6 +527,11 @@ class StateStore:
             raise StateCorruptError(
                 "coordinator state is inconsistent; partial write detected"
             )
+        if coordinator_digest is not None:
+            if self._coordinator_digest(coordinator) != coordinator_digest:
+                raise StateCorruptError(
+                    "coordinator state is inconsistent; partial write detected"
+                )
         _, journal = self._read_journals()
 
         pending = coordinator["pending_slot"]
@@ -586,14 +590,26 @@ class StateStore:
         )
 
     def _read_revision(self) -> int:
+        value, _ = self._read_revision_record()
+        return value
+
+    def _read_revision_record(self) -> tuple[int, str | None]:
         data = self._read_json(self.revision_path)
         if data is None:
-            return 0
-        self._validate_keys(data, {"revision"}, "revision.json")
+            return 0, None
+        self._validate_keys(data, {"revision", "coordinator_sha256"}, "revision.json")
         value = data["revision"]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise StateCorruptError("revision.json revision must be a non-negative integer")
-        return value
+        digest = data["coordinator_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise StateCorruptError("revision.json coordinator_sha256 must be a 64-char hex digest")
+        return value, digest
+
+    def _coordinator_digest(self, payload: dict) -> str:
+        import hashlib
+        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        return hashlib.sha256(encoded).hexdigest()
 
     def _owner_for_state(
         self,
@@ -725,7 +741,8 @@ class StateStore:
         return payloads
 
     def _write_payloads(self, payloads: dict[Path, dict]) -> None:
-        for path, payload in payloads.items():
+        self._ensure_state_directories()
+        for path, payload in payloads.items()
             encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
             if len(encoded) > MAX_COORDINATOR_FILE_BYTES:
                 raise StateStoreError(f"state payload for {path} exceeds {MAX_COORDINATOR_FILE_BYTES} bytes")
@@ -741,6 +758,7 @@ class StateStore:
         slot: Slot,
         journal: JournalRecord,
     ) -> None:
+        self._ensure_state_directories()
         path = self.slot_state_directories[slot] / "journal.json"
         payload = journal.to_dict()
         encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -839,22 +857,23 @@ class StateStore:
             proposed_owner = self._owner_for_state(state, owner)
 
             self._check_encoded_size(state)
+            coordinator_payload = self._coordinator_payloads(state)[self.coordinator_path]
             payloads = self._coordinator_payloads(state)
             payloads[self.status_path]["revision"] = new_revision
             payloads[self.prewarnings_path]["revision"] = new_revision
             payloads[self.full_a_schedule_path]["revision"] = new_revision
-            payloads[self.revision_path] = {"revision": new_revision}
+            payloads.pop(self.coordinator_path, None)
             self._write_payloads(payloads)
             if proposed_owner is not None:
-                self._write_journal(
-                    proposed_owner,
-                    JournalRecord(
-                        state.transaction,
-                        state.pending_settings_audit,
-                    ),
-                )
+                self._write_journal(proposed_owner, JournalRecord(state.transaction, state.pending_settings_audit))
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
+            revision_payload = {
+                "revision": new_revision,
+                "coordinator_sha256": self._coordinator_digest(coordinator_payload),
+            }
+            self._write_payloads({self.revision_path: revision_payload})
+            self._write_payloads({self.coordinator_path: coordinator_payload})
             return PersistentState(
                 revision=new_revision,
                 scheduler=state.scheduler,
@@ -902,20 +921,21 @@ class StateStore:
             owner, _ = self._read_journals()
             proposed_owner = self._owner_for_state(updated, owner)
             self._check_encoded_size(updated)
+            coordinator_payload = self._coordinator_payloads(updated)[self.coordinator_path]
             payloads = self._coordinator_payloads(updated)
             payloads[self.status_path]["revision"] = new_revision
             payloads[self.prewarnings_path]["revision"] = new_revision
             payloads[self.full_a_schedule_path]["revision"] = new_revision
-            payloads[self.revision_path] = {"revision": new_revision}
+            payloads.pop(self.coordinator_path, None)
             self._write_payloads(payloads)
             if proposed_owner is not None:
-                self._write_journal(
-                    proposed_owner,
-                    JournalRecord(
-                        updated.transaction,
-                        updated.pending_settings_audit,
-                    ),
-                )
+                self._write_journal(proposed_owner, JournalRecord(updated.transaction, updated.pending_settings_audit))
             elif owner is not None:
                 self._write_journal(owner, JournalRecord())
+            revision_payload = {
+                "revision": new_revision,
+                "coordinator_sha256": self._coordinator_digest(coordinator_payload),
+            }
+            self._write_payloads({self.revision_path: revision_payload})
+            self._write_payloads({self.coordinator_path: coordinator_payload})
             return updated

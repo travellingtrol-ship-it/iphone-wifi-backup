@@ -1712,6 +1712,7 @@ class BackupRunner:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("run time must be timezone-aware")
         try:
+            self.storage_guard.validate()
             with self.state_store.exclusive():
                 return self._run_once_locked(now)
         except StateStoreError as exc:

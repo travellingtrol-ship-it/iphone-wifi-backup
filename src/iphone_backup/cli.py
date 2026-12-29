@@ -138,6 +138,8 @@ def _configure_logging() -> logging.Logger:
 
 
 def _status(config: BackupConfig) -> int:
+    storage_guard = StorageGuard(config.storage_mountpoint, config.filesystem_uuid)
+    storage_guard.validate()
     state = StateStore(config).load()
     result = {
         "revision": state.revision,
