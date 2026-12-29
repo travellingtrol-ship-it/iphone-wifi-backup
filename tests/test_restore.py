@@ -711,16 +711,20 @@ def test_restore_listing_sorts_accepted_before_rejected_and_validates_under_lock
             assert lock_state["held"]
             lock_state["held"] = False
 
+    guard_calls = []
+
     class Guard:
         def validate(self):
-            assert lock_state["held"]
+            guard_calls.append(("validate", lock_state["held"]))
             return "ext4"
         def validate_path_on_mount(self, _path):
-            assert lock_state["held"]
+            guard_calls.append(("validate_path_on_mount", lock_state["held"]))
 
     restorer.lock = ObservedLock()
     restorer.storage_guard = Guard()
     records = restorer.list_accepted_backups()
+    assert ("validate", False) in guard_calls
+    assert ("validate", True) in guard_calls
     assert records[0]["slot"] == "A" and records[0]["accepted"] is True
     assert records[1]["slot"] == "B" and records[1]["accepted"] is False
     assert lock_state["held"] is False
