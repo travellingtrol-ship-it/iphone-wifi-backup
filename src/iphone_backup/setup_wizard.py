@@ -158,8 +158,6 @@ def enumerate_mounted_filesystems(
             continue
         if str(mountpoint).startswith(("/proc", "/sys", "/dev", "/run/user", "/boot")):
             continue
-        if dev == root_dev and mountpoint != Path("/"):
-            pass
         if mountpoint in seen:
             continue
         major_minor = dev.split(":")
