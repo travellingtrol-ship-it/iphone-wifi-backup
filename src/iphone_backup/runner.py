@@ -113,6 +113,7 @@ class BackupRunner:
         self._pending_storage_free: int | None = None
         self._writer_active = False
         self._slot_file_handler = None
+        self._slot_file_handler_stream = None
         if dependencies is None:
             # Keep construction at module scope so existing tests and callers
             # can replace collaborators through the established monkeypatches.
@@ -574,7 +575,6 @@ class BackupRunner:
             return False
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect backup root before journal initialization: {exc}") from exc
-        import stat
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise StorageOperationError("backup root must be a real directory")
         allowed_layout_entries = {"A", "B", "Coordinator"}
@@ -584,14 +584,16 @@ class BackupRunner:
                     if entry.name not in allowed_layout_entries:
                         return True
                     if entry.name in {"A", "B"}:
-                        backup_dir = Path(entry.path) / "Backup"
-                        try:
-                            if backup_dir.is_dir() and any(backup_dir.iterdir()):
-                                return True
-                        except OSError as exc:
-                            raise StorageOperationError(
-                                f"cannot inspect slot backup directory before journal initialization: {exc}"
-                            ) from exc
+                        slot_dir = Path(entry.path)
+                        for sub in ("Backup", "State", "Logs"):
+                            candidate = slot_dir / sub
+                            try:
+                                if candidate.is_dir() and any(candidate.iterdir()):
+                                    return True
+                            except OSError as exc:
+                                raise StorageOperationError(
+                                    f"cannot inspect slot {sub} directory before journal initialization: {exc}"
+                                ) from exc
                 return False
         except OSError as exc:
             raise StorageOperationError(f"cannot inspect backup root contents before journal initialization: {exc}") from exc
@@ -1471,16 +1473,44 @@ class BackupRunner:
             else self.config.slot_b_logs_directory
         )
         ensure_directory(self.config.backup_root, logs_directory)
-        handler = logging.FileHandler(
-            logs_directory / "runner.log",
-            encoding="utf-8",
-            delay=True,
-        )
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)s %(name)s: %(message)s"
-        ))
-        self.logger.addHandler(handler)
-        self._slot_file_handler = handler
+        parent_fd = -1
+        fd = -1
+        try:
+            parent_fd = os.open(
+                logs_directory,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            flags = (
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open("runner.log", flags, 0o600, dir_fd=parent_fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                os.close(fd)
+                fd = -1
+                raise NeedsOperatorError(
+                    "slot runner.log must be a single-link regular file"
+                )
+            stream = os.fdopen(fd, "a", encoding="utf-8", closefd=True)
+            fd = -1
+            handler = logging.StreamHandler(stream)
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(name)s: %(message)s"
+            ))
+            self.logger.addHandler(handler)
+            self._slot_file_handler = handler
+            self._slot_file_handler_stream = stream
+        except OSError as exc:
+            raise NeedsOperatorError(
+                f"cannot safely open slot runner.log: {exc}"
+            ) from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
 
     def _run_writer(
         self, ctx: _RunContext, prepared: _PreparedInPlaceTransaction
@@ -1789,3 +1819,9 @@ class BackupRunner:
                 self.logger.removeHandler(self._slot_file_handler)
                 self._slot_file_handler.close()
                 self._slot_file_handler = None
+            if self._slot_file_handler_stream is not None:
+                try:
+                    self._slot_file_handler_stream.close()
+                except OSError:
+                    pass
+                self._slot_file_handler_stream = None

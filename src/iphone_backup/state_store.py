@@ -742,8 +742,14 @@ class StateStore:
         journal: JournalRecord,
     ) -> None:
         path = self.slot_state_directories[slot] / "journal.json"
+        payload = journal.to_dict()
+        encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if len(encoded) > MAX_STATE_BYTES:
+            raise StateStoreError(
+                f"{slot.value} slot journal exceeds {MAX_STATE_BYTES} bytes"
+            )
         try:
-            atomic_write_json(path, journal.to_dict(), mode=0o600)
+            atomic_write_json(path, payload, mode=0o600)
         except (OSError, DurabilityError) as exc:
             raise StateStoreError(
                 f"durable {slot.value} slot journal write failed: {exc}"
