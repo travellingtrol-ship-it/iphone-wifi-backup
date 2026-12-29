@@ -20,7 +20,7 @@ import iphone_backup.setup_wizard as wizard_module
 def test_sanitize_phone_name_normal_and_fallback() -> None:
     assert sanitize_phone_name("Anna's iPhone", "00008101-000A1B2C3D4E5F60") == "Anna-s-iPhone-00008101"
     assert sanitize_phone_name("", "00008101-000A1B2C3D4E5F60") == "iPhone-00008101"
-    assert sanitize_phone_name("  /// ", "ABCDEF12") == "iPhone-ABCDEF12""
+    assert sanitize_phone_name("  /// ", "ABCDEF12") == "iPhone-ABCDEF12"
 
 
 def test_rendered_config_round_trips_through_backup_config_load(tmp_path: Path) -> None:
