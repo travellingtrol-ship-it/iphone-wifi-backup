@@ -880,6 +880,11 @@ class BackupRunner:
     ) -> str:
         """Explicitly adopt existing A/B generations and bootstrap a fresh journal."""
         try:
+            try:
+                self.storage_guard.validate()
+            except (StorageIdentityError, StorageOperationError) as exc:
+                self.logger.warning("storage validation failed before initialization: %s", exc)
+                return "postponed-storage"
             with self.state_store.exclusive():
                 return self._initialize_state_locked(
                     confirm_device_udid=confirm_device_udid,
@@ -1000,6 +1005,11 @@ class BackupRunner:
     def resolve_transaction(self, transaction_id: str, action: str) -> str:
         """Run an explicitly confirmed operator resolution under the normal lock."""
         try:
+            try:
+                self.storage_guard.validate()
+            except (StorageIdentityError, StorageOperationError) as exc:
+                self.logger.warning("storage validation failed before resolution: %s", exc)
+                return "postponed-storage"
             with self.state_store.exclusive():
                 return self._resolve_transaction_locked(transaction_id, action)
         except StateStoreError as exc:
@@ -1483,6 +1493,7 @@ class BackupRunner:
             )
             flags = (
                 os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                | getattr(os, "O_NONBLOCK", 0)
                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             )
             fd = os.open("runner.log", flags, 0o600, dir_fd=parent_fd)
@@ -1738,11 +1749,11 @@ class BackupRunner:
             outcome = self._plan_due_and_gate(ctx)
             if outcome is not None:
                 return outcome
-            if ctx.plan is not None:
-                self._attach_slot_file_handler(ctx.plan.slot)
             outcome = self._discover_and_battery_gate(ctx)
             if outcome is not None:
                 return outcome
+            if ctx.plan is not None:
+                self._attach_slot_file_handler(ctx.plan.slot)
             return self._run_writer_and_verify(ctx)
         except ShutdownIncompleteError as exc:
             self.logger.critical("backup writer shutdown could not be proven; target WIP preserved: %s", exc)

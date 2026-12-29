@@ -175,6 +175,8 @@ class BackupRestorer:
 
     def list_accepted_backups(self) -> list[dict[str, object]]:
         """Show available accepted slots with dates and verification levels."""
+        self.storage_guard.validate()
+        self.storage_guard.validate_path_on_mount(self.config.backup_root)
         try:
             self.lock.acquire()
         except LockBusyError as exc:
@@ -205,6 +207,8 @@ class BackupRestorer:
     ) -> None:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
+        self.storage_guard.validate()
+        self.storage_guard.validate_path_on_mount(self.config.backup_root)
         try:
             self.lock.acquire()
         except LockBusyError as exc:
