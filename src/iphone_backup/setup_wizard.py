@@ -46,7 +46,7 @@ class MountCandidate:
 def sanitize_phone_name(name: str, udid: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-._")
     udid_clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (udid or "").strip()).strip("-._")
-    suffix = udid_clean[:8] or "unknown"
+    suffix = udid_clean or "unknown"
     if not cleaned:
         return f"iPhone-{suffix}"
     return f"{cleaned}-{suffix}"
@@ -168,9 +168,7 @@ def enumerate_mounted_filesystems(
             filesystem_uuid = uuid_by_dev.get((int(major_minor[0]), int(major_minor[1])), "")
         if not filesystem_uuid:
             continue
-        root_major = root_dev.split(":")[0] if root_dev else None
-        dev_major = dev.split(":")[0] if ":" in dev else None
-        if root_major is not None and (dev == root_dev or dev_major == root_major):
+            if root_dev is not None and dev == root_dev:
             continue
         options = parts[5] if len(parts) > 5 else ""
         if "ro" in options.split(","):
@@ -271,6 +269,7 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
         try:
+            installed = False
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(text)
                 stream.flush()
@@ -290,18 +289,25 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
                         f"config already exists: {path} (use --force to replace)"
                     ) from exc
                 os.unlink(temp_name)
-            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            installed = True
             try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+                dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError as exc:
+                raise SetupWizardError(
+                    f"config installed at {path}, but durability sync failed: {exc}"
+                ) from exc
         except SetupWizardError:
             raise
         except BaseException:
-            try:
-                os.unlink(temp_name)
-            except FileNotFoundError:
-                pass
+            if not installed:
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
             raise
     except SetupWizardError:
         raise
@@ -357,20 +363,31 @@ def run_setup(
     phone_folder = sanitize_phone_name(selected_phone.name, selected_phone.udid)
     default_root = selected_mount.mountpoint / "iphone_backup" / "wifi" / phone_folder
     backup_root_text = _prompt("Backup root", str(default_root), input_func=input_func)
-    backup_root = Path(backup_root_text).expanduser().resolve(strict=False)
     resolved_mount = selected_mount.mountpoint.resolve(strict=False)
     try:
+        backup_root = Path(backup_root_text).expanduser().resolve(strict=False)
         backup_root.relative_to(resolved_mount)
     except ValueError as exc:
         raise SetupWizardError("backup root must be under the selected mountpoint") from exc
-    if backup_root.exists() and any(backup_root.iterdir()):
+    except OSError as exc:
+        raise SetupWizardError(f"cannot resolve backup root: {exc}") from exc
+    if backup_root == resolved_mount:
+        raise SetupWizardError("backup root must be a subfolder of the selected mountpoint, not the mountpoint itself")
+    try:
+        non_empty = backup_root.exists() and any(backup_root.iterdir())
+    except OSError as exc:
+        raise SetupWizardError(f"cannot inspect backup root {backup_root}: {exc}") from exc
+    if non_empty:
         raise SetupWizardError(
             f"backup root already exists and is not empty: {backup_root}; refusing to overwrite existing data"
         )
 
     default_state = Path.home() / ".local" / "state" / "iphone-backup" / phone_folder
     state_text = _prompt("State directory", str(default_state), input_func=input_func)
-    state_directory = Path(state_text).expanduser().resolve(strict=False)
+    try:
+        state_directory = Path(state_text).expanduser().resolve(strict=False)
+    except OSError as exc:
+        raise SetupWizardError(f"cannot resolve state directory: {exc}") from exc
     try:
         state_directory.relative_to(resolved_mount)
     except ValueError:
