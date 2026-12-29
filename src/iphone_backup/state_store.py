@@ -282,6 +282,8 @@ class StateStore:
     ) -> dict | None:
         try:
             parent_fd = open_directory_nofollow(path.parent)
+        except FileNotFoundError:
+            return None
         except (OSError, DurabilityError) as exc:
             raise StateStoreError(
                 f"cannot safely open state directory {path.parent}: {exc}"
