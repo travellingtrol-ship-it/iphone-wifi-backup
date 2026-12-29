@@ -45,9 +45,11 @@ class MountCandidate:
 
 def sanitize_phone_name(name: str, udid: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-._")
+    udid_clean = re.sub(r"[^A-Za-z0-9._-]+", "-", (udid or "").strip()).strip("-._")
+    suffix = udid_clean[:8] or "unknown"
     if not cleaned:
-        cleaned = f"iPhone-{udid[:8]}"
-    return cleaned
+        return f"iPhone-{suffix}"
+    return f"{cleaned}-{suffix}"
 
 
 async def _enumerate_paired_phones_async(timeout_seconds: float) -> list[PhoneCandidate]:
@@ -166,11 +168,20 @@ def enumerate_mounted_filesystems(
             filesystem_uuid = uuid_by_dev.get((int(major_minor[0]), int(major_minor[1])), "")
         if not filesystem_uuid:
             continue
+        root_major = root_dev.split(":")[0] if root_dev else None
+        dev_major = dev.split(":")[0] if ":" in dev else None
+        if root_major is not None and (dev == root_dev or dev_major == root_major):
+            continue
+        options = parts[5] if len(parts) > 5 else ""
+        if "ro" in options.split(","):
+            continue
+        if not os.access(mountpoint, os.W_OK):
+            continue
         label = Path(source).name if source else ""
         try:
             free_bytes = shutil.disk_usage(mountpoint).free
         except OSError:
-            free_bytes = 0
+            continue
         seen.add(mountpoint)
         candidates.append(MountCandidate(
             mountpoint=mountpoint,
@@ -256,25 +267,46 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
     path = Path(path).expanduser()
     if path.exists() and not force:
         raise SetupWizardError(f"config already exists: {path} (use --force to replace)")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            from .config import BackupConfig, ConfigurationError
+            try:
+                BackupConfig.load(Path(temp_name))
+            except ConfigurationError as exc:
+                raise SetupWizardError(f"candidate config failed validation: {exc}") from exc
+            if force:
+                os.replace(temp_name, path)
+            else:
+                try:
+                    os.link(temp_name, path)
+                except FileExistsError as exc:
+                    raise SetupWizardError(
+                        f"config already exists: {path} (use --force to replace)"
+                    ) from exc
+                os.unlink(temp_name)
+            dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except SetupWizardError:
+            raise
+        except BaseException:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+            raise
+    except SetupWizardError:
         raise
+    except OSError as exc:
+        raise SetupWizardError(f"cannot write config {path}: {exc}") from exc
 
 
 def run_setup(
@@ -304,6 +336,8 @@ def run_setup(
         if not re.fullmatch(r"[0-9A-Fa-f-]{16,64}", udid):
             raise SetupWizardError("invalid UDID format")
         selected_phone = PhoneCandidate(udid=udid.upper(), name="", product_version="")
+    if not re.fullmatch(r"[0-9A-Fa-f-]{16,64}", selected_phone.udid):
+        raise SetupWizardError("invalid UDID format")
 
     mounts = enumerate_mounted_filesystems()
     if not mounts:
@@ -323,9 +357,10 @@ def run_setup(
     phone_folder = sanitize_phone_name(selected_phone.name, selected_phone.udid)
     default_root = selected_mount.mountpoint / "iphone_backup" / "wifi" / phone_folder
     backup_root_text = _prompt("Backup root", str(default_root), input_func=input_func)
-    backup_root = Path(backup_root_text).expanduser()
+    backup_root = Path(backup_root_text).expanduser().resolve(strict=False)
+    resolved_mount = selected_mount.mountpoint.resolve(strict=False)
     try:
-        backup_root.relative_to(selected_mount.mountpoint)
+        backup_root.relative_to(resolved_mount)
     except ValueError as exc:
         raise SetupWizardError("backup root must be under the selected mountpoint") from exc
     if backup_root.exists() and any(backup_root.iterdir()):
@@ -335,9 +370,9 @@ def run_setup(
 
     default_state = Path.home() / ".local" / "state" / "iphone-backup" / phone_folder
     state_text = _prompt("State directory", str(default_state), input_func=input_func)
-    state_directory = Path(state_text).expanduser()
+    state_directory = Path(state_text).expanduser().resolve(strict=False)
     try:
-        state_directory.relative_to(selected_mount.mountpoint)
+        state_directory.relative_to(resolved_mount)
     except ValueError:
         pass
     else:
@@ -373,16 +408,6 @@ def run_setup(
     base_dir = Path(config_dir).expanduser() if config_dir else (Path.home() / ".config" / "iphone-backup" / "phones")
     config_path = base_dir / f"{phone_folder}.toml"
     write_config_atomic(config_path, text, force=force)
-
-    from .config import BackupConfig, ConfigurationError
-    try:
-        BackupConfig.load(config_path)
-    except ConfigurationError as exc:
-        try:
-            config_path.unlink()
-        except OSError:
-            pass
-        raise SetupWizardError(f"written config failed validation: {exc}") from exc
 
     print_func(f"Config written: {config_path}")
     print_func(
