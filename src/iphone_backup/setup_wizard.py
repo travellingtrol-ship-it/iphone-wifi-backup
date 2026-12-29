@@ -274,7 +274,10 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
             try:
                 stream = os.fdopen(fd, "w", encoding="utf-8")
             except BaseException:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                finally:
+                    fd = -1
                 raise
             fd = -1
             with stream:
