@@ -168,7 +168,7 @@ def enumerate_mounted_filesystems(
             filesystem_uuid = uuid_by_dev.get((int(major_minor[0]), int(major_minor[1])), "")
         if not filesystem_uuid:
             continue
-            if root_dev is not None and dev == root_dev:
+        if root_dev is not None and dev == root_dev:
             continue
         options = parts[5] if len(parts) > 5 else ""
         if "ro" in options.split(","):
