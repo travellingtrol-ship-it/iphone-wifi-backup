@@ -48,14 +48,30 @@ def test_rendered_config_round_trips_through_backup_config_load(tmp_path: Path) 
 
 
 def test_write_config_atomic_refuses_existing_without_force(tmp_path: Path) -> None:
+    def valid(interval: int) -> str:
+        return render_config_toml(
+            udid="00008101-000A1B2C3D4E5F60",
+            filesystem_uuid="11111111-2222-4333-8444-555555555555",
+            mountpoint=Path("/mnt/ssd"),
+            backup_root=Path("/mnt/ssd/iphone_backup/wifi/iPhone-Test"),
+            state_directory=Path("/home/u/.local/state/iphone-backup/iPhone-Test"),
+            lock_path=Path("/home/u/.local/state/iphone-backup/iPhone-Test/runner.lock"),
+            pymobiledevice3="/home/u/iphone-verify-env/bin/pymobiledevice3",
+            secret_tool="/usr/bin/secret-tool",
+            keyring_service="iphone-backup",
+            timezone_name="Europe/Brussels",
+            backup_interval_days=interval,
+            full_interval_months=3,
+        )
+
     path = tmp_path / "phones" / "phone.toml"
-    write_config_atomic(path, "first\n", force=False)
-    assert path.read_text(encoding="utf-8") == "first\n"
+    write_config_atomic(path, valid(5), force=False)
+    before = path.read_text(encoding="utf-8")
     with pytest.raises(SetupWizardError, match="already exists"):
-        write_config_atomic(path, "second\n", force=False)
-    assert path.read_text(encoding="utf-8") == "first\n"
-    write_config_atomic(path, "second\n", force=True)
-    assert path.read_text(encoding="utf-8") == "second\n"
+        write_config_atomic(path, valid(7), force=False)
+    assert path.read_text(encoding="utf-8") == before
+    write_config_atomic(path, valid(7), force=True)
+    assert path.read_text(encoding="utf-8") == valid(7)
     assert [p.name for p in path.parent.iterdir()] == ["phone.toml"]
 
 
