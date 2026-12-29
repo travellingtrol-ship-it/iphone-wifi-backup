@@ -220,3 +220,18 @@ def test_run_setup_refuses_backup_root_equal_to_mountpoint(tmp_path: Path, monke
             raise AssertionError(f"unexpected prompt: {prompt}")
     with pytest.raises(SetupWizardError, match="not the mountpoint itself"):
         run_setup(config_dir=tmp_path / "phones", force=False, input_func=fake_input, print_func=lambda *a, **k: None)
+def test_run_setup_rejects_nonpositive_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mountpoint = tmp_path / "ssd"
+    mountpoint.mkdir()
+    phones = [PhoneCandidate("00008101-000A1B2C3D4E5F60", "Anna's iPhone", "17.0")]
+    mounts = [MountCandidate(mountpoint, "ext4", "11111111-2222-4333-8444-555555555555", "ssd", 200 * 1024**3)]
+    monkeypatch.setattr(wizard_module, "enumerate_paired_phones", lambda timeout_seconds=8.0: phones)
+    monkeypatch.setattr(wizard_module, "enumerate_mounted_filesystems", lambda *a, **k: mounts)
+    answers = iter(["1", "1", "", "", "", "", "", "0", "3"])
+    def fake_input(prompt: str) -> str:
+        try:
+            return next(answers)
+        except StopIteration:
+            raise AssertionError(f"unexpected prompt: {prompt}")
+    with pytest.raises(SetupWizardError, match="positive integers"):
+        run_setup(config_dir=tmp_path / "phones", force=False, input_func=fake_input, print_func=lambda *a, **k: None)

@@ -268,9 +268,16 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        installed = False
+        stream = None
         try:
-            installed = False
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            try:
+                stream = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            fd = -1
+            with stream:
                 stream.write(text)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -301,8 +308,15 @@ def write_config_atomic(path: Path, text: str, *, force: bool) -> None:
                     f"config installed at {path}, but durability sync failed: {exc}"
                 ) from exc
         except SetupWizardError:
+            if not installed:
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
             raise
         except BaseException:
+            if fd >= 0:
+                os.close(fd)
             if not installed:
                 try:
                     os.unlink(temp_name)
@@ -363,14 +377,14 @@ def run_setup(
     phone_folder = sanitize_phone_name(selected_phone.name, selected_phone.udid)
     default_root = selected_mount.mountpoint / "iphone_backup" / "wifi" / phone_folder
     backup_root_text = _prompt("Backup root", str(default_root), input_func=input_func)
-    resolved_mount = selected_mount.mountpoint.resolve(strict=False)
     try:
+        resolved_mount = selected_mount.mountpoint.resolve(strict=False)
         backup_root = Path(backup_root_text).expanduser().resolve(strict=False)
         backup_root.relative_to(resolved_mount)
     except ValueError as exc:
         raise SetupWizardError("backup root must be under the selected mountpoint") from exc
     except OSError as exc:
-        raise SetupWizardError(f"cannot resolve backup root: {exc}") from exc
+        raise SetupWizardError(f"cannot resolve backup root or mountpoint: {exc}") from exc
     if backup_root == resolved_mount:
         raise SetupWizardError("backup root must be a subfolder of the selected mountpoint, not the mountpoint itself")
     try:
@@ -406,6 +420,8 @@ def run_setup(
         full_interval_months = int(full_interval_months_text)
     except ValueError as exc:
         raise SetupWizardError("intervals must be integers") from exc
+    if backup_interval_days <= 0 or full_interval_months <= 0:
+        raise SetupWizardError("intervals must be positive integers")
 
     text = render_config_toml(
         udid=selected_phone.udid,
