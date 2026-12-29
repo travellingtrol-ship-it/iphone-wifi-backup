@@ -742,7 +742,7 @@ class StateStore:
 
     def _write_payloads(self, payloads: dict[Path, dict]) -> None:
         self._ensure_state_directories()
-        for path, payload in payloads.items()
+        for path, payload in payloads.items():
             encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
             if len(encoded) > MAX_COORDINATOR_FILE_BYTES:
                 raise StateStoreError(f"state payload for {path} exceeds {MAX_COORDINATOR_FILE_BYTES} bytes")
