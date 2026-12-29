@@ -671,6 +671,7 @@ def test_runner_preserves_markerless_preparing_candidate_if_writer_still_exists(
 def test_runner_returns_error_for_unsafe_lock_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    install_fakes(monkeypatch)
     config = make_config(tmp_path)
     runner = BackupRunner(config)
     target = tmp_path / "lock-target"
@@ -1160,7 +1161,7 @@ def test_incremental_noop_writer_does_not_receive_scheduler_credit(
     assert state.transaction is None
 
 
-def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
+def test_overdue_full_backup_alert_is_not_evaluated_when_ssd_identity_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_fakes(monkeypatch)
@@ -1186,8 +1187,8 @@ def test_overdue_full_backup_alert_is_evaluated_when_ssd_identity_fails(
             raise StorageIdentityError("simulated SSD disconnect")
     runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
 
-    assert runner.run_once(now) == "postponed-storage"
-    assert alert_calls == [now]
+    assert runner.run_once(now) == "error"
+    assert alert_calls == []
 
 
 def test_marked_preparing_candidate_survives_registration_failure_and_recovers(

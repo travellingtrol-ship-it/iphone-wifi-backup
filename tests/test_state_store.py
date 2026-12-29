@@ -83,6 +83,7 @@ def test_state_symlink_is_rejected(tmp_path: Path) -> None:
     target = tmp_path / "target.json"
     config = make_store_config(tmp_path)
     store = StateStore(config)
+    config.coordinator_directory.mkdir(parents=True, exist_ok=True)
     target.write_text("{}")
     state = config.coordinator_state_path
     state.symlink_to(target)
@@ -94,6 +95,7 @@ def test_malformed_json_is_rejected_without_overwriting(tmp_path: Path) -> None:
     config = make_store_config(tmp_path)
     path = config.coordinator_state_path
     store = StateStore(config)
+    config.coordinator_directory.mkdir(parents=True, exist_ok=True)
     path.write_text("{broken")
     with pytest.raises(StateCorruptError, match="not valid JSON"):
         store.update(lambda state: state)
@@ -107,7 +109,7 @@ def test_state_store_rejects_symlinked_state_directory(tmp_path: Path) -> None:
     config.coordinator_directory.parent.mkdir(parents=True, exist_ok=True)
     config.coordinator_directory.symlink_to(outside, target_is_directory=True)
     with pytest.raises(StateStoreError, match="safely create state directory"):
-        StateStore(config)
+        StateStore(config).load()
     assert list(outside.iterdir()) == []
 
 
