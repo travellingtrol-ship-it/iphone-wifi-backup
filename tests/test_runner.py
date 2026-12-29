@@ -1187,7 +1187,7 @@ def test_overdue_full_backup_alert_is_not_evaluated_when_ssd_identity_fails(
             raise StorageIdentityError("simulated SSD disconnect")
     runner.storage_guard = MissingSSD(config.storage_mountpoint, config.filesystem_uuid)
 
-    assert runner.run_once(now) == "error"
+    assert runner.run_once(now) == "postponed-storage"
     assert alert_calls == []
 
 
