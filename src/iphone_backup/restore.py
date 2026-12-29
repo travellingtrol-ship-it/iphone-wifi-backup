@@ -106,7 +106,7 @@ class BackupRestorer:
                 udid, timeout_seconds=config.discovery_timeout_seconds
             )
         )
-        self.lock = ExclusiveRunLock(config.lock_path)
+        self.lock = ExclusiveRunLock(config.coordinator_lock_path)
 
     def _inspect_restore_slots(self, filesystem_type: str) -> list[dict[str, object]]:
         """Return only accepted, freshly PAYLOAD_AUDIT-verified generations."""
@@ -114,7 +114,11 @@ class BackupRestorer:
         accepted: list[tuple[object, dict[str, object]]] = []
         for slot in (Slot.A, Slot.B):
             try:
-                slot_root = self.config.backup_root / f"Backup-{slot.value}"
+                slot_root = (
+                    self.config.slot_a_backup_directory
+                    if slot is Slot.A
+                    else self.config.slot_b_backup_directory
+                )
                 backup_path = resolve_device_backup_path(
                     self.config.backup_root, slot_root, self.config.device_udid
                 )
@@ -171,6 +175,10 @@ class BackupRestorer:
 
     def list_accepted_backups(self) -> list[dict[str, object]]:
         """Show available accepted slots with dates and verification levels."""
+        self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.config.backup_root)
         try:
             self.lock.acquire()
         except LockBusyError as exc:
@@ -201,6 +209,10 @@ class BackupRestorer:
     ) -> None:
         if not target_udid or confirmed_target_udid != target_udid:
             raise RestoreError("restore confirmation must exactly match the target device UDID")
+        self.storage_guard.validate()
+        validate_backup_path = getattr(self.storage_guard, "validate_path_on_mount", None)
+        if callable(validate_backup_path):
+            validate_backup_path(self.config.backup_root)
         try:
             self.lock.acquire()
         except LockBusyError as exc:
@@ -240,7 +252,11 @@ class BackupRestorer:
         if selected is None or selected.get("accepted") is not True:
             reason = selected.get("reason", "selected slot is not an accepted backup") if selected else "selected slot is not available"
             raise RestoreError(f"selected backup is not offered for restore: {reason}")
-        slot_root = self.config.backup_root / f"Backup-{slot.value}"
+        slot_root = (
+            self.config.slot_a_backup_directory
+            if slot is Slot.A
+            else self.config.slot_b_backup_directory
+        )
         try:
             backup_path = resolve_device_backup_path(
                 self.config.backup_root, slot_root, source_udid

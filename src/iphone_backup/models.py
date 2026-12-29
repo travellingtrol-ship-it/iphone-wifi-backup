@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 
-STATE_SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 2
 
 
 class ModelError(ValueError):
@@ -464,6 +464,94 @@ class PendingSettingsAudit:
         )
 
 @dataclass(frozen=True)
+class SchedulerRecord:
+    """Scheduler-owned state, independently represented within the state document."""
+    scheduler: SchedulerState = field(default_factory=SchedulerState)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.scheduler, SchedulerState):
+            raise ModelError("scheduler record must contain SchedulerState")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"scheduler": self.scheduler.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SchedulerRecord":
+        _keys(data, {"scheduler"}, "scheduler record")
+        value = data.get("scheduler", {})
+        if not isinstance(value, dict):
+            raise ModelError("scheduler record scheduler must be an object")
+        return cls(SchedulerState.from_dict(value))
+
+
+@dataclass(frozen=True)
+class JournalRecord:
+    """Transaction/recovery journal and slot-owned pending settings audit."""
+    transaction: TransactionRecord | None = None
+    pending_settings_audit: PendingSettingsAudit | None = None
+
+    def __post_init__(self) -> None:
+        if self.transaction is not None and not isinstance(self.transaction, TransactionRecord):
+            raise ModelError("journal transaction must be TransactionRecord or null")
+        if self.pending_settings_audit is not None and not isinstance(self.pending_settings_audit, PendingSettingsAudit):
+            raise ModelError("journal pending_settings_audit must be PendingSettingsAudit or null")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transaction": self.transaction.to_dict() if self.transaction else None,
+            "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "JournalRecord":
+        _keys(data, {"transaction", "pending_settings_audit"}, "journal record")
+        tx = data.get("transaction")
+        audit = data.get("pending_settings_audit")
+        if tx is not None and not isinstance(tx, dict):
+            raise ModelError("journal transaction must be an object or null")
+        if audit is not None and not isinstance(audit, dict):
+            raise ModelError("journal pending_settings_audit must be an object or null")
+        return cls(
+            TransactionRecord.from_dict(tx) if tx is not None else None,
+            PendingSettingsAudit.from_dict(audit) if audit is not None else None,
+        )
+
+
+@dataclass(frozen=True)
+class AlertRecord:
+    """Global alert throttle and fallback-warning bookkeeping."""
+    last_storage_alert_at: datetime | None = None
+    last_full_backup_alert_at: datetime | None = None
+    last_fallback_warning: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("last_storage_alert_at", "last_full_backup_alert_at"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+            ):
+                raise ModelError(f"{name} must be timezone-aware")
+        if self.last_fallback_warning is not None and not isinstance(self.last_fallback_warning, str):
+            raise ModelError("last_fallback_warning must be a string or null")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
+            "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
+            "last_fallback_warning": self.last_fallback_warning,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AlertRecord":
+        _keys(data, {"last_storage_alert_at", "last_full_backup_alert_at", "last_fallback_warning"}, "alert record")
+        return cls(
+            _aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
+            _aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
+            data.get("last_fallback_warning"),
+        )
+
+
+@dataclass(frozen=True)
 class PersistentState:
     revision: int = 0
     scheduler: SchedulerState = field(default_factory=SchedulerState)
@@ -485,42 +573,81 @@ class PersistentState:
         if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision < 0:
             raise ModelError("revision must be a non-negative integer")
 
+    @property
+    def scheduler_record(self) -> SchedulerRecord:
+        return SchedulerRecord(self.scheduler)
+
+    @property
+    def journal_record(self) -> JournalRecord:
+        return JournalRecord(self.transaction, self.pending_settings_audit)
+
+    @property
+    def alert_record(self) -> AlertRecord:
+        return AlertRecord(self.last_storage_alert_at, self.last_full_backup_alert_at, self.last_fallback_warning)
+
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the three ownership records without changing caller semantics."""
         return {
             "schema_version": STATE_SCHEMA_VERSION,
             "revision": self.revision,
-            "scheduler": self.scheduler.to_dict(),
-            "transaction": self.transaction.to_dict() if self.transaction else None,
-            "last_storage_alert_at": self.last_storage_alert_at.astimezone(timezone.utc).isoformat() if self.last_storage_alert_at else None,
-            "last_full_backup_alert_at": self.last_full_backup_alert_at.astimezone(timezone.utc).isoformat() if self.last_full_backup_alert_at else None,
-            "pending_settings_audit": self.pending_settings_audit.to_dict() if self.pending_settings_audit else None,
-            "last_fallback_warning": self.last_fallback_warning,
+            "scheduler_record": self.scheduler_record.to_dict(),
+            "journal_record": self.journal_record.to_dict(),
+            "alert_record": self.alert_record.to_dict(),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PersistentState":
-        _keys(data, {"schema_version", "revision", "scheduler", "transaction",
-                     "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit",
-                     "last_fallback_warning"}, "state")
-        if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != STATE_SCHEMA_VERSION:
-            raise ModelError(f"unsupported state schema version: {data.get('schema_version')!r}")
+        if not isinstance(data, dict):
+            raise ModelError("state must be an object")
+        version = data.get("schema_version")
+        if isinstance(version, bool) or version not in (1, STATE_SCHEMA_VERSION):
+            raise ModelError(f"unsupported state schema version: {version!r}")
         revision = data.get("revision")
         if not isinstance(revision, int) or isinstance(revision, bool):
             raise ModelError("revision must be an integer")
-        scheduler_data = data.get("scheduler", {})
-        if not isinstance(scheduler_data, dict):
-            raise ModelError("scheduler must be an object")
-        tx_data = data.get("transaction")
-        if tx_data is not None and not isinstance(tx_data, dict):
-            raise ModelError("transaction must be an object or null")
+
+        # Schema 1 was the original flat PersistentState document. Read it
+        # unchanged so an interrupted upgrade cannot strand existing state.
+        if version == 1:
+            _keys(data, {"schema_version", "revision", "scheduler", "transaction",
+                         "last_storage_alert_at", "last_full_backup_alert_at", "pending_settings_audit",
+                         "last_fallback_warning"}, "state")
+            scheduler_data = data.get("scheduler", {})
+            if not isinstance(scheduler_data, dict):
+                raise ModelError("scheduler must be an object")
+            tx_data = data.get("transaction")
+            audit_data = data.get("pending_settings_audit")
+            if tx_data is not None and not isinstance(tx_data, dict):
+                raise ModelError("transaction must be an object or null")
+            if audit_data is not None and not isinstance(audit_data, dict):
+                raise ModelError("pending_settings_audit must be an object or null")
+            return cls(
+                revision=revision,
+                scheduler=SchedulerState.from_dict(scheduler_data),
+                transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
+                last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
+                last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
+                pending_settings_audit=PendingSettingsAudit.from_dict(audit_data) if audit_data is not None else None,
+                last_fallback_warning=data.get("last_fallback_warning"),
+            )
+
+        _keys(data, {"schema_version", "revision", "scheduler_record", "journal_record", "alert_record"}, "state")
+        scheduler_data = data.get("scheduler_record")
+        journal_data = data.get("journal_record")
+        alert_data = data.get("alert_record")
+        if not all(isinstance(value, dict) for value in (scheduler_data, journal_data, alert_data)):
+            raise ModelError("scheduler_record, journal_record and alert_record must be objects")
+        scheduler_record = SchedulerRecord.from_dict(scheduler_data)
+        journal_record = JournalRecord.from_dict(journal_data)
+        alert_record = AlertRecord.from_dict(alert_data)
         return cls(
             revision=revision,
-            scheduler=SchedulerState.from_dict(scheduler_data),
-            transaction=TransactionRecord.from_dict(tx_data) if tx_data is not None else None,
-            last_storage_alert_at=_aware_datetime(data.get("last_storage_alert_at"), "last_storage_alert_at"),
-            last_full_backup_alert_at=_aware_datetime(data.get("last_full_backup_alert_at"), "last_full_backup_alert_at"),
-            pending_settings_audit=PendingSettingsAudit.from_dict(data["pending_settings_audit"]) if data.get("pending_settings_audit") is not None else None,
-            last_fallback_warning=data.get("last_fallback_warning"),
+            scheduler=scheduler_record.scheduler,
+            transaction=journal_record.transaction,
+            pending_settings_audit=journal_record.pending_settings_audit,
+            last_storage_alert_at=alert_record.last_storage_alert_at,
+            last_full_backup_alert_at=alert_record.last_full_backup_alert_at,
+            last_fallback_warning=alert_record.last_fallback_warning,
         )
 
 

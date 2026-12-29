@@ -84,7 +84,7 @@ def create_backup(
     verification_level: VerificationLevel = VerificationLevel.PAYLOAD_AUDIT,
     payload_audit_ok: bool = False,
 ) -> Path:
-    path = config.backup_root / f"Backup-{slot.value}" / config.device_udid
+    path = (config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / config.device_udid
     path.mkdir(parents=True)
     (path / "Manifest.plist").write_bytes(b"manifest")
     (path / "Manifest.db").write_bytes(f"manifest-db-{slot.value}".encode())
@@ -117,7 +117,7 @@ def create_backup(
 
 
 def generation_uuid(config: BackupConfig, slot: Slot) -> str:
-    return read_marker(config.backup_root / f"Backup-{slot.value}" / config.device_udid).generation_uuid
+    return read_marker((config.slot_a_backup_directory if slot is Slot.A else config.slot_b_backup_directory) / config.device_udid).generation_uuid
 
 
 def install_restore_api(monkeypatch, calls, *, actual_udid="target-device"):
@@ -183,7 +183,7 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = make_config(tmp_path)
-    backup = config.backup_root / "Backup-A" / config.device_udid
+    backup = config.slot_a_backup_directory / config.device_udid
     backup.mkdir(parents=True)
     manifest = b"large-map-manifest"
     (backup / "Manifest.db").write_bytes(manifest)
@@ -216,7 +216,7 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
     def open_candidate(_path, _device_udid=None, *, manifest_bytes=None):
         yield object()
 
-    def audit(_backup, path):
+    def audit(_backup, path, *, expected_payload_hashes=None):
         nonlocal audit_calls
         audit_calls += 1
         actual = {
@@ -226,7 +226,9 @@ def test_large_payload_receipt_survives_write_verify_adoption_and_restore_reaudi
         }
         total = sum(item.stat().st_size for directory in path.iterdir() if directory.is_dir()
                     for item in directory.iterdir() if item.is_file())
-        return len(actual), total, "large receipt payload audit", actual
+        if expected_payload_hashes is not None and actual != expected_payload_hashes:
+            raise VerificationError("payload content changed since the receipt was written")
+        return len(actual), total, "large receipt payload audit", None
 
     monkeypatch.setattr(verifier, "_open_candidate", open_candidate)
     monkeypatch.setattr(verifier, "_audit_payload", audit)
@@ -282,13 +284,13 @@ def test_pending_slot_does_not_veto_other_accepted_generation_in_operator_state(
     config = make_config(tmp_path)
     create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
     create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
-    store = StateStore(config.state_directory / "state.json")
+    store = StateStore(config)
     tx = TransactionRecord(
         transaction_id=str(uuid4()),
         slot=Slot.B,
         phase=TransactionPhase.NEEDS_OPERATOR,
         candidate_path=str(config.backup_root / ".staging" / "tx" / "source-device"),
-        active_path=str(config.backup_root / "Backup-B" / "source-device"),
+        active_path=str(config.slot_b_backup_directory / "source-device"),
         rollback_path=str(config.backup_root / ".rollback" / "tx" / "source-device"),
         rejected_path=str(config.backup_root / ".rejected" / "tx" / "source-device"),
         quarantine_path=str(config.backup_root / ".quarantine" / "tx" / "source-device"),
@@ -382,7 +384,7 @@ def test_restore_uses_keyring_api_and_preserves_backup_copy(
     assert verifier.password_reads == 1
     assert calls["host"] == "192.0.2.22"
     snapshot_parent = calls["restore_args"]["backup_directory"]
-    assert snapshot_parent != config.backup_root / "Backup-A"
+    assert snapshot_parent != config.slot_a_backup_directory
     assert calls["snapshot_manifest"] == b"manifest-db-A"
     assert calls["snapshot_mode"] & 0o222 == 0
     assert not Path(snapshot_parent).exists()
@@ -511,8 +513,8 @@ def test_restore_rejects_symlinked_slot_root_outside_backup_disk(tmp_path: Path)
             ),
         ),
     )
-    slot_root = config.backup_root / "Backup-A"
-    parked = config.backup_root / "Backup-A-real"
+    slot_root = config.slot_a_backup_directory
+    parked = config.slot_a_backup_directory.with_name("Backup-real")
     slot_root.rename(parked)
     slot_root.symlink_to(outside, target_is_directory=True)
     verifier = FakeVerifier()
@@ -606,8 +608,8 @@ def test_restore_default_discovery_uses_configured_timeout(
 
 def test_restore_reports_nonbusy_lock_errors_without_traceback(tmp_path: Path) -> None:
     config = make_config(tmp_path)
-    config.lock_path.parent.mkdir(parents=True)
-    config.lock_path.mkdir()
+    config.coordinator_lock_path.parent.mkdir(parents=True)
+    config.coordinator_lock_path.mkdir()
     restorer = BackupRestorer(
         config,
         FakeVerifier(),
@@ -709,16 +711,20 @@ def test_restore_listing_sorts_accepted_before_rejected_and_validates_under_lock
             assert lock_state["held"]
             lock_state["held"] = False
 
+    guard_calls = []
+
     class Guard:
         def validate(self):
-            assert lock_state["held"]
+            guard_calls.append(("validate", lock_state["held"]))
             return "ext4"
         def validate_path_on_mount(self, _path):
-            assert lock_state["held"]
+            guard_calls.append(("validate_path_on_mount", lock_state["held"]))
 
     restorer.lock = ObservedLock()
     restorer.storage_guard = Guard()
     records = restorer.list_accepted_backups()
+    assert ("validate", False) in guard_calls
+    assert ("validate", True) in guard_calls
     assert records[0]["slot"] == "A" and records[0]["accepted"] is True
     assert records[1]["slot"] == "B" and records[1]["accepted"] is False
     assert lock_state["held"] is False
@@ -759,7 +765,7 @@ def test_restore_slot_a_oversized_json_integer_does_not_hide_valid_slot_b(tmp_pa
     config = make_config(tmp_path)
     create_backup(config, slot=Slot.A, created_at=datetime(2026, 1, 1, tzinfo=timezone.utc))
     create_backup(config, slot=Slot.B, created_at=datetime(2026, 2, 1, tzinfo=timezone.utc))
-    marker_path = config.backup_root / "Backup-A" / config.device_udid / ".iphone-backup-generation.json"
+    marker_path = config.slot_a_backup_directory / config.device_udid / ".iphone-backup-generation.json"
     marker_path.write_text(
         '{"schema_version":1,"oversized":' + ("9" * 4301) + '}',
         encoding="utf-8",
@@ -777,7 +783,7 @@ def test_malformed_slot_a_marker_timestamp_does_not_hide_valid_slot_b(tmp_path: 
     config=make_config(tmp_path)
     create_backup(config,slot=Slot.A,created_at=datetime(2026,1,1,tzinfo=timezone.utc))
     create_backup(config,slot=Slot.B,created_at=datetime(2026,2,1,tzinfo=timezone.utc))
-    marker_path=config.backup_root/"Backup-A"/config.device_udid/".iphone-backup-generation.json"
+    marker_path=config.slot_a_backup_directory/config.device_udid/".iphone-backup-generation.json"
     payload=json.loads(marker_path.read_text(encoding="utf-8")); payload["created_at"]="not-a-timestamp"
     marker_path.write_text(json.dumps(payload),encoding="utf-8")
     restorer=BackupRestorer(config,FakeVerifier(),storage_guard=FakeGuard())

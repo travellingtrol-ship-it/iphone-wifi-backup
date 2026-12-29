@@ -236,3 +236,66 @@ def test_config_rejects_lock_path_collision_with_alert_quota_file(tmp_path: Path
     path.write_text(text)
     with pytest.raises(ConfigurationError, match="lock_path"):
         BackupConfig.load(path)
+
+
+
+def test_config_resolves_isolated_slot_and_coordinator_paths(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path))
+    config = BackupConfig.load(path)
+    root = tmp_path / "external" / "iPhone-Backups"
+    assert config.slot_paths("A") == {
+        "backup": root / "A" / "Backup",
+        "state": root / "A" / "State",
+        "logs": root / "A" / "Logs",
+    }
+    assert config.slot_paths("B") == {
+        "backup": root / "B" / "Backup",
+        "state": root / "B" / "State",
+        "logs": root / "B" / "Logs",
+    }
+    assert config.coordinator_directory == root / "Coordinator"
+    assert config.coordinator_state_path == root / "Coordinator" / "coordinator.json"
+    assert config.coordinator_lock_path == root / "Coordinator" / "run.lock"
+
+
+def test_config_rejects_unknown_slot_name(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path))
+    config = BackupConfig.load(path)
+    with pytest.raises(ConfigurationError, match="slot must be A or B"):
+        config.slot_paths("C")
+
+
+@pytest.mark.parametrize(
+    "legacy_relative_path",
+    [
+        "Backup-A",
+        "Backup-B",
+        "../../internal/state/state.json",
+    ],
+)
+def test_config_refuses_legacy_layout_without_modifying_it(
+    tmp_path: Path, legacy_relative_path: str
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(config_text(tmp_path))
+    legacy = (tmp_path / "external" / "iPhone-Backups" / legacy_relative_path).resolve()
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("legacy-data-must-remain-untouched")
+    before = legacy.read_bytes()
+
+    expected_message = (
+        "pre-2b shared state"
+        if legacy_relative_path == "../../internal/state/state.json"
+        else "legacy layout detected; the old root is untouched; use a fresh root or an explicitly designed manual migration"
+    )
+    with pytest.raises(ConfigurationError, match=expected_message):
+        BackupConfig.load(path)
+
+    assert legacy.read_bytes() == before
+
+
+def test_config_missing_file_fails_safely(tmp_path: Path) -> None:
+    with pytest.raises(ConfigurationError, match="cannot read configuration file"):
+        BackupConfig.load(tmp_path / "missing.toml")

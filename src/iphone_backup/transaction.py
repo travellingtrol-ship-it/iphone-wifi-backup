@@ -121,9 +121,13 @@ class TransactionManager:
         if candidate == active:
             relative = candidate.relative_to(self.root)
             parts = relative.parts
-            if len(parts) != 2 or parts[0] not in {"Backup-A", "Backup-B"}:
-                raise TransactionError("in-place candidate must be the configured slot's device directory")
-            return candidate
+            if len(parts) == 2 and parts[0] in {"Backup-A", "Backup-B"}:
+                return candidate
+            if len(parts) == 2 and parts[0] in {"A", "B"} and parts[1] == "Backup":
+                return candidate
+            if len(parts) == 3 and parts[0] in {"A", "B"} and parts[1] == "Backup":
+                return candidate
+            raise TransactionError("in-place candidate must be the configured slot's device directory")
         relative = candidate.relative_to(self.root)
         parts = relative.parts
         if (
@@ -264,7 +268,9 @@ class TransactionManager:
             )
 
         try:
-            other_slot_root = self.root / f"Backup-{other_slot.value}"
+            other_slot_root = self.root / other_slot.value / "Backup"
+            if not other_slot_root.exists() and (self.root / f"Backup-{other_slot.value}").exists():
+                other_slot_root = self.root / f"Backup-{other_slot.value}"
             fallback_dir = resolve_device_backup_path(self.root, other_slot_root, tx.device_udid)
             fallback_value = str(fallback_dir)
         except Exception as exc:
@@ -792,11 +798,16 @@ class TransactionManager:
             )
             self._persist(intent)
             target = self._path(intent.active_path, must_exist=True)
-            directory_fd = os.open(
-                target,
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
+            try:
+                directory_fd = os.open(
+                    target,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                )
+            except OSError as exc:
+                raise NeedsOperatorError(
+                    f"could not safely open in-place WIP directory for abandonment: {exc}"
+                ) from exc
             try:
                 for name in (MARKER_NAME, ".backup-complete.json"):
                     try:

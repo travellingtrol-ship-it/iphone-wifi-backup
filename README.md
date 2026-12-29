@@ -12,7 +12,7 @@ This branch is a clean implementation in `src/iphone_backup/`. It does not use t
 
 ## Intended backup policy
 
-- Two independently identifiable generations: `Backup-A/<UDID>` and `Backup-B/<UDID>`.
+- Two independently identifiable generations: `A/Backup/<UDID>` and `B/Backup/<UDID>`.
 - One successful backup every `backup_interval_days` (default five); the next interval starts only after a committed, verified backup.
 - Alternate A/B target slots. During an update, the selected slot is work in progress and is not a backup; the other slot remains the fully verified, independently restorable backup.
 - At least one fully operational backup is preserved throughout every ordinary update. The non-target slot is never written, retired or deleted as part of the run.
@@ -48,13 +48,18 @@ Acceptance now requires `PAYLOAD_AUDIT`, not merely an encrypted manifest or a w
 
 The completion receipt now also carries a per-payload SHA-256 map computed during the same plaintext-decryption pass as PAYLOAD_AUDIT. Receipts without this map are rejected. On later verification, the freshly computed map is compared with the receipt; this detects a payload that changed after the receipt was written. It is a consistency check, not cryptographic authentication, and it does not prove that the writer originally wrote the correct bytes. A local actor who can modify the backup directory can forge a matching receipt. A physical restore onto a reset/new iPhone remains a separate acceptance test and has not yet been performed; that hardware restore remains the correctness proof.
 
-A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before an ordinary in-place update begins, the non-target A/B slot is freshly verified to PAYLOAD_AUDIT standard. If it is missing, damaged, or fails verification, the runner refuses to modify the target slot. The first Full A during initial bootstrap is the only exception because no accepted backup exists yet; the immediately following bootstrap Full B requires accepted A.
+A second full payload audit runs after receipt publication. Generation markers record `PAYLOAD_AUDIT` evidence and filesystem-durability evidence. Before an ordinary in-place update begins, the non-target A/B slot is freshly verified to PAYLOAD_AUDIT standard. If it is missing, damaged, or fails verification, the runner refuses to modify the target slot. The first Full A during initial bootstrap is the only exception to the verified-peer requirement because no accepted backup exists yet. It may create an empty A target, but if `A/Backup/<UDID>` already contains data and no accepted peer exists, the runner refuses to delete or replace it and requires operator reconciliation. The immediately following bootstrap Full B requires accepted A.
 
 The settings audit records file-level additions, removals and content-hash changes under selected HomeDomain, RootDomain and AppDomain preference/configuration paths. It is not a universal iOS settings history and does not record preference values.
 
 Restore is manual and never starts automatically after a backup. Running `iphone-backup restore` without `--slot` displays the accepted A/B slots, their dates and verification levels, then stops without restoring. The operator must explicitly re-run with `--slot A` or `--slot B`; the latest accepted slot is never auto-selected, and the previous accepted slot remains selectable. If only one accepted backup is available, add `--confirm-only-backup` to confirm that sole choice. Each slot's eligibility depends only on that slot's own generation marker and a fresh PAYLOAD_AUDIT verification; a pending or failed attempt in the other slot does not veto an otherwise accepted generation.
 
 Before restore, the chosen generation is freshly verified to PAYLOAD_AUDIT level, copied to a private temporary directory on the internal disk, and verified again from that read-only snapshot. Later changes to the external generation cannot alter the restore source. This requires enough free space on the internal disk for a complete temporary copy; restore stops safely if that space is unavailable. The destination UDID must be repeated as confirmation. A failed/incomplete backup transaction does not itself block restoring the other accepted slot; the shared operation lock and full audit still apply. **No physical restore has yet been performed.**
+
+### Known limitations
+
+- Backup-age alert evaluation needs the backup SSD mounted: state lives on the SSD per Issue #33, so an overdue-backup warning cannot be evaluated while the SSD is disconnected; it is evaluated when the SSD is reconnected.
+
 
 ## Configuration
 
@@ -83,17 +88,7 @@ iphone-backup --config ~/.config/iphone-backup/config.toml initialize \
   --confirm-writer-stopped
 ```
 
-If the old runner's schema-1 `state.json` still exists at the configured state location, add
-`--archive-legacy-state` to that command. The new runner validates the old scheduler timestamps,
-preserves the original file as `state.json.legacy.<id>`, and imports the last-success/full-backup
-history. It refuses to archive an unrecognized or corrupt journal. Before initialization, stop and disable the legacy systemd timer and service, then independently
-confirm that no legacy backup writer process remains. The replacement does not stop or disable the
-old scheduler for you; `--confirm-writer-stopped` is an operator attestation, not an automatic
-process check of the legacy service.
-
-This option is only for a confirmed-stopped legacy runner.
-
-Initialization validates the SSD identity and the A/B directory layout, and verifies any existing A/B generations. Backups created before the completion-receipt requirement cannot be adopted because they have no `.backup-complete.json`. Receipts created before the per-payload-hash requirement are also rejected because they have no `payload_hashes` map. To migrate from either older format: choose a new backup root (for example a new folder on the SSD). You must also point the configuration at a NEW internal state directory (a fresh state_directory path, and its own lock file), not the one used by the previous implementation. If the old state directory is reused, initialization refuses because the existing transaction journal from the old implementation still governs that directory. Keep the previous configuration and state files together for reference, and use a fresh state_directory + lock_path for the new instance. Initialize the journal pointing at the new root, run one full backup, confirm it succeeds, and only then retire the old backup root. Initialization never deletes backup payload data.
+Initialization refuses a legacy layout: if the backup root contains `Backup-A`/`Backup-B` or the state directory contains a pre-2b shared `state.json`, the runner refuses without modifying anything and asks for a fresh backup root. Automatic migration of old shared state is refused; there is no archive or import path.
 
 For a transaction that later enters `NEEDS_OPERATOR`, `status` reports its transaction ID and the phase that required intervention. The explicit resolution command requires the transaction ID twice:
 
@@ -144,14 +139,14 @@ The current test result is recorded in the PR and CI history. Test success is no
 
 The systemd user units in `systemd/` check for a due backup every five minutes. The scheduler itself enforces the five-day successful-backup interval. The service uses cgroup process cleanup so a stopped service does not leave its backup writer running.
 
-**This branch is not installed or merged.** Existing Backup-A and Backup-B directories have not been changed by this implementation. Installation, real-device backup runs, restore tests and merging remain blocked until the implementation receives fresh independent reviews and the user explicitly approves the next stage.
+**This branch is not installed or merged.** Existing `A/Backup` and `B/Backup` directories have not been changed by this implementation. Installation, real-device backup runs, restore tests and merging remain blocked until the implementation receives fresh independent reviews and the user explicitly approves the next stage.
 
 
 
 ## Storage estimates, logs and retained audit history
 
 Before and after each run, the runner logs the SSD capacity and free space, the
-sizes of Backup-A and Backup-B, the configured reserve, and an estimated space
+sizes of `A/Backup` and `B/Backup`, the configured reserve, and an estimated space
 requirement for the next operation. Before modifying the target slot, it makes
 a pre-flight estimate: a full backup uses at least 20 GiB or 1.5 times the
 largest existing slot plus 1 GiB; an incremental backup uses at least 1 GiB or

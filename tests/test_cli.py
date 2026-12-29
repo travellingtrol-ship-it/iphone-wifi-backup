@@ -199,7 +199,7 @@ def test_status_stops_reporting_fallback_warning_after_explicit_clear(
 
     monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
     monkeypatch.setattr(cli_module, "available_bytes", lambda _path: 1024)
-    store = StateStore(config.state_directory / "state.json")
+    store = StateStore(config)
     warning = "non-target slot B needs attention: damaged"
     store.save(PersistentState(last_fallback_warning=warning), expected_revision=None)
 
@@ -234,7 +234,7 @@ def test_verify_command_reports_receipt_io_failure_without_traceback(
             raise VerificationError("backup completion receipt cannot be read")
 
     monkeypatch.setattr(cli_module, "StorageGuard", ValidGuard)
-    monkeypatch.setattr(cli_module, "resolve_device_backup_path", lambda *args: config.backup_root / "Backup-A" / config.device_udid)
+    monkeypatch.setattr(cli_module, "resolve_device_backup_path", lambda *args: config.slot_a_backup_directory / config.device_udid)
     monkeypatch.setattr(cli_module, "EncryptedBackupVerifier", FailingVerifier)
 
     result = cli_module.main([
