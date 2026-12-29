@@ -47,6 +47,22 @@ def _parser() -> argparse.ArgumentParser:
         help="show scheduler and storage status",
     )
 
+    setup = subparsers.add_parser(
+        "setup",
+        help="interactive storage setup wizard (writes one config per phone)",
+    )
+    setup.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help="directory to write per-phone config files into",
+    )
+    setup.add_argument(
+        "--force",
+        action="store_true",
+        help="replace an existing per-phone config file",
+    )
+
     verify = subparsers.add_parser(
         "verify",
         help="verify the active encrypted backup",
@@ -311,6 +327,15 @@ def _run_exit_code(result: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+
+    if args.command == "setup":
+        from .setup_wizard import SetupWizardError, run_setup
+        try:
+            run_setup(config_dir=args.config_dir, force=args.force)
+        except SetupWizardError as exc:
+            print(f"Setup failed: {exc}")
+            return 2
+        return 0
 
     try:
         config = BackupConfig.load(args.config)
