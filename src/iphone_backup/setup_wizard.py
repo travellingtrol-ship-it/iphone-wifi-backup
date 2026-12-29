@@ -322,7 +322,7 @@ def run_setup(
 
     phone_folder = sanitize_phone_name(selected_phone.name, selected_phone.udid)
     default_root = selected_mount.mountpoint / "iphone_backup" / "wifi" / phone_folder
-    backup_root_text = _prompt("Backup root", str(default_root, input_func=input_func))
+    backup_root_text = _prompt("Backup root", str(default_root), input_func=input_func)
     backup_root = Path(backup_root_text).expanduser()
     try:
         backup_root.relative_to(selected_mount.mountpoint)
@@ -334,7 +334,7 @@ def run_setup(
         )
 
     default_state = Path.home() / ".local" / "state" / "iphone-backup" / phone_folder
-    state_text = _prompt("State directory", str(default_state, input_func=input_func))
+    state_text = _prompt("State directory", str(default_state), input_func=input_func)
     state_directory = Path(state_text).expanduser()
     try:
         state_directory.relative_to(selected_mount.mountpoint)
